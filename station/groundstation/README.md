@@ -399,10 +399,10 @@ pitch/roll沿用当前100/300 RPM配置，推进上限不改变这两个轴的�
   `URGC_MISSION_ENABLED=1` 时可用；仅本机 Origin，同时一个操作者；
 - /docs：FastAPI 自动接口文档。
 
-## 数据入口：H7 直连、CLI 快照、ROV 网关（2026-12-11，实测待补）
+## 有线数据入口（2026-12-11）
 
 `URGC_SOURCE` 一次只选一个入口，换入口前先在管理窗口“退出核心”，再在新的 PowerShell 窗口设置变量。
-以下命令均在 `station` 目录执行。
+以下命令按注明的目录运行。本轮 Windows 地面站已与控制仓 `9272b15` 联调，通过离线 H7 快照、Hippo 仿真录包，以及 Vue 页面到八桨 C++ 模拟执行器的任务试验。真实艇载执行器及现场拔线仍待验收。
 
 | `URGC_SOURCE` | 数据从哪来 | 设备端口 | 手柄/网页手控 | 站端会话记录 |
 |---|---|---|---|---|
@@ -434,7 +434,7 @@ CLI 在而板端未连时，显示 CLI 报告的板端状态。
     .\URGC.cmd
     Invoke-RestMethod http://127.0.0.1:8000/api/v1/state | ConvertTo-Json -Depth 8
 
-录包回放时艇端 launch 加 `origin:=bag use_odometry:=true`，站端加 `$env:URGC_ORIGIN = "bag"`。
+本项目的 Hippo 仿真录包使用 `origin:=bag use_odometry:=true source_clock:=sim`，播放时指定 `--topics /uuv00/odometry`，站端设 `$env:URGC_ORIGIN = "bag"`。
 
 | 变量 | 默认 | 含义 |
 |---|---|---|
@@ -451,7 +451,7 @@ CLI 在而板端未连时，显示 CLI 报告的板端状态。
 `vehicle_id=auv8-test`、`origin=fixture`，只能绑回环。启动后打印台站变量并进入交互命令（`help`）：
 `stall/resume <传感器>` 单路停更，`drop <秒>` 整链断开，`hold <秒>` 连接保持但不发帧，
 `dvl unlock` 失锁，`restart` 换 `boot_id`。任务服务在 WSL 运行，艇 ID 须与夹具一致：
-`ros2 launch rov_bringup wired_mission.launch vehicle_id:=auv8-test origin:=fixture`。
+`ros2 launch rov_bringup wired_mission.launch vehicle_id:=auv8-test origin:=fixture fixture_duration_s:=300.0`。这样一次模拟任务会持续超过 120 秒，便于验证执行中断网。
 
     .\.venv\Scripts\python.exe -B tools\fixture_auv8.py          # 窗口一
 
