@@ -35,6 +35,7 @@ from groundstation.session_recorder import SessionRecorder  # noqa: E402
 from ugcp_protocol import (  # noqa: E402
     MSG_STREAM_CONTROL,
     STREAM_EKF,
+    STREAM_BAT,
     STREAM_RDSS,
     STREAM_WRM,
     build_frame,
@@ -52,6 +53,11 @@ def make_telemetry_line(prefix, fields, integer_fields, overrides=None):
             value = overrides[name]
         elif name == "schema":
             value = 2
+        elif name in ("imu_baro_valid", "pressure_valid", "pressure_zero_valid"):
+            # 气压与水压的有效位均只接受 0/1。
+            value = 1
+        elif name == "pressure_status":
+            value = 3
         elif prefix == "UGRDS":
             # RDSS 标志与枚举不能用字段序号代替合法值。
             value = 0
@@ -130,14 +136,14 @@ class EthernetRealtimeLinkTests(unittest.TestCase):
             observed_masks.append(mask)
             sequences.append(sequence)
             # 模拟旧固件：含未知位的整条订阅被拒绝，原有订阅保持。
-            if not mask & STREAM_RDSS:
+            if not mask & (STREAM_BAT | STREAM_RDSS):
                 active_mask = mask
 
         connection = Mock()
         connection.sendall.side_effect = firmware_receive
         link._send_stream_subscription(connection)
 
-        self.assertEqual(observed_masks, [0x0D, 0x2D])
+        self.assertEqual(observed_masks, [0x0D, 0x1D, 0x3D])
         self.assertEqual(active_mask, 0x0D)
         self.assertEqual(sequences[1], sequences[0] + 1)
 
@@ -174,7 +180,8 @@ class EthernetRealtimeLinkTests(unittest.TestCase):
             self.assertIsNotNone(endpoint)
 
             client = socket.create_connection(endpoint, timeout=2.0)
-            for mask in (DEFAULT_STREAM_MASK & ~STREAM_RDSS, DEFAULT_STREAM_MASK):
+            for mask in (DEFAULT_STREAM_MASK & ~(STREAM_BAT | STREAM_RDSS),
+                         DEFAULT_STREAM_MASK & ~STREAM_RDSS, DEFAULT_STREAM_MASK):
                 msg_type, _sequence, payload = self.receive_subscription(client)
                 self.assertEqual(msg_type, MSG_STREAM_CONTROL)
                 self.assertEqual(payload, bytes((mask,)))
@@ -201,6 +208,7 @@ class EthernetRealtimeLinkTests(unittest.TestCase):
             self.assertEqual(
                 snapshot["telemetry"]["ugekf"]["device_tick_ms"], 456
             )
+            self.assertEqual(snapshot["telemetry"]["ugekf"]["data"]["pressure_status"], 3)
             self.assertTrue(snapshot["telemetry"]["ugekf"]["fresh"])
         finally:
             if client is not None:

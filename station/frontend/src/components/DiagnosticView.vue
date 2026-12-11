@@ -38,6 +38,11 @@ const rows = computed(() => {
 .segmented small { font-size: 10px; }
 .search-field input { font-size: 12px; }
 .diagnostic-summary > span:last-child { margin-left: 0; }
+.diagnostic-view > .panel-heading { flex-wrap: wrap; padding-block: 8px; row-gap: 8px; }
+.segmented { flex-basis: 100%; min-width: 0; flex-wrap: wrap; }
+.segmented button { flex: 1; }
+.search-field { margin-left: 0; }
+.text-button { margin-left: auto; }
 @media (max-width: 1350px) {
   .search-field input { width: 120px; }
   .segmented button, .text-button { padding-inline: 8px; }

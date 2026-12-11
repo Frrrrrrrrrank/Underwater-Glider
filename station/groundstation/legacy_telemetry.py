@@ -16,8 +16,12 @@ except ImportError:
 
 try:
     from ..raw_telemetry import UGRAW_CSV_HEADER, ugraw_csv_row, ugraw_parse
+    from ..battery_telemetry import UGBAT_FIELDS, BATTERY_TELEMETRY_TIMEOUT_S, ugbat_parse
+    from ..io_telemetry import UGIO_FIELDS, ugio_parse
 except ImportError:
     from raw_telemetry import UGRAW_CSV_HEADER, ugraw_csv_row, ugraw_parse
+    from battery_telemetry import UGBAT_FIELDS, BATTERY_TELEMETRY_TIMEOUT_S, ugbat_parse
+    from io_telemetry import UGIO_FIELDS, ugio_parse
 
 try:
     from ..contcp_t import (
@@ -83,8 +87,21 @@ class DecodedTelemetry:
     stale_after_ms: int
 
 
+# 新Web主题使用同一收包ISO时间列；板端字段及单位与共享解析器保持一致。
+UGBAT_CSV_HEADER = ("host_iso",) + tuple(UGBAT_FIELDS)
+UGIO_CSV_HEADER = ("host_iso",) + tuple(UGIO_FIELDS)
+
+
+def ugbat_csv_row(row: Dict[str, Any]) -> list:
+    return [None] + [row[name] for name in UGBAT_FIELDS]
+
+
+def ugio_csv_row(row: Dict[str, Any]) -> list:
+    return [None] + [row[name] for name in UGIO_FIELDS]
+
+
 def decode_telemetry_line(line: str) -> Optional[DecodedTelemetry]:
-    """解析 URGC 的姿态、控制、双轴及北斗遥测；坏帧和其他文本返回 None。"""
+    """复用站端解析器，坏帧和其他文本返回 None，不刷新任何主题。"""
 
     raw_line = line
     line = line.strip()
@@ -111,6 +128,17 @@ def decode_telemetry_line(line: str) -> Optional[DecodedTelemetry]:
         # 北斗使用共享严格解析器，不将空格或损坏行尾修补成有效帧。
         row = ugrds_parse(raw_line)
         topic = "ugrds"
+    elif line.startswith("$UGBAT"):
+        # 共享电池解析器兼容CR/LF；接入层只允许一个正常行结束，额外CR判坏。
+        complete_line = raw_line[:-2] if raw_line.endswith("\r\n") else (
+            raw_line[:-1] if raw_line.endswith("\n") else raw_line)
+        if "\r" in complete_line or "\n" in complete_line:
+            return None
+        row = ugbat_parse(complete_line)
+        topic = "ugbat"
+    elif line.startswith("$UGIO"):
+        row = ugio_parse(raw_line)
+        topic = "ugio"
     else:
         return None
 
@@ -121,5 +149,6 @@ def decode_telemetry_line(line: str) -> Optional[DecodedTelemetry]:
         data=dict(row),
         device_tick_ms=row.get("t_ms"),
         stale_after_ms=(UGPS_STALE_MS if topic == "ugps" else
-                        2000 if topic == "ugrds" else 500),
+                        int(BATTERY_TELEMETRY_TIMEOUT_S * 1000) if topic == "ugbat" else
+                        2000 if topic in ("ugrds", "ugio") else 500),
     )

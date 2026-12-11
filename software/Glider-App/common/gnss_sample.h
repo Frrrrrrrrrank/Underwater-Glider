@@ -21,7 +21,7 @@
 typedef struct
 {
   uint32_t seq;                 /* 通过串口输入检查的发布序号；UTC 去重由消费方负责。 */
-  uint64_t t_rx_us;             /* 主控处理完整行的单调时间，非卫星测量时刻。 */
+  uint64_t t_rx_us;             /* UART7 中断收到行尾的主控单调时间，非卫星测量时刻。 */
   uint32_t utc_date_yyyymmdd;    /* RMC 两位年份按 2000..2099 解释。 */
   uint32_t utc_ms_of_day;       /* 0..86399999；UTC 仅标识历元，不替代主控时基。 */
   int32_t lat_deg_e7;           /* 十进制度乘 1e7，南纬/西经为负。 */

@@ -4,7 +4,7 @@ import type { GamepadInputSample, GamepadIntent, GamepadPreview } from '../types
 import { gamepadStatusLabel } from '../domain/gamepad'
 
 const props = defineProps<{ gamepad: GamepadPreview | null; issue: string | null; selectedSlot: number }>()
-const emit = defineEmits<{ selectSlot: [index: number] }>()
+const emit = defineEmits<{ selectSlot: [index: number]; control: [] }>()
 const slot = computed(() => props.gamepad?.slots.find(item => item.index === props.selectedSlot))
 const sample = computed(() => slot.value?.fresh ? slot.value.sample : null)
 const intent = computed(() => slot.value?.fresh ? slot.value.intent : null)
@@ -50,7 +50,7 @@ function format(value: number | null | undefined, digits = 1) { return typeof va
 <template>
   <section class="gamepad-view" data-testid="gamepad-view" :data-available="slot?.fresh === true">
     <div class="gamepad-toolbar">
-      <div><strong>手柄预览</strong></div>
+      <div><strong>手柄预览</strong> <button class="details-link" @click="emit('control')">打开遥控 ↗</button></div>
       <div class="gamepad-slots" role="group" aria-label="选择预览手柄槽位">
         <button v-for="index in [0, 1, 2, 3]" :key="index" :data-testid="'gamepad-slot-' + index" :class="{ selected: selectedSlot === index }" :aria-pressed="selectedSlot === index" @click="emit('selectSlot', index)">
           <i :class="gamepad?.slots.find(item => item.index === index)?.fresh ? 'tone-ok' : 'tone-muted'"></i>槽位 {{ index }}

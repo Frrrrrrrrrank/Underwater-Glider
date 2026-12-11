@@ -20,8 +20,12 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 try:
     from .gps_telemetry import ugps_invalid_fields
+    from .ekf_telemetry import (ekf_gps_invalid_fields, ekf_baro_invalid_fields,
+                                EKF_GPS_STALE_MS, EKF_BARO_STALE_MS, format_ekf_pressure)
 except ImportError:
     from gps_telemetry import ugps_invalid_fields
+    from ekf_telemetry import (ekf_gps_invalid_fields, ekf_baro_invalid_fields,
+                               EKF_GPS_STALE_MS, EKF_BARO_STALE_MS, format_ekf_pressure)
 
 
 DEFAULT_PORT = 8801
@@ -73,6 +77,10 @@ _INVALID_REASONS = {
     "gps_velocity_innovation_unavailable": "无有效速度创新",
     "gps_recovery_unavailable": "尚无恢复记录",
     "gps_recovery_value_unavailable": "该恢复值无效",
+    "gps_not_reported": "旧协议未上报", "gps_measurement_stale": "定位历史值",
+    "imu_baro_not_reported": "旧协议未上报", "imu_baro_unavailable": "无有效气压",
+    "imu_baro_invalid_value": "气压数值无效", "imu_baro_stale": "气压历史值",
+    "imu_baro_age_unknown": "气压年龄未知",
 }
 
 
@@ -94,25 +102,22 @@ def _missing(reason):
 
 
 def _rudder_lines(snapshot, error):
-    """显示最近成功发送的历史指令，时效与连接状态不等于执行确认。"""
+    """只在有发送记录时占一行；保留指令与历史状态。"""
     link = _mapping(_mapping(snapshot).get("device_link"))
     command = _mapping(_mapping(_mapping(snapshot).get("commands")).get("rudder"))
+    if not command:
+        return []
     angle, age = command.get("angle_deg"), command.get("age_ms")
-    reason = ("接口不可用" if error else "尚无成功发送记录" if not command else
+    reason = ("接口不可用" if error else
               "旧连接记录" if command.get("session_id") != link.get("session_id") else
               "数值无效" if not _number(angle) or abs(angle) > 45 else "")
     if reason:
-        value, detail = _missing(reason), "来源/时间：--"
-    else:
-        status = ("板端断开，仅历史记录" if link.get("status") != "connected" else
-                  "最近发送" if command.get("fresh") is True else "发送记录超龄")
-        authority = "已发释放请求" if command.get("eth_control_flag") == 0 else "直控请求"
-        value = f"{angle:+.2f}°（{status}；{authority}）"
-        age_text = f"{age:.0f}ms" if _number(age) and age >= 0 else "未知"
-        detail = (f"来源：{command.get('source') or '未知'}/{command.get('phase') or '--'}  "
-                  f"发送：{command.get('sent_at') or '--'}  年龄：{age_text}")
-    return [f"尾舵上位机指令：{value}", f"      {detail}",
-            "      非板端执行确认/实测角度；commands.csv 记录发送角度和 success。"]
+        return [f"尾舵指令：--  {reason}"]
+    status = ("历史/断开" if link.get("status") != "connected" else
+              "已发送" if command.get("fresh") is True else "历史/超龄")
+    authority = "释放" if command.get("eth_control_flag") == 0 else "直控"
+    age_text = f"{age:.0f}ms" if _number(age) and age >= 0 else "--"
+    return [f"尾舵指令：{angle:+.2f}°  {authority}  {status}  {age_text}"]
 
 
 class _Topic:
@@ -172,79 +177,105 @@ _GPS_STATES = {0: "等待定位", 1: "质量观察", 2: "融合中", 3: "失锁�
                4: "重新捕获", 5: "等待EKF"}
 _GPS_STATES_V2 = {0: "等待定位", 1: "仅位置锚定", 2: "连续跟踪", 3: "推算不可信",
                   4: "重新捕获", 5: "等待EKF"}
-_GPS_REASONS = {0: "无", 1: "输入无效", 2: "重复", 3: "时间倒退", 4: "过期",
-                5: "未就绪", 6: "质量观察", 7: "跳点", 8: "创新超限",
-                9: "数值异常", 10: "水平重置", 11: "IMU过期", 12: "无定位",
-                13: "速度创新超限", 14: "定位质量不足"}
-_GPS_RECOVERY_REASONS = {0: "无", 1: "首次定位", 2: "辅助失锁", 3: "滤波器重启",
-                         4: "数值恢复", 5: "连续拒绝恢复"}
 
 
-def _gps_lines(snapshot, error):
-    """分别显示自身观测、融合结果和参考校验，不把新诊断帧当新定位。"""
+def _ekf_sensor_topic(snapshot, error):
+    """使用 UGEKF 自身快照与质量；仅样本超龄可显示为历史，断链仍由 _Topic 隐藏。"""
+    topic = _Topic(snapshot, "ugekf", error)
+    topic.invalid = {name: reason for name, reason in topic.invalid.items()
+                     if reason not in ("gps_measurement_stale", "imu_baro_stale")}
+    for rule in (ekf_gps_invalid_fields, ekf_baro_invalid_fields):
+        for field, reason in rule(topic.data, include_stale=False).items():
+            topic.invalid.setdefault(field, reason)
+    return topic
+
+
+def _value(topic, name, formatter=str, gate=""):
+    """保留字段有效性判断，将重复的缺值说明缩成占位符。"""
+    text = topic.field(name, formatter, gate)
+    return "--" if text.startswith("--") else text
+
+
+def _enum(topic, name, choices, gate=""):
+    text = topic.enum(name, choices, gate)
+    return "--" if text.startswith("--") else text
+
+
+def _position_topic(snapshot, error):
+    """优先使用 UGEKF 定位；旧固件整组回退到 UGPS，避免混用原点。"""
+    topic = _ekf_sensor_topic(snapshot, error)
     gps = _Topic(snapshot, "ugps", error)
-    if not gps.sample:
-        reason = gps.reason if gps.reason != "未收到" else "未上报；旧固件可能不支持"
-        return ["GPS诊断：" + _missing(reason)]
-    gps.invalid = dict(gps.invalid)
-    for field, reason in ugps_invalid_fields(gps.data).items():
-        gps.invalid.setdefault(field, reason)
+    if topic.data.get("gps_flags") is not None or not gps.sample:
+        return topic
+    aliases = {
+        "gps_lat_e7": "lat_e7", "gps_lon_e7": "lon_e7",
+        "gps_n": "meas_n_mm", "gps_e": "meas_e_mm",
+        "pN": "est_n_mm", "pE": "est_e_mm", "gps_flags": "flags",
+        "gps_state": "state", "gps_origin_id": "origin_id",
+        "gps_rx_age_ms": "rx_age_ms", "gps_fuse_age_ms": "fuse_age_ms",
+    }
+    invalid = dict(gps.invalid)
+    invalid.update(ugps_invalid_fields(gps.data))
+    original = gps.data
+    gps.data = {name: original.get(source) for name, source in aliases.items()}
+    gps.invalid = {name: invalid[source] for name, source in aliases.items() if source in invalid}
+    for name in ("gps_n", "gps_e", "pN", "pE"):
+        if _number(gps.data[name]):
+            gps.data[name] /= 1000
+    # UGPS 的水平估计有效性已由自身 flags 判断，不混用另一帧的 EKF 标志。
+    gps.data["fl"] = 2
+    gps.data["_states"] = _GPS_STATES_V2 if original.get("schema") == 2 else _GPS_STATES
+    return gps
 
-    def bit(index):
-        return gps.field("flags", lambda flags: "是" if int(flags) & (1 << index) else "否")
 
-    def pair(north, east):
-        return (gps.field(north, lambda n: f"{n / 1000:+.3f}") + ", " +
-                gps.field(east, lambda n: f"{n / 1000:+.3f}"))
-
-    latitude = gps.field("lat_e7", lambda n: f"{n / 1e7:+.7f}°")
-    longitude = gps.field("lon_e7", lambda n: f"{n / 1e7:+.7f}°")
-    reference = gps.field("flags", lambda flags:
-                          "已标记验证（非导航就绪）" if int(flags) & 8 else
-                          "安装杆臂/真北未实测确认，非导航就绪")
-    schema2 = gps.data.get("schema") == 2
-    states = _GPS_STATES_V2 if schema2 else _GPS_STATES
-    lines = [
-        f"GPS融合  状态：{gps.enum('state', states)}  原因：{gps.enum('reason', _GPS_REASONS)}  辅助有效：{bit(2)}",
-        f"      测量有效：{bit(5)}  位置锚定：{bit(1)}  速度可信：{bit(8) if schema2 else _missing('旧协议未上报')}",
-        f"自身定位（纬,经）：{latitude}, {longitude}  样本：{gps.field('sample_seq')}",
-        f"      接收龄：{gps.field('rx_age_ms', lambda n: f'{n}ms')}  融合龄：{gps.field('fuse_age_ms', lambda n: f'{n}ms')}  原点ID：{gps.field('origin_id')}",
-        f"      NE测量(m)：{pair('meas_n_mm', 'meas_e_mm')}  NE估计(m)：{pair('est_n_mm', 'est_e_mm')}",
-        f"      NE创新(m)：{pair('innov_n_mm', 'innov_e_mm')}  NIS：{gps.field('nis_milli', lambda n: f'{n / 1000:.3f}')}",
-        f"      {'位置R' if schema2 else 'R配置'}(m²)：{gps.field('r_var_cm2', lambda n: f'{n / 10000:.4f}')}  Pnn/ne/ee(m²)："
-        + "/".join(gps.field(name, lambda n: f"{n / 10000:.4f}") for name in ('pnn_cm2', 'pne_cm2', 'pee_cm2')),
-    ]
-    if schema2:
-        # 恢复前后值按各自 mask 显示；它们是历史事件，不代替当前连续估计。
-        lines.extend([
-            f"      速度来源：{gps.enum('velocity_source', {0: '未知', 1: 'RMC', 2: '位置更新逐渐约束'})}  "
-            f"质量来源：{gps.enum('quality_source', {0: '配置/未知', 1: '设备报告'})}  "
-            f"速度融合龄：{gps.field('vel_fuse_age_ms', lambda n: f'{n}ms')}",
-            f"      NE速度测量(m/s)：{pair('meas_vn_mmps', 'meas_ve_mmps')}  "
-            f"NE速度估计(m/s)：{pair('est_vn_mmps', 'est_ve_mmps')}",
-            f"      速度NIS：{gps.field('vel_nis_milli', lambda n: f'{n / 1000:.3f}')}  "
-            f"速度R(m²/s²)：{gps.field('vel_r_var_cm2ps2', lambda n: f'{n / 10000:.4f}')}  Pvnn/ne/ee："
-            + "/".join(gps.field(name, lambda n: f"{n / 10000:.4f}")
-                       for name in ('pvn_cm2ps2', 'pvne_cm2ps2', 'pve_cm2ps2')),
-            f"      最近恢复：{gps.enum('recovery_reason', _GPS_RECOVERY_REASONS)}  "
-            f"恢复龄：{gps.field('reset_age_ms', lambda n: f'{n}ms')}  "
-            f"无定位计数：{gps.field('no_fix_count')}",
-            f"      恢复前 NE(m)：{pair('reset_before_n_mm', 'reset_before_e_mm')}  "
-            f"NE速度(m/s)：{pair('reset_before_vn_mmps', 'reset_before_ve_mmps')}",
-            f"      恢复后锚点 NE(m)：{pair('reset_after_n_mm', 'reset_after_e_mm')}  "
-            f"NE速度(m/s)：{pair('reset_after_vn_mmps', 'reset_after_ve_mmps')}",
-            f"      速度接受/拒绝：{gps.field('vel_accept_count')}/{gps.field('vel_reject_count')}",
-        ])
-    else:
-        lines.append("      速度来源/速度融合龄/恢复前后值：" + _missing("旧协议未上报"))
-    lines.extend([
-        f"      接受/拒绝/重置：{gps.field('accept_count')}/{gps.field('reject_count')}/{gps.field('reset_count')}  "
-        f"重复/丢样/输入拒绝：{gps.field('duplicate_count')}/{gps.field('drop_count')}/{gps.field('input_reject_count')}",
-        f"      参考：{reference}",
-        ("      接收、位置/速度融合及恢复年龄分别记录；未知速度先验不算速度观测。" if schema2 else
-         "      接收与融合年龄分开；R为配置方差，不是接收机报告精度。"),
-    ])
+def _ekf_position_lines(snapshot, error):
+    """定位最多四行；没有有效坐标时合并成一行状态。"""
+    topic = _position_topic(snapshot, error)
+    data = topic.data
+    if topic.reason:
+        return [f"GPS：{topic.reason}"]
+    flags, fl = data.get("gps_flags"), data.get("fl")
+    age, fused = data.get("gps_rx_age_ms"), data.get("gps_fuse_age_ms")
+    historical = not _number(age) or age > EKF_GPS_STALE_MS or data.get("gps_state") in (3, 4)
+    gate = "" if type(fl) is int and fl & 2 else "EKF无效"
+    state = _enum(topic, "gps_state", data.get("_states", _GPS_STATES_V2))
+    latitude = _value(topic, "gps_lat_e7", lambda n: f"{n / 1e7:+.7f}°")
+    longitude = _value(topic, "gps_lon_e7", lambda n: f"{n / 1e7:+.7f}°")
+    n = _value(topic, "pN", lambda n: f"{n:+.3f}", gate)
+    e = _value(topic, "pE", lambda n: f"{n:+.3f}", gate)
+    if latitude == longitude == n == e == "--":
+        return [f"GPS：{state if state != '--' else '未上报'}  定位/水平位置暂无有效数据"]
+    anchored = type(flags) is int and flags & 2
+    aiding = (anchored and flags & 4 and data.get("gps_state") in (1, 2)
+              and _number(fused) and 0 <= fused <= 5000)
+    label = gate or ("原点未知" if flags is None else "未锚定" if not anchored else
+                     "辅助" if aiding else "推算")
+    lines = [f"GPS：{state}  原点={_value(topic, 'gps_origin_id')}  "
+             f"接收={_value(topic, 'gps_rx_age_ms', lambda n: f'{n}ms')}  "
+             f"融合={_value(topic, 'gps_fuse_age_ms', lambda n: f'{n}ms')}"]
+    if latitude != "--" or longitude != "--":
+        lines.append(f"GPS经纬度：{latitude}, {longitude}  {'历史' if historical else '当前'}")
+    lines.append(f"EKF XY(m 北/东)：{n}, {e}  {label}")
+    gn, ge = (_value(topic, name, lambda n: f"{n:+.3f}") for name in ("gps_n", "gps_e"))
+    if gn != "--" or ge != "--":
+        lines.append(f"GPS XY(m 北/东)：{gn}, {ge}  {'历史' if historical else '当前'}")
     return lines
+
+
+def _imu_baro_lines(snapshot, error):
+    """四个气压原值合并为两行，年龄用于区分当前与历史。"""
+    topic = _ekf_sensor_topic(snapshot, error)
+    if topic.reason:
+        return [f"IMU气压：{topic.reason}"]
+    values = [_value(topic, name, lambda n: f"{n:.3f}") for name in (
+        "imu_baro_pressure", "imu_baro_pressure_contrast", "imu_baro_temperature", "imu_baro_height")]
+    if all(value == "--" for value in values):
+        return ["IMU气压：" + ("未上报" if topic.data.get("imu_baro_valid") is None else "无有效数据")]
+    age = topic.data.get("imu_baro_age_ms")
+    label = "历史" if not _number(age) or age > EKF_BARO_STALE_MS else "当前"
+    return [f"IMU气压：{values[0]}  参考：{values[1]}  {label}",
+            f"IMU温度：{values[2]}  高度：{values[3]}  "
+            f"龄={_value(topic, 'imu_baro_age_ms', lambda n: f'{n}ms')}（原值）"]
 
 
 def display_width(text):
@@ -271,127 +302,87 @@ def _fit_line(text, width):
 
 
 def render_panel(snapshot, *, width=100, endpoint=DEFAULT_URL, error=None):
-    """将 GroundStationSnapshot 字典渲染为纯文本，不联网、不读时钟、不产生 ANSI。"""
+    """紧凑监视面板：状态合并，诊断计数留在快照和日志中。"""
     width = max(1, int(width))
-    ekf = _Topic(snapshot, "ugekf", error)
-    ctl = _Topic(snapshot, "ugctl", error)
-    wrm = _Topic(snapshot, "ugwrm", error)
-    bat = _Topic(snapshot, "ugbat", error)
-    rdss = _Topic(snapshot, "ugrds", error)
+    ekf, ctl, wrm, bat, rdss = (_Topic(snapshot, name, error) for name in
+                               ("ugekf", "ugctl", "ugwrm", "ugbat", "ugrds"))
     link = _mapping(_mapping(snapshot).get("device_link"))
-    link_status = _LINK_NAMES.get(link.get("status"), "未知")
-    interface_status = f"不可用：{error}" if error else ("正常" if isinstance(snapshot, Mapping) else "不可用")
+    status = "接口不可用" if error or not isinstance(snapshot, Mapping) else _LINK_NAMES.get(link.get("status"), "未知")
+    experiment = _mapping(_mapping(snapshot).get("experiment"))
+    recording = ""
+    if experiment:
+        state = experiment.get("status")
+        state = {"recording": "记录中", "active": "记录中", "idle": "未开始记录",
+                 "stopped": "记录停止", "closed": "记录结束", "error": "记录错误",
+                 "degraded": "记录有丢失", "starting": "记录启动中"}.get(state, "记录未知") if isinstance(state, str) else "记录未知"
+        drops = experiment.get("dropped_records")
+        drop_text = str(drops) if type(drops) is int and drops >= 0 else "--"
+        recording = " | 记录状态未知" if error else f" | {state} 丢记录={drop_text}"
+    lines = [f"滑翔机 | {status}{recording}"]
+    # 只有实际报错时额外占一行，正常时不展示长路径和说明。
+    if error:
+        lines.append(f"接口错误：{error}")
+    elif experiment.get("last_error"):
+        lines.append(f"记录错误：{experiment['last_error']}")
+
+    fl = ekf.data.get("fl")
+    gate = "" if type(fl) is int and fl & 2 else "EKF无效"
+    note = ekf.reason or gate
+    angles = [_value(ekf, name, lambda n: f"{n:+.2f}°", gate) for name in ("pitch_deg", "roll_deg", "yaw_deg")]
+    lines.append(f"姿态：Pitch {angles[0]}  Roll {angles[1]}  Yaw {angles[2]}" + (f"  {note}" if note else ""))
+    battery_age = bat.data.get("sample_age_ms")
+    battery_gate = ("无效" if bat.data.get("valid") != 1 else
+                    "过期" if not _number(battery_age) or not 0 <= battery_age <= 500 else "")
+    voltage = _value(bat, "filtered_mv", lambda n: f"{n / 1000:.3f} V", battery_gate)
+    lines.append(f"深度：{_value(ekf, 'depth', lambda n: f'{n:.3f} m', gate)}  电池：{voltage}")
+    lines.extend(_ekf_position_lines(snapshot, error))
+    lines.extend(_imu_baro_lines(snapshot, error))
+    if ekf.data.get("pressure_status") is not None:
+        lines.append(f"水压：{ekf.reason}" if ekf.reason else format_ekf_pressure(ekf.data))
 
     ref = wrm.data.get("ref_kind")
-    pitch_gate = ("反馈无效" if wrm.data.get("data_fresh") != 1 else
+    pitch_gate = ("反馈过期" if wrm.data.get("data_fresh") != 1 else
                   "跨度无效" if wrm.data.get("span_valid") != 1 else
                   "无有效参考" if ref not in (1, 2) else "")
-    pitch_label = "观测范围/未校准" if ref == 1 else "校准行程"
-    pitch = wrm.field("stroke_percent", lambda n: f"{n:.2f}%（{pitch_label}）", pitch_gate)
-    old_wrm = wrm.data.get("schema") == 2
-    roll_gate = "旧协议未上报" if old_wrm else (
-        "未标定" if wrm.data.get("roll_valid") == 0 else
-        "参考未知" if wrm.data.get("roll_valid") != 1 else "")
-    roll = wrm.field("roll_percent", lambda n: f"{n:.2f}%（脉冲估算）", roll_gate)
-
-    flags = ekf.data.get("fl")
-    ekf_gate = "" if _number(flags) and int(flags) == flags and int(flags) & 2 else "EKF无效"
-    angle = lambda name: ekf.field(name, lambda n: f"{n:+.2f}°", ekf_gate)
-    depth = ekf.field("depth", lambda n: f"{n:.3f} m", ekf_gate)
-    calib_gate = "旧协议未上报" if old_wrm else ""
-    calib = wrm.enum("calib_state", _CALIB_STATES, calib_gate)
-    hold = wrm.enum("calib_hold", {0: "否", 1: "校准接管" if wrm.data.get("calib_state") == 1 else "等待中立"}, calib_gate)
-    calib_fail = wrm.enum("calib_fail", _CALIB_FAILURES, calib_gate)
-
+    old = wrm.data.get("schema") == 2
+    roll_gate = "未上报" if old else "未标定" if wrm.data.get("roll_valid") != 1 else ""
+    pitch = _value(wrm, "stroke_percent", lambda n: f"{n:.2f}%", pitch_gate)
+    roll = _value(wrm, "roll_percent", lambda n: f"{n:.2f}%", roll_gate)
+    pitch_note = wrm.reason or pitch_gate or ("校准" if ref == 2 else "观测")
+    roll_note = wrm.reason or roll_gate or "估算"
+    lines.append(f"轴位：Pitch {pitch}({pitch_note})  Roll {roll}({roll_note})")
+    calib = _enum(wrm, "calib_state", _CALIB_STATES, "未上报" if old else "")
+    detail = ""
+    if not wrm.reason and not old:
+        if wrm.data.get("calib_fail") not in (None, 0):
+            detail = "  " + _enum(wrm, "calib_fail", _CALIB_FAILURES)
+        elif wrm.data.get("calib_state") == 1:
+            detail = "  P:" + _enum(wrm, "home_state", _PITCH_STATES) + " R:" + _enum(wrm, "roll_home_state", _ROLL_STATES)
+        elif wrm.data.get("calib_hold") == 1:
+            detail = "  等待中立"
+    lines.append(f"校准：{calib}{detail}")
     def limit(bit):
-        def level(value):
-            if int(value) != value or not 0 <= value <= 15:
-                return _missing("限位位图无效")
-            return "触发" if (int(value) & (1 << bit)) == 0 else "释放"
-        return wrm.field("limit_bits", level)
+        return _value(wrm, "limit_bits", lambda n: ("触发" if int(n) & (1 << bit) == 0 else "释放")
+                      if int(n) == n and 0 <= n <= 15 else "--")
+    lines.append(f"限位：P头 {limit(1)} P尾 {limit(3)} R0% {limit(0)} R100% {limit(2)}")
 
-    sample_age = bat.data.get("sample_age_ms")
-    bat_gate = ("数据无效" if bat.data.get("valid") != 1 else
-                "采样年龄未知" if not _number(sample_age) or sample_age < 0 else
-                "采样过期" if sample_age > 500 else "")
-    voltage = bat.field("filtered_mv", lambda n: f"{n / 1000:.3f} V", bat_gate)
-    # 电压和有效性共用同一条件；板端 valid=1 但采样过期时不能仍显示有效。
-    battery_valid = bat.field("valid", lambda n: "是" if (
-        n == 1 and not bat_gate and "filtered_mv" not in bat.invalid and
-        _number(bat.data.get("filtered_mv"))) else "否")
-    pid_running = ctl.data.get("mode") in (1, 2) and ctl.data.get("armed") == 1
-    phase_gate = "" if (pid_running and ctl.data.get("mode") == 2 and
-                         ctl.data.get("output_valid") == 1) else "未运行"
-    pitch_sp = ctl.field("pitch_sp_deg", lambda n: f"{n:+.2f}°",
-                         "未运行" if not pid_running else
-                         "" if ctl.data.get("output_valid") == 1 else "算法输出无效")
-    crc = ctl.field("active_crc", lambda n: (
-        f"0x{int(n):08X}" if int(n) == n and 0 <= n <= 0xFFFFFFFF else _missing("CRC无效")))
-
-    def coordinate(prefix, flag, reason):
-        gate = "" if rdss.data.get(flag) == 1 else reason
-
-        def degrees(limit):
-            return lambda n: (f"{n / 1e7:+.7f}°" if int(n) == n and -limit <= n <= limit
-                              else _missing("坐标无效"))
-
-        return (rdss.field(prefix + "_latitude_deg_e7", degrees(900_000_000), gate) + ", " +
-                rdss.field(prefix + "_longitude_deg_e7", degrees(1_800_000_000), gate))
-
-    yes_no = {0: "否", 1: "是"}
-
-    lines = [
-        "水下滑翔机 · 只读监视   刷新约5Hz",
-        f"接口 {endpoint}  {interface_status}",
-        f"板端：{link_status if not error else '未知'}  （本窗口不发送控制）",
-        *_rudder_lines(snapshot, error),
-        f"轴位置  Pitch：{pitch}",
-        f"        Roll ：{roll}",
-        f"校准：{calib}  保持：{hold}  原因：{calib_fail}",
-        f"阶段  Pitch：{wrm.enum('home_state', _PITCH_STATES)}  Roll：{wrm.enum('roll_home_state', _ROLL_STATES, calib_gate)}",
-        f"限位  PB3 roll 0%：{limit(0)}   PB4 pitch头：{limit(1)}",
-        f"      PB5 roll100%：{limit(2)}   PD7 pitch尾：{limit(3)}",
-        f"EKF   Pitch：{angle('pitch_deg')}   Roll：{angle('roll_deg')}",
-        f"      Yaw：{angle('yaw_deg')}   Depth：{depth}（向下为正）",
-        f"电池  滤波电压：{voltage}  有效：{battery_valid}",
-        f"北斗  信号：{rdss.enum('signal_good', {0: '弱/无', 1: '良好'})}  就绪：{rdss.enum('ready_to_send', yes_no)}  结果：{rdss.enum('last_result', _RDSS_RESULTS)}",
-        f"      待发：{rdss.enum('pending', yes_no)}  等回执：{rdss.enum('waiting_ack', yes_no)}  模块确认：{rdss.field('sent_count')}  SEND OK：{rdss.field('send_ok_count')}",
-        f"      尝试：{rdss.field('attempt_count')}  拒绝：{rdss.field('reject_count')}  超时：{rdss.field('timeout_count')}  UART失败：{rdss.field('uart_fail_count')}",
-        f"      卡号已知：{rdss.enum('card_id_known', yes_no)}  不匹配：{rdss.enum('card_mismatch', yes_no)}  目标接收：{rdss.field('goto_received_count')}",
-        f"缓存定位（非实时）：{coordinate('local', 'has_cached_fix', '无缓存定位')}",
-        f"目标坐标（纬,经）：{coordinate('target', 'target_valid', '目标无效')}",
-        "北斗模块确认不代表对端送达；缓存定位年龄未上报。",
-        *_gps_lines(snapshot, error),
-        f"PID   模式：{ctl.enum('mode', _PID_MODES)}  ARM：{ctl.enum('armed', {0: '否', 1: '是'})}  阶段：{ctl.enum('phase', _PID_PHASES, phase_gate)}",
-        f"      故障：{ctl.enum('fault', _PID_FAULTS)}  算法故障：{ctl.enum('core_fault', _CORE_FAULTS)}",
-        f"PID请求 深度：{ctl.field('target_depth', lambda n: f'{n:.3f} m')}  Pitch：{ctl.field('target_pitch_deg', lambda n: f'{n:+.2f}°')}",
-        f"PID算法 Pitch设定：{pitch_sp}  （PID状态不代表当前执行来源）",
-        f"PID参数 有效：{ctl.enum('pid_valid', {0: '否', 1: '是'})}  active_crc：{crc}",
-        "PID 整套参数：当前固件未上报（Kp/Ki/Kd/限幅等）",
-        "左右实际 PWM：当前固件未上报（有方向 % / μs）",
-        f"数据 EKF：{ekf.age()}  CTL：{ctl.age()}",
-        f"     WRM：{wrm.age()}  RDSS：{rdss.age()}",
-        "限位0=触发/1=释放。Ctrl+C退出监视。",
-    ]
-    experiment = _mapping(_mapping(snapshot).get("experiment"))
-    if experiment:
-        raw_status = experiment.get("status")
-        if not isinstance(raw_status, str):
-            raw_status = "未知"
-        status = {
-            "recording": "记录中", "active": "记录中", "idle": "未开始",
-            "stopped": "已停止", "closed": "已结束", "error": "记录失败",
-            "degraded": "记录不完整", "starting": "正在开始",
-        }.get(raw_status, raw_status)
-        dropped = experiment.get("dropped_records")
-        dropped_text = str(dropped) if type(dropped) is int and dropped >= 0 else "未知"
-        if error:
-            status, dropped_text = "接口不可用", "未知"
-        # 记录状态放在顶部，小终端也能看见；目录仅供定位本机实验文件。
-        lines[3:3] = [f"实验记录：{status}  丢记录：{dropped_text}",
-                      f"记录目录：{experiment.get('directory') or '--'}"]
-        if experiment.get("last_error"):
-            lines.insert(5, f"记录错误：{experiment['last_error']}")
+    mode = _enum(ctl, "mode", _PID_MODES)
+    pid_status = f"PID：{mode}  ARM={_value(ctl, 'armed')}  故障={_enum(ctl, 'fault', _PID_FAULTS)}"
+    if not ctl.reason and ctl.data.get("core_fault") not in (None, 0):
+        pid_status += f"  核心={_enum(ctl, 'core_fault', _CORE_FAULTS)}"
+    lines.append(pid_status + (f"  {ctl.reason}" if ctl.reason else ""))
+    active = not ctl.reason and ctl.data.get("mode") in (1, 2) and ctl.data.get("armed") == 1
+    if active:
+        setpoint_gate = "" if ctl.data.get("output_valid") == 1 else "无有效输出"
+        phase = (_enum(ctl, "phase", _PID_PHASES)
+                 if ctl.data.get("mode") == 2 and not setpoint_gate else "")
+        lines.append(f"PID目标：{phase} 深度 {_value(ctl, 'target_depth', lambda n: f'{n:.3f}m')}  "
+                     f"Pitch {_value(ctl, 'target_pitch_deg', lambda n: f'{n:+.2f}°')}  "
+                     f"设定 {_value(ctl, 'pitch_sp_deg', lambda n: f'{n:+.2f}°', setpoint_gate)}"
+                     + (f" {setpoint_gate}" if setpoint_gate else ""))
+    lines.append(f"北斗：{_enum(rdss, 'signal_good', {0: '弱/无', 1: '良好'})}  "
+                 f"短信={_enum(rdss, 'last_result', _RDSS_RESULTS)}" + (f"  {rdss.reason}" if rdss.reason else ""))
+    lines.extend(_rudder_lines(snapshot, error))
     return "\n".join(_fit_line(line, width) for line in lines)
 
 

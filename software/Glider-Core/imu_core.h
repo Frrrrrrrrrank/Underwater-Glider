@@ -107,6 +107,20 @@ typedef struct
     uint32_t updated;
 } IMU_BaroData;
 
+/* 气压计只读快照：四个 float 保留模块原始单位，不作高度/压力换算。
+ * received 表示曾收到 0x32 气压帧，不能由其他 IMU 帧或 updated 推断。
+ * update_tick_ms 是该气压帧完成解析的板端毫秒时刻，不是传感器采样时刻。 */
+typedef struct
+{
+    float height;
+    float temperature;
+    float pressure;
+    float pressure_contrast;
+    uint32_t update_seq;
+    uint32_t update_tick_ms;
+    uint32_t received;
+} IMU_BaroSnapshot;
+
 /* Version information */
 typedef struct
 {
@@ -190,6 +204,10 @@ uint32_t IMU_Core_GetQuaternion(IMU_Quaternion *quat);
  * @return 1 if data is valid/updated, 0 otherwise
  */
 uint32_t IMU_Core_GetBaroData(IMU_BaroData *baro);
+
+/* 跨任务一致复制最新气压帧，不清除 GetBaroData 使用的 updated 标志。
+ * 返回 received；无气压帧时复制零初始化快照，空指针返回0。仅任务上下文调用。 */
+uint32_t IMU_Core_CopyBaroSnapshot(IMU_BaroSnapshot *snapshot);
 
 /**
  * @brief Get IMU version information

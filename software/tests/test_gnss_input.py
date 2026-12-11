@@ -90,17 +90,35 @@ void EthernetUartDriver_OnTxComplete(UART_HandleTypeDef *h) { (void)h; }
 void DisplacementSensor_OnRxComplete(UART_HandleTypeDef *h) { (void)h; }
 void IMU_OnUART_RxComplete(UART_HandleTypeDef *h) { (void)h; }
 
-static void feed_line(const char *line)
+static void queue_line(const char *line)
 {
   size_t i;
   for (i = 0U; line[i] != '\0'; ++i)
   { *rx_byte = (uint8_t)line[i]; HAL_UART_RxCpltCallback(&uart); }
   *rx_byte = '\n'; HAL_UART_RxCpltCallback(&uart);
-  if (setjmp(escape_rx) == 0) { GliderCore_RunRxTask(); }
 }
 static void drain_rx(void)
 {
   if (setjmp(escape_rx) == 0) { GliderCore_RunRxTask(); }
+}
+static void feed_line(const char *line)
+{
+  queue_line(line);
+  drain_rx();
+}
+
+/* 供 FP32 集成测试调用固件的 UART 接收中断回调和接收任务。 */
+GnssSample test_uart_receive(const char *line, uint32_t arrival_ms, uint32_t drain_ms)
+{
+  const unsigned previous = sample_count;
+  if (rx_byte == NULL) { GliderCore_Init(&uart); }
+  tick = arrival_ms;
+  queue_line(line);
+  tick = drain_ms;
+  drain_rx();
+  assert(sample_count == previous + 1U);
+  assert(raw_time == (uint64_t)drain_ms * 1000ULL && strcmp(raw_line, line) == 0);
+  return samples[previous];
 }
 static void feed_bytes(const uint8_t *data, size_t length)
 {
@@ -237,6 +255,47 @@ int main(int argc, char **argv)
     feed_body("GNRMC,062500.00,A,3015.0000,N,12030.0000,E,0,0,051126,,,A");
     assert(sample_count == 1U && raw_uart_drop == 90U && tx_count == 0U);
   }
+  else if (strcmp(argv[1], "lf_fifo_wrap") == 0)
+  {
+    const char *line = "$GNRMC,090725.00,A,2247.77709,N,11402.13220,E,0.00,,261126,,,A,V*24\r";
+    tick = UINT32_MAX - 20U;
+    (void)GliderTime_NowUs();
+    /* 先将写指针推近环尾，再跨越环尾和 32 位毫秒计数的回绕点。 */
+    uint8_t pad[480] = {0};
+    pad[479] = '\n';
+    feed_bytes(pad, sizeof(pad));
+    tick = UINT32_MAX - 10U;
+    queue_line(line);
+    tick = 5U;
+    queue_line(line);
+    tick = 15U;
+    drain_rx();
+    assert(sample_count == 2U && samples[0].seq + 1U == samples[1].seq);
+    assert(samples[0].t_rx_us == (uint64_t)(UINT32_MAX - 10U) * 1000ULL);
+    assert(samples[1].t_rx_us == ((1ULL << 32) + 5U) * 1000ULL);
+    assert(raw_time == ((1ULL << 32) + 15U) * 1000ULL && raw_uart_drop == 0U);
+  }
+  else if (strcmp(argv[1], "checksum_collision_after_loss") == 0)
+  {
+    const char *line = "$GNRMC,090725.00,A,2247.77709,N,11402.13220,E,0.00,,261126,,,A,V*24\r";
+    const size_t split = 18U;
+    queue_line(line);
+    const size_t padding = 511U - strlen(line) - 1U - split;
+    for (size_t i = 0U; i < padding; ++i)
+    { *rx_byte = (i + 1U == padding) ? '\n' : 'X'; HAL_UART_RxCpltCallback(&uart); }
+    for (size_t i = 0U; i < split; ++i)
+    { *rx_byte = (uint8_t)line[i]; HAL_UART_RxCpltCallback(&uart); }
+    /* 两个相同字节的异或为零，所以丢失它们后这条 RMC 仍能通过校验。 */
+    for (unsigned i = 0U; i < 2U; ++i)
+    { *rx_byte = 'X'; HAL_UART_RxCpltCallback(&uart); }
+    drain_rx();
+    assert(sample_count == 1U && raw_uart_drop == 2U);
+    feed_line(line + split);
+    assert(strcmp(raw_line, line) == 0 && raw_count == 3U && sample_count == 1U);
+    feed_line(line);
+    assert(sample_count == 2U && samples[1].seq == 2U && raw_count == 4U);
+    assert(GliderCore_GetRxOverflowCount() == 2U);
+  }
   else { assert(0); }
   assert(critical_depth == 0U);
   return 0;
@@ -252,6 +311,18 @@ def sentence(fields):
     return f"${body}*{checksum:02X}"
 
 
+def write_uart_fixture(work):
+    (work / "main.h").write_text(MAIN_STUB, encoding="utf-8")
+    (work / "peers.h").write_text(PEERS_STUB, encoding="utf-8")
+    (work / "cmsis_os.h").write_text("#include <stdint.h>\nvoid osDelay(uint32_t);\n", encoding="utf-8")
+    (work / "FreeRTOS.h").write_text("/* 主机测试用的调度器头文件。 */\n", encoding="utf-8")
+    (work / "task.h").write_text(
+        "void test_enter_critical(void);\nvoid test_exit_critical(void);\n"
+        "#define taskENTER_CRITICAL() test_enter_critical()\n"
+        "#define taskEXIT_CRITICAL() test_exit_critical()\n", encoding="utf-8")
+    (work / "harness.c").write_text(HARNESS, encoding="utf-8")
+
+
 class GnssInputHostTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -265,15 +336,7 @@ class GnssInputHostTests(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory(prefix="gnss_input_", dir=tmp_root)
         cls.addClassCleanup(cls.tmp.cleanup)
         work = Path(cls.tmp.name)
-        (work / "main.h").write_text(MAIN_STUB, encoding="utf-8")
-        (work / "peers.h").write_text(PEERS_STUB, encoding="utf-8")
-        (work / "cmsis_os.h").write_text("#include <stdint.h>\nvoid osDelay(uint32_t);\n", encoding="utf-8")
-        (work / "FreeRTOS.h").write_text("/* 主机不启动调度器。 */\n", encoding="utf-8")
-        (work / "task.h").write_text(
-            "void test_enter_critical(void);\nvoid test_exit_critical(void);\n"
-            "#define taskENTER_CRITICAL() test_enter_critical()\n"
-            "#define taskEXIT_CRITICAL() test_exit_critical()\n", encoding="utf-8")
-        (work / "harness.c").write_text(HARNESS, encoding="utf-8")
+        write_uart_fixture(work)
         cls.env = dict(os.environ)
         cls.env["PATH"] = str(Path(compiler).parent) + os.pathsep + cls.env.get("PATH", "")
         cls.env.update(TMP=str(work), TEMP=str(work), TMPDIR=str(work))
@@ -358,14 +421,24 @@ class GnssInputHostTests(unittest.TestCase):
     def test_receive_timestamp_precedes_downstream_callback_delay(self):
         self.run_case("before_callback")
 
+    def test_shore_rmc_trailing_v_preserves_position_but_not_bad_input(self):
+        # 2026-11-20 岸上原句：保留原校验和；航向为空，只有位置。
+        line = "$GNRMC,111447.00,A,2247.77204,N,11402.12330,E,0.12,,201126,,,A,V*27"
+        values = [int(v) for v in self.run_case("decode", line).split()]
+        self.assertEqual(values[3:], [20261120, 40487000, 227962007, 1140353883, 31])
+        fields = line[1:].split("*")[0].split(",")
+        for key, value in (("2", "V"), ("12", "N")):
+            with self.subTest(key=key):
+                self.assertEqual(self.decode(fields, **{key: value})[5:], [0, 0, 73])
+        self.assertEqual(self.decode(fields, **{"3": "2260.00000"})[0], 0)
+        self.assertEqual(int(self.run_case("decode", line[:-2] + "00").split()[0]), 0)
+
     def test_no_fix_events_require_checksum_and_utc_but_not_coordinates(self):
         fields = ["GNRMC", "235959.999", "V", "", "", "", "", "", "", "311226", "", "", "N"]
         values = self.decode(fields)
         self.assertEqual(values, [1, 42, 123456789, 20261231, 86399999, 0, 0, 73])
         self.assertEqual(self.decode(**{"12": "N"})[7], 73)
         self.assertEqual(self.decode(fields[:-1] + ["E"])[7], 73)
-        active = ["GNRMC", "000000.000", "A", "3015.0", "N", "12030.0", "E", "10", "90", "010127", "", "", "A", "V"]
-        self.assertEqual(self.decode(active)[3:8], [20270101, 0, 0, 0, 73])
         for utc, date in (("240000", "311226"), ("235959", "311126")):
             self.assertEqual(self.decode(fields, **{"1": utc, "9": date})[0], 0)
         raw = sentence(fields)
@@ -412,6 +485,12 @@ class GnssInputHostTests(unittest.TestCase):
 
     def test_uart_ring_lost_bytes_have_separate_counter(self):
         self.run_case("raw_ring_loss")
+
+    def test_queued_lf_timestamps_cross_ring_and_hal_tick_wrap(self):
+        self.run_case("lf_fifo_wrap")
+
+    def test_dropped_bytes_preserve_raw_but_suppress_spliced_gnss_fix(self):
+        self.run_case("checksum_collision_after_loss")
 
 
 if __name__ == "__main__":

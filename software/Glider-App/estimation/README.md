@@ -5,6 +5,64 @@
 内部采用 NED（北、东、下）/ FRD（前、右、下），位置/速度参考点为 IMU。
 GNSS 观测属于天线相位中心，压力提供独立深度观测，RMC 不生成高度观测。
 
+## MS5837 水压深度输入
+
+当前压力驱动默认选择 `MS5837-30BA`，从 GitHub `master` 的 `226b3e9`
+选择性接入 `pressure_sensor_driver.c/.h`；旧 RS485 与 Keller I²C 模式仍由
+`PRESSURE_SENSOR_TYPE` 选择。30BA 与 02BA 的补偿公式不同，不能混选。
+I²C2 使用 PB10=SCL、PB11=SDA，7 位地址 `0x76`。仓库 ver1.1 PCB 的 J24 依次为
+1 SDA、2 SCL、3 3.3V、4 GND，总线开漏并上拉到 3.3V。接线前核对实装板版本和传感器模块针脚。
+`main.c` 保留 `PressureSensorDriver_Init(&huart1)` 兼容入口，I²C模式忽略UART参数。
+
+数据流为 `StartDefaultTask → PressureSensorDriver_Poll → D1/D2原始ADC与PROM补偿`
+→ `PressureSensorReadout` 原子快照 → `EkfBridge_Step/processPressureInput`
+→ `UgEkf_PushDepth → Eskf::updateDepth` → `StateEstimate.out.depth_m`。
+任务约100ms轮询一次时，新压力/温度对约200ms一次（5Hz）；D1开始时刻作为压力采样时间。
+驱动输出绝对 bar 和 ℃，只发布完成校验与补偿的新样本。I²C 失败后立即撤销样本有效位，约 1 秒后
+由压力任务对 STM32 的 I²C2 执行停用、RCC 复位、初始化和滤波配置，再向 MS5837 发复位命令并重读 PROM。
+初始化失败报 `36`，按同一个节拍再试。传感器 CRC 或数值异常沿用探头复位流程。
+
+桥接层按 `depth=(pressure_bar-zero_bar)*100000/(1028*9.81)` 得到向下为正的米。
+`zero_bar` 是空气/水面实测参考，已经包含当地大气压，因此不再减固定101325Pa。
+例如参考1.013bar、当前1.113bar，压力计深度为0.9916m。
+水密度仍沿用1028kg/m³，压力杆臂FRD仍为(-0.32429,+0.01950,+0.02500)m；
+淡水实验或改动安装位置应分别核定密度与杆臂。深度噪声方差及NIS门限本次保持原值。
+
+上电时让设备在空气/水面静置，IMU对齐期间累计30个独立压力样本，进入RUNNING后锁定参考。
+如果传感器晚接或重试导致不足30帧，`g_ekf_pressure_status=7`，需在水面静置后通过Ozone
+写 `g_ekf_pressure_zero_request=1`。EKF任务清除请求并重新采集30帧（约6秒），
+期间运动、压力无效/过期或IMU过期会清空未完成的累计；完成后锁定，水下运行和断传恢复均保留零点。
+该请求只改变压力参考，不重置姿态、GPS原点或水平状态。归零期间控制快照的深度样本序号为0。
+
+每条压力只按独立序号投喂一次；压力年龄须≤600ms，已处理IMU年龄须≤250ms。
+投喂保留原压力采样时刻，32 位 HAL tick 回绕映射到统一 64 位微秒时间。当前核心用收到
+观测时的状态做更新。`pressure_push_count` 统计投喂次数，`out.accept_depth` 和 `out.reject_depth`
+统计融合结果。深度外环使用最近一次成功融合的采样时刻，超过 600 ms 判定过期。被拒绝的观测
+和深度恢复事件都保留上次成功融合的时刻。归零后等到首条成功融合，控制快照才报告有效的深度观测序号。
+
+| Ozone量 | 用途 |
+| --- | --- |
+| `g_pressure_sensor_state.diag` | sensor_type=3为30BA；initialized、last_error、I²C错误、PROM CRC、响应计数 |
+| `g_pressure_sensor_state.i2c_reinit_count` | STM32 I²C2 重初始化尝试次数，和探头复位计数 `diag.reset_count` 分别观察 |
+| `g_pressure_sensor_state.readout` | pressure_bar、temperature_c、pressure_valid、压力seq/tick |
+| `g_ekf_pressure_zero_sample_count/zero_valid/zero_bar` | 归零进度、参考是否锁定、参考压力 |
+| `g_ekf_pressure_status` | 0等传感器；1等对齐/静止；2采零点；3可更新；4压力过期；5等新IMU；6数值无效；7需水面归零 |
+| `g_ekf_pressure_sample_age_ms/stale_count` | 压力样本年龄、被丢弃的不同过期压力帧数 |
+| `g_ekf_depth_meas/pressure_push_count` | 换算深度、交给算法的累计次数 |
+| `g_state_estimate.out` | depth_m、accept_depth、reject_depth、nis_depth、depth_reset_count |
+| `g_state_estimate.depth_measurement_seq`、`depth_measurement_tick_ms` | 控制使用的最近成功深度融合及其采样时刻 |
+
+### 台架验收顺序
+
+1. 核对探头是 `MS5837-30BA`。让艇在水面静置上电，终端录制 `$UGEKF`。检查 `pressure_sensor_type=3`、`pressure_driver_error=0`、`pressure_valid=1`，样本 `pressure_sample_seq` 以约 5 Hz 增长。无有效样本时，先查 3.3V、SDA/SCL、上拉和 I²C/CRC 错误码。
+2. 观察 `pressure_zero_samples` 达到 30、`pressure_zero_valid=1` 和 `pressure_status=3`。遇到状态 7，在水面静止时通过 Ozone 写 `g_ekf_pressure_zero_request=1`，等约 6 秒新样本。有效水面零点锁定后，断传恢复会继续使用该零点。
+3. 在已知水柱深度依次稳定停留，例如探头压力口 0、0.5、1.0 m 后回到水面。核对 `dmeas` 的正方向、比例与回零，同时检查 `accD` 持续增长。`depth` 是 IMU 参考点的估计值，与探头的 `dmeas` 比较时需计入姿态和杆臂。
+4. 记录短暂断传后的恢复和缓慢升降，确认样本年龄、`rejD`、`nisD`、`dreset` 的变化。恒定比例偏差先查水密度，随姿态变化的偏差先查压力杆臂，随升降速度变化的偏差先测采样到更新的延迟。零点和比例确认后，用静态数据评估深度噪声方差，再做深度闭环台架验证。
+
+`software/tests/test_pressure_sensor.py` 与 `test_pressure_bridge.py` 验证补偿、CRC、时序、归零、
+失效恢复和接受门控。`test_ekf_protocol.py` 覆盖真实 C 构帧与站端解析。IMU 内置气压单独回传，
+水下深度观测取自外接压力计。
+
 ## 从硬件到软件
 
 ```text
@@ -13,7 +71,7 @@ GNSS 观测属于天线相位中心，压力提供独立深度观测，RMC 不�
   → main 回调 → EkfTask_PublishGnss → 8 项 FIFO
   → EKF task 每步最多 4 项 → GnssNavigation_Step
   → 固定原点投影 → 正常 p/v 更新或原子 p/v 恢复
-  → StateEstimate 一致快照 → Ethernet task → $UGPS,2 → PC 唯一 recv
+  → StateEstimate 一致快照 → Ethernet task → $UGEKF / $UGPS,2 → PC 唯一 recv
   → CLI monitor/实验 CSV，或 Web StateStore/SessionRecorder
 ```
 
@@ -34,7 +92,7 @@ CLI与Web是两种入口，只能选一个占用设备TCP端口；monitor读取C
 | --- | --- |
 | `Glider-App/common/gnss_sample.h` | `GnssSample`：UTC、接收时间、经纬度、可选NE速度、来源和有效位 |
 | `Glider-Core/glider_rdss_codec.c:GliderRdssCodec_TryMakeGnssSample` | 完整GNRMC → 合格位置样本或NO_FIX事件；坏报文不发布 |
-| `Glider-Core/glider_core.c:process_line` | 记录完整行处理时刻、调用原始行hook和严格builder，与短信业务分流 |
+| `Glider-Core/glider_core.c:ring_push/ring_pop/process_rx_byte/process_line` | UART7 中断将行尾及其到达时刻写入同一槽位。串口任务取出后将到达时刻交给 GNRMC builder，另将组行时刻交给原始采集 |
 | `Core/Src/main.c:GliderCore_OnGnssSample` | 样本转交 `EkfTask_PublishGnss`，不直接调用滤波器 |
 | `Glider-App/tasks/ekf_task.c:EkfTask_PublishGnss/StartEkfTask` | 发布并唤醒EKF，IMU/GNSS事件与周期兜底共用单一任务 |
 | `ekf_bridge.c:EkfBridge_SubmitGnss/takeGnssInput/EkfBridge_Step` | 8项FIFO/每步4项；先处理本轮IMU/深度，再逐项GNSS，发布一致快照 |
@@ -66,13 +124,16 @@ SOG/COG可选：`speed_mps=knots×1852/3600`，
 低速方向不可靠，因此接收机报告零速也不在这里变成零速约束；COG不当作艇体yaw。
 RMC速度来源只表示接收机提供SOG/COG，尚无证据确认模块内部是否采用多普勒测速。
 
-校验与UTC合法的V、mode=N或导航状态=V发布 `GNSS_VALID_NO_FIX` 事件，
-坐标/速度清零但不置有效位。管理器增加 `no_fix_count`、撤测量有效位、更新失锁状态，
-不刷新最后有效定位或融合年龄。坏校验不采信内容，只增加输入拒绝计数。
+第2项定位状态为 `V`，或第12项模式为 `N`，且报文通过校验、时间和格式检查时，发布 `GNSS_VALID_NO_FIX` 事件。
+管理器增加 `no_fix_count`，不使用其中的坐标或速度，也不刷新最后有效定位或融合年龄。坏校验不发布样本。
+
+本艇定位模块的岸上原报文以 `...,A,V*hh` 结尾。容辉开发板说明书 V33E 第33页、RDSS 2.1 表22只定义到第12项；
+本项目允许扩展的第13项为 `V`，不单凭这个字段否决定位。例：第2/12/13项为 `A/A/V` 且坐标合法时发布位置；
+`V/A/V` 或 `A/N/V` 仍为无定位。原始字段保留在 `$UGRAW`；EKF 是否实际采用位置要看 `$UGPS`。
 
 RMC没有HACC/GST精度信息，当前 `quality_source=0`，由配置提供观测方差。
 结构预留 `quality_source=1` 和位置/速度方差，但尚未接入GGA/GST的历元关联。
-`GliderCore_OnRawLine(line,t_rx_us)` 是默认空的weak hook；当前没有连续原始NMEA落盘器。
+`main.c:GliderCore_OnRawLine` 将原始行交给 `RawCapture_Observe`。在地面站输入 `rawon` 后，原始行随 `$UGRAW` 写入本次实验目录。
 UGPS/CSV是诊断快照，不能代替完整原始报文来证明频率、设备质量和内部延迟。
 
 ## 身份、时间与固定原点
@@ -91,11 +152,11 @@ UGPS/CSV是诊断快照，不能代替完整原始报文来证明频率、设备
 普通位置NIS拒绝后可用同历元进入明确的恢复路径；已接受的观测不能重复应用。
 同UTC即使换接收时间/发布序号仍重复；两个新UTC即使 `t_us` 相同也可分别处理。
 
-`t_us` 是MCU处理完整行的单调时间，来自 `GliderTime_NowUs`，目前分辨率1ms。
-任务临界区扩展HAL 32位毫秒回绕；core用double绝对秒相减后转FP32 dt。
+`t_us` 来自 UART7 接收中断。中断在成功入队的换行符（LF）槽位记录 HAL 毫秒计数，串口任务用 `GliderTime_NowUs` 将它还原到板端 64 位单调时间，分辨率为 1 ms。若字节环满导致丢字节，跨过缺口的行只供原始采集和原业务检查，GNSS builder 跳过该行。
 同1ms收到不同历元不人为给时间加1；超龄与gyro匹配仍用真实接收时间。
-UTC未映射MCU/PPS，也没有历史状态回滚；包含接收机/UART/ring延迟的近时更新需实测验证。
-`max_sample_age_ms` 只约束解析到消费的年龄，不能检测接收机内部延迟。
+UTC 用于识别定位历元。板端按当前滤波状态更新，无 PPS 对时或历史回滚。
+`max_sample_age_ms` 约束从 UART7 收到 LF 到 EKF 消费的总时间，覆盖串口环和 EKF 输入队列的等待。接收机内部解算及发出报文之前的延迟需另测。
+例如在板时 577660 ms 收到 LF，855550 ms 才组好行，此时已经过去 277890 ms。导航管理器按 1500 ms 上限报 `STALE`，保留上次成功融合的时刻。`$UGRAW,1` 的 `rx_us` 仍对应 855550 ms 的组行时刻。
 已见过但陈旧的历元会推进去重水位，不会靠重复送入变成新观测。
 
 首次合格新定位且EKF允许恢复时立即建立原点和位置锚点，不再要求先连续三帧。
@@ -149,7 +210,7 @@ gyro相差超过250ms，该次恢复降级为“位置＋未知速度先验”�
 | `max_speed_mps` | 5m/s | GPS跳点运动上界、输入/估计速度合理性 |
 | `max_position_std_m` | 50m | 辅助有效的位置协方差上界 |
 | `max_velocity_std_mps` | 2m/s | 速度可信的协方差上界，含交叉项行和 |
-| `max_sample_age_ms` | 1500ms | 解析到消费的最大输入年龄 |
+| `max_sample_age_ms` | 1500ms | UART7 中断收到行尾至 EKF 消费的最大输入年龄 |
 | `fix_timeout_ms` | 5000ms | 超过后重新捕获；此时位置NIS拒绝允许恢复 |
 | `max_imu_age_ms` | 250ms | 参与融合的最新IMU年龄 |
 | `velocity_confirm_ms` | 2000ms | 位置逐渐约束速度的最短时间；同时至少两次普通位置更新 |
@@ -192,6 +253,86 @@ gyro相差超过250ms，该次恢复降级为“位置＋未知速度先验”�
 5. UGPS2保存恢复前后p/v、原因和年龄。PC分开显示天线测量、当前IMU估计、
    最近恢复后的历史锚点。IMU继续预测后当前位置可变化，历史恢复记录不跟着改写。
    恢复本身不等于连续跟踪，后续合格观测和协方差再决定可信位。
+
+## UGEKF 坐标与 IMU 气压回传（2026-11-27）
+
+`EthernetUartDriver_SendEkfTelemetry()` 通过 `EkfBridge_CopyState()` 一次复制
+`StateEstimate`，同一帧中的 EKF 位置和 GPS 观测均取自这份快照。
+沿用 `$UGEKF,...*HH\r\n`，共 63 个字段（不含 UGEKF 前缀）。第 34～45 字段为以下
+12 项 GPS 数据，第 46～52 字段为 IMU 气压，第 53～63 字段为外接水压诊断。磁标定 ACK
+仍位于原 33 字段内。
+
+```text
+gps_lat_e7,gps_lon_e7,gps_n,gps_e,gps_origin_id,
+gps_origin_lat_e7,gps_origin_lon_e7,gps_state,gps_flags,
+gps_sample_seq,gps_rx_age_ms,gps_fuse_age_ms
+```
+
+| 字段 | 来源、单位与用途 |
+| --- | --- |
+| `gps_lat_e7/gps_lon_e7` | `se.gnss.lat_e7/lon_e7`，GPS天线经纬度，除以10000000得到度；按整数发送以保留精度 |
+| `gps_n/gps_e` | `se.gnss.meas_n/meas_e`，天线相对原点的北/东位置，单位m，3位小数 |
+| 原有 `pN/pE` | `se.out.pN/pE`，EKF估计的IMU相对原点北/东位置，单位m；终端标为EKF XY |
+| `gps_origin_id` 与两个原点经纬度 | 指定局部XY所用固定地理原点；长失锁恢复保留此原点 |
+| `gps_state/gps_flags` | 与UGPS状态/位定义一致，见下表；GPS测量有效、原点存在、EKF已锚定分别判断 |
+| `gps_sample_seq` | 导航管理器已处理的输入序号，用于识别同一GPS观测在多帧EKF遥测中的重复展示 |
+| 两个 `age_ms` | 快照时距最近位置输入/成功融合的毫秒数；4294967295表示从未有过/未知 |
+
+这里 **X=北、Y=东**。经纬度是GPS观测，`pN/pE`是融合结果；天线与IMU位置还可能
+相差安装杆臂，当前配置杆臂为0。没有原点或有效测量时显示N/A；失锁保留的GPS值要标为
+历史，不能用每帧UGEKF的新时间冒充新GPS。超出GPS坐标格式范围的值发nan并撤销测量有效位。
+EKF遥测周期仍为100ms（约10Hz）；天线定位模式的实测新RMC历元通常每2s一次，短信模式会有空窗。
+
+站端共享 `station/ekf_telemetry.py` 的字段、解析与位置显示规则；`contcp_t.py` 的
+`ekf_parse/ekf_csv_row` 保留入口，由唯一 `receive_thread` 接收、显示和记录。
+独立 `tools/ekf_logger.py` 复用同一协议；`tools/mag_cal_push.py` 固定读取原ACK位置。
+新站端兼容 31、33、45、52、63 字段帧，旧帧新增 CSV 列留空。新固件需要配套新版站端。
+实验 `telemetry_ugekf.csv` 追加平铺的 `pN/pE` 和上述GPS字段；原数据列和 `row_json` 保留。
+
+例如同一快照天线XY=(10.000,21.000)m、EKF的IMU位置=(10.200,20.800)m，
+终端分别显示GPS XY与EKF XY，并显示GPS经纬度、原点编号和两种年龄。拔掉天线后，
+GPS值可保持不变而年龄增长，EKF继续IMU推算；重新融合后EKF XY会随GPS修正，原点编号不变。
+
+气压扩展字段顺序为：
+
+```text
+imu_baro_height,imu_baro_temperature,imu_baro_pressure,imu_baro_pressure_contrast,
+imu_baro_seq,imu_baro_age_ms,imu_baro_valid
+```
+
+前4项来自 `imu_core.c:parse_baro_frame()` 解出的IMU `0x32`报文，载荷依次为4个小端
+float32，共16字节；外层帧校验通过后才解析。按设备原始值回传，保留3位小数。
+仓库尚无该IMU模块的厂家单位协议，暂不在字段上附加Pa/hPa或高度/温度单位；
+`pressure_contrast`在已有协议注释中称为参考气压，回传该原值，不计算两压力之差。
+
+外接水压诊断取自和 `accD/rejD/dmeas` 一致的 `StateEstimate` 快照，字段顺序如下。
+
+```text
+pressure_sensor_type,pressure_driver_error,pressure_bar,pressure_sample_seq,pressure_sample_age_ms,
+pressure_valid,pressure_zero_bar,pressure_zero_samples,pressure_zero_valid,pressure_status,pressure_push_count
+```
+
+压力和零点以 bar 为单位，保留 5 位小数。无效值发 `nan`，未知样本年龄为 `4294967295`。
+`pressure_valid` 表示驱动发布的样本有效位，采样年龄和桥接状态用于判断该样本能否参与融合。
+`pressure_push_count` 对照原有 `accD/rejD` 可区分“桥接未投喂”和“投喂后被滤波器拒绝”。
+
+`IMU_BaroSnapshot`定义在 `Glider-Core/imu_core.h`；解析函数在短临界区同时更新四值、
+气压专属序号、板端解析时刻和received标志。`IMU_Core_CopyBaroSnapshot()`供Ethernet任务
+独立复制，不消费IMU任务使用的updated标志。`EthernetUartDriver_SendEkfTelemetry()`
+在构帧时读取该气压快照；气压年龄是发送时刻减最近气压帧解析时刻，支持32位tick回绕。
+气压与EKF快照各有自己的时刻，不表示两者同一传感器采样时刻。
+
+`imu_baro_seq`只随新的气压帧增长；其他IMU帧不会刷新它。`imu_baro_valid=1`要求已收到
+气压帧、四值有限且可格式化、两个压力为正；它表示数值可用，不代表本次刚更新。
+从未收到时数值为nan、序号0、年龄4294967295、valid=0，PC显示N/A。
+超过1000ms未更新时PC标历史并保留原值；该阈值仅用于显示，不是EKF融合门限。
+旧 `IMU_Core_GetBaroData()`读后清除updated，`g_imu_debug.baro_updated=0`只表示最近一次
+读取没有消费到新帧；用新遥测的seq/age判断持续更新更直观。
+
+例如收到pressure=101962.727、pressure_contrast=101903.172，气压序号增加，20ms后
+遥测帧将这两个原值和`age=20ms`发给PC，`format_ekf_baro()`显示并写入实验CSV。
+如果气压帧停止，数值和序号保留、年龄增长，终端标为历史。此次仅增加气压遥测，
+不把IMU气压作为水下深度观测，也不改变外接压力深度计及GPS融合。
 
 ## UGPS schema2 与记录
 
@@ -242,7 +383,7 @@ reset_after_vn_mmps,reset_after_ve_mmps,reset_age_ms,reset_valid_mask
 core正常更新计数不把原子恢复算成普通GPS更新，不能直接等同管理器计数。
 
 发送缓冲及底层SendRaw上限已扩到1024字节，忙时不改正在异步发送的缓冲。
-沿用EKF订阅，BAT/RDSS优先，不扩旧UGEKF或72B快照。
+沿用EKF订阅，BAT/RDSS优先；UGEKF的坐标扩展见上节，72B二进制快照保持原布局。
 PC兼容schema1原有状态语义，新增字段缺失时显示未知，混合CSV的新列留空。
 CLI实验记录和Web会话记录共用字段/质量规则；Web无GPS专页，不增加设备socket。
 具体启动及PC字段解释见仓库根 `station/groundstation/README.md`。
@@ -290,6 +431,27 @@ PC复用唯一设备接收者和异步落盘队列，CLI与Web二选一。离线
 启动、输出路径与分析命令见 `station/groundstation/README.md` 的原始采集说明。
 
 ## 软件验证与现场边界
+
+2026-11-26 岸上故障修订加入了任务服务和天线模式恢复。EKF 每轮结束后阻塞两个 tick，本工程 1 kHz 对应 2 ms，让较低优先级的 UART7 收发及电池任务有机会运行。`StartEkfTask` 每秒扫描一次栈水位，并记录每次 `EkfBridge_Step` 的墙钟耗时和实际完成阻塞的次数。
+
+开机完成一次 RD/卡号查询后即请求 RN 定位，弱短信信号或尚未知晓卡号时仍可获取 GPS。得到定位后，短信准备窗口内继续查询卡号和信号，10 秒准备超时则返回定位。短信结束后，`finish_shortmsg_and_request_rn` 请求返回定位，`GliderCore_RunTxTask` 优先执行 `request_rn_mode`。第一次成功发送 `AT+TESTRN` 后留出 5 秒定位窗口，再允许下一轮短信。期间按 3 秒间隔重试定位命令。晚到的透传回执也进入返回定位流程。此窗口针对短信和定位共用天线模式的切换。`glider_rdss_codec.c:parse_plain_text` 兼容实板回执 `RN mode!`、`RD mode!`，接收任务同时识别 `Tou Chuang mode!`。
+
+新增 `$UGIO,1` 随 EKF 遥测约每秒发送一条。它由 `GliderCore_CopyIoDiagnostics` 复制收发诊断，`EthernetUartDriver_SendIoTelemetry` 编码，CLI 的唯一接收线程交给 `ugio_parse`，异步写入 `telemetry_ugio.csv`。启动方式沿用 `contcp_t`，输入 `rawon` 可同时保留原始报文。线协议字段顺序定义在 `station/io_telemetry.py:UGIO_FIELDS`，27 项均为 uint32 十进制，含 schema/seq/t_ms，帧尾为 XOR 校验和与 CRLF。
+
+`try_send_pending_shortmsg` 在发送前复制本次短信载荷并发布等待确认状态。HAL 发送期间收到成功或错误回执时，RX 可以完成本轮，TX 返回后依据本轮是否仍待确认决定后续动作。载荷快照保证 RX 清理待发缓存时，HAL 仍能读完原消息。
+
+| 字段 | 观察内容 |
+| --- | --- |
+| `rx_loops/last_rx_task_ms/max_rx_task_gap_ms` | 接收任务外循环次数、最近运行时刻、最大轮次间隔。间隔包含处理和调度等待 |
+| `last_lf_rx_ms/last_lf_task_ms/last_lf_wait_ms/max_lf_wait_ms` | 最近行尾到达、组行、等待，以及本次启动的最大等待 |
+| `gnss_lines/last_gnss_rx_ms/last_gnss_wait_ms/max_gnss_wait_ms` | 可识别 GNRMC 行的数量和等待。坏校验行也计入数量，融合资格看 UGPS |
+| `uart_drop` | 字节环累计丢字节 |
+| `tx_loops/last_tx_task_ms/max_tx_task_gap_ms` | 天线命令任务运行情况，包含主动休眠 |
+| `rn_request_count/last_rn_request_ms` | 返回定位命令成功发送次数和最近发送完成时刻 |
+| `rn_reply_count/last_rn_reply_ms/tc_reply_count` | 已解码的定位模式回执次数、最近定位回执到达时刻、透传回执次数 |
+| `ekf_step_last_ms/ekf_step_max_ms/ekf_yield_count` | EKF step 最近和最大墙钟耗时、主动阻塞返回次数。墙钟耗时包含被抢占时间 |
+
+例如天线行尾在板时 10000 ms 入环，10024 ms 组装完成，UGIO 记录等待 24 ms，GNSS 样本保留 10000 ms。若 EKF 在 10030 ms 使用该定位，输入年龄为 30 ms。旧帧若等待超过 1500 ms，将由导航管理器拒绝。通过 UGIO 的命令发送/应答、UGRAW 原句及 UGPS 融合计数，可以定位信息在哪一步停住。
 
 2026-11-06原始采集阶段：板端主机全量132项通过；站端全量401项中391通过、10项因Web依赖跳过，`station/.venv`补跑Web47项及RAW17项全部通过，覆盖跳过项。末次CSV残片边界修正后，分析专项19项和跨层流水线2项再次全部通过。
 

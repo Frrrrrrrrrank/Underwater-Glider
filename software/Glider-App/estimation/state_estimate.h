@@ -19,13 +19,29 @@ extern "C" {
 #endif
 
 typedef struct {
+  uint32_t sensor_type;
+  uint32_t driver_error;
+  float    pressure_bar;
+  uint32_t sample_seq;
+  uint32_t sample_age_ms; /* 生成快照时的采样年龄；未知为 UINT32_MAX */
+  uint8_t  valid;         /* 驱动样本有效位；可否用于融合另看 status */
+  float    zero_bar;
+  uint32_t zero_samples;
+  uint8_t  zero_valid;
+  uint8_t  status;
+  uint32_t push_count;
+  float    depth_meas_m;  /* 最近投喂的压力口深度，向下为正 */
+} PressureDepthDiagnostics;
+
+typedef struct {
   UgEkfOutput out;          /* 滤波器输出，字段见 ug_ekf_glider.h */
   uint32_t    update_seq;   /* 每次 EKF 刷新自增；读侧判新旧/校验一致性 */
-  /* 只在一帧新压力被实际投喂给 EKF 时变化，供低速深度外环判新样本。 */
+  /* 深度观测被 ESKF 接受时递增；当前水面零点下未接受过观测时为 0。 */
   uint32_t    depth_measurement_seq;
-  uint32_t    depth_measurement_tick_ms;
+  uint32_t    depth_measurement_tick_ms; /* 最近接受观测的原始压力采样时刻 */
   uint32_t    update_tick_ms; /* 本快照生成时刻；与遥测发送时刻区分 */
   GnssNavDiagnostics gnss;    /* 原点、鲜度、接受/拒绝和重捕获，随 out 一致发布 */
+  PressureDepthDiagnostics pressure; /* 压力驱动、归零与投喂诊断，随 out 一致发布 */
 } StateEstimate;
 
 #ifdef __cplusplus

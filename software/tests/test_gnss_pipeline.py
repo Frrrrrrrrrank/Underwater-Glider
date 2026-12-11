@@ -6,12 +6,14 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from test_gnss_input import write_uart_fixture
 
 ROOT = Path(__file__).resolve().parents[2]
 
 HARNESS = r"""
 extern "C" {
 #include "glider_rdss_codec.h"
+GnssSample test_uart_receive(const char *, uint32_t, uint32_t);
 }
 #include "gnss_navigation.h"
 #include "ug_estimation/core/types.h"
@@ -54,8 +56,9 @@ static void feed_rmc(unsigned utc_second, const char *latitude = "3015.0000",
   GnssSample sample;
   assert(utc_second < 86400U);
   if (rx_us == 0ULL) rx_us = now_us;
+  /* 使用岸上设备的第13项 V，覆盖首次定位、正常更新与长失锁恢复。 */
   std::snprintf(body,sizeof(body),
-      "GNRMC,%02u%02u%02u.000,%c,%s,N,12030.0000,E,%s,%s,%s,,,A",
+      "GNRMC,%02u%02u%02u.000,%c,%s,N,12030.0000,E,%s,%s,%s,,,A,V",
       utc_second/3600U,utc_second/60U%60U,utc_second%60U,status,
       latitude,speed,course,date);
   for (const char *p = body; *p; ++p) checksum ^= static_cast<unsigned char>(*p);
@@ -74,6 +77,45 @@ static void origin_unchanged()
 {
   assert(nav.diag.origin_id == 1U);
   assert(nav.diag.origin_lat_e7 == 302500000 && nav.diag.origin_lon_e7 == 1205000000);
+}
+
+static void shore_uart_backlog(const UgEkfConfig &config)
+{
+  /* 用岸上采到的 RMC，重现中断入环和任务出环之间的实测等待时间。 */
+  now_us = 574550000ULL;
+  UgEkf_Init(&config);
+  GnssNavigation_Init(&nav,nullptr);
+  UgEkf_PushImu(0,0,0,0,0,-9.81f,now_us);
+  advance_to(576550000ULL);
+  GnssSample first = test_uart_receive(
+      "$GNRMC,090724.00,A,2247.77709,N,11402.13220,E,0.00,,261126,,,A,V*25\r",
+      576550U,576550U);
+  GnssNavigation_Step(&nav,&first,now_us,now_us,&output);
+  read_output();
+  assert(nav.anchored && nav.diag.origin_id == 1U && output.gps_reset_count == 1U);
+  advance_to(855550000ULL);
+  assert(nav.diag.state == GNSS_NAV_DR_UNTRUSTED);
+  GnssSample queued = test_uart_receive(
+      "$GNRMC,090725.00,A,2247.77709,N,11402.13220,E,0.00,,261126,,,A,V*24\r",
+      577660U,855550U);
+  assert(queued.t_rx_us == 577660000ULL && now_us - queued.t_rx_us == 277890000ULL);
+  const uint32_t reject_before = nav.diag.reject_count;
+  const uint32_t velocity_resets_before = output.horizontal_velocity_reset_count;
+  GnssNavigation_Step(&nav,&queued,now_us,now_us,&output);
+  read_output();
+  assert(nav.diag.reason == GNSS_REASON_STALE && nav.diag.reject_count == reject_before + 1U);
+  assert(nav.last_fuse_us == first.t_rx_us && nav.diag.state == GNSS_NAV_DR_UNTRUSTED);
+  assert(output.gps_reset_count == 1U && output.accept_gps == 0U && output.reject_gps == 0U);
+  assert(output.horizontal_velocity_reset_count == velocity_resets_before && output.accept_gps_velocity == 0U);
+  advance_to(855570000ULL);
+  GnssSample fresh = test_uart_receive(
+      "$GNRMC,091204.00,A,2247.77709,N,11402.13220,E,0.00,,261126,,,A,V*23\r",
+      855570U,855570U);
+  GnssNavigation_Step(&nav,&fresh,now_us,now_us,&output);
+  read_output();
+  assert(nav.diag.origin_id == 1U && nav.diag.recovery_reason == GNSS_RECOVERY_AID_LOSS);
+  assert(output.gps_reset_count == 2U && output.accept_gps == 0U);
+  assert(nav.last_fuse_us == fresh.t_rx_us && nav.diag.fuse_age_ms == 0U);
 }
 
 int main()
@@ -228,7 +270,8 @@ int main()
   feed_rmc(41U,"3015.0054","2.0","90.0",'A',"010127");
   assert(nav.diag.reason == GNSS_REASON_DUPLICATE && output.gps_reset_count == recovered_resets);
   assert(output.reject_gps == 1U && output.accept_gps == 0U);
-  std::puts("PASS actual GNRMC -> navigation -> FP32 ESKF: sparse velocity learning, V, burst epochs, p/v recovery, midnight, reset");
+  shore_uart_backlog(config);
+  std::puts("PASS actual GNRMC -> navigation -> FP32 ESKF: UART backlog, sparse velocity learning, V, burst epochs, p/v recovery, midnight, reset");
   return 0;
 }
 """
@@ -257,6 +300,7 @@ class GnssPipelineHostTests(unittest.TestCase):
                 includes += ["-I", str(ROOT / "software" / directory)]
             fixture = work / "pipeline.cpp"
             fixture.write_text(HARNESS, encoding="utf-8")
+            write_uart_fixture(work)
 
             def run(command, timeout=180):
                 result = subprocess.run(command, env=env, capture_output=True, text=True,
@@ -265,10 +309,14 @@ class GnssPipelineHostTests(unittest.TestCase):
                 return result.stdout
 
             objects = []
-            for relative in ("Glider-Core/glider_rdss_codec.c", "Glider-App/estimation/gnss_navigation.c"):
-                source = ROOT / "software" / relative
+            sources = [ROOT / "software" / relative for relative in (
+                "Glider-Core/glider_rdss_codec.c", "Glider-App/estimation/gnss_navigation.c",
+                "Glider-Core/glider_core.c", "Glider-App/common/glider_time.c")]
+            for source in [*sources, work / "harness.c"]:
                 obj = work / (source.stem + ".o")
-                run([str(cc), "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", *includes,
+                cflags = ["-Dmain=uart_fixture_main"] if source.name == "harness.c" else []
+                run([str(cc), "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", *cflags,
+                     "-I", str(work), "-include", str(work / "peers.h"), *includes,
                      "-c", str(source), "-o", str(obj)])
                 objects.append(str(obj))
             binary = work / ("gnss_pipeline.exe" if os.name == "nt" else "gnss_pipeline")

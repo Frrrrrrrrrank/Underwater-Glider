@@ -4,6 +4,11 @@ import type { DeviceLinkStatus, GamepadPreview, TelemetrySample } from '../types
 import { gamepadStatusLabel } from '../domain/gamepad'
 import { numeric } from '../domain/fields'
 import DataValue from './DataValue.vue'
+import NavigationStatus from './NavigationStatus.vue'
+import RdssStatus from './RdssStatus.vue'
+import { batterySummary } from '../domain/monitoring'
+import ManualControlPanel from './ManualControlPanel.vue'
+import type { ControlSnapshot } from '../domain/control'
 
 const props = defineProps<{
   telemetry: Record<string, TelemetrySample>
@@ -12,10 +17,14 @@ const props = defineProps<{
   gamepad: GamepadPreview | null
   gamepadIssue: string | null
   gamepadSlot: number
+  control?: ControlSnapshot | null
+  deviceSession?: string | null
+  initialControl?: boolean
 }>()
 const emit = defineEmits<{ navigate: [page: 'monitor' | 'diagnostic' | 'gamepad'] }>()
 const inputSlot = computed(() => props.gamepad?.slots.find(item => item.index === props.gamepadSlot))
-const selected = ref<'overview' | 'calibration'>('overview')
+const selected = ref<'overview' | 'calibration' | 'navigation' | 'rdss' | 'manual'>(props.initialControl ? 'manual' : 'overview')
+const battery = computed(() => batterySummary(props.telemetry.ugbat))
 const roll = computed(() => numeric(props.telemetry.ugekf, 'ugekf', 'roll_deg'))
 const pitch = computed(() => numeric(props.telemetry.ugekf, 'ugekf', 'pitch_deg'))
 const yaw = computed(() => numeric(props.telemetry.ugekf, 'ugekf', 'yaw_deg'))
@@ -92,11 +101,15 @@ const metrics = [
         <nav class="status-tabs" aria-label="状态分组">
           <button data-home-tab="overview" :class="{ selected: selected === 'overview' }" :aria-pressed="selected === 'overview'" @click="selected = 'overview'">状态</button>
           <button data-home-tab="calibration" :class="{ selected: selected === 'calibration' }" :aria-pressed="selected === 'calibration'" @click="selected = 'calibration'">双轴</button>
+          <button data-home-tab="navigation" :class="{ selected: selected === 'navigation' }" :aria-pressed="selected === 'navigation'" @click="selected = 'navigation'">定位</button>
+          <button data-home-tab="rdss" :class="{ selected: selected === 'rdss' }" :aria-pressed="selected === 'rdss'" @click="selected = 'rdss'">北斗</button>
+          <button data-home-tab="manual" :class="{ selected: selected === 'manual' }" :aria-pressed="selected === 'manual'" @click="selected = 'manual'">遥控</button>
         </nav>
-        <div class="operation-content">
+        <div class="operation-content" :class="{ 'manual-content': selected === 'manual' }">
           <div v-if="selected === 'overview'" data-testid="home-status-panel">
             <h4>Glider <small>水下滑翔机</small></h4>
             <dl class="home-details">
+              <div><dt>电池</dt><dd data-testid="home-battery" :class="'tone-' + battery.tone">{{ battery.voltage }} · {{ battery.label }}</dd></div>
               <div><dt>PID 模式</dt><dd><DataValue :sample="telemetry.ugctl" topic="ugctl" field="mode" /></dd></div>
               <div><dt>PID 使能</dt><dd><DataValue :sample="telemetry.ugctl" topic="ugctl" field="armed" /></dd></div>
               <div><dt>PID 输出有效</dt><dd><DataValue :sample="telemetry.ugctl" topic="ugctl" field="output_valid" /></dd></div>
@@ -109,7 +122,7 @@ const metrics = [
               <button class="details-link" data-testid="home-gamepad-link" @click="emit('navigate', 'gamepad')">手柄输入 ↗</button>
             </div>
           </div>
-          <div v-else data-testid="home-calibration-panel">
+          <div v-else-if="selected === 'calibration'" data-testid="home-calibration-panel">
             <h4 :class="{ 'tone-warn': homingActive }">双轴校准</h4>
             <dl class="home-details">
               <div><dt>总状态</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="calib_state" /></dd></div>
@@ -122,6 +135,9 @@ const metrics = [
               <div><dt>校准控制保持</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="calib_hold" /></dd></div>
             </dl>
           </div>
+          <NavigationStatus v-else-if="selected === 'navigation'" :telemetry="telemetry" />
+          <RdssStatus v-else-if="selected === 'rdss'" :sample="telemetry.ugrds" />
+          <ManualControlPanel v-else :core-live="coreLive" :device-session="deviceSession ?? null" :control="control ?? null" :initial-slot="gamepadSlot" />
         </div>
         <footer class="status-links"><button @click="emit('navigate', 'monitor')">运行监控 ↗</button><button @click="emit('navigate', 'diagnostic')">遥测诊断 ↗</button></footer>
       </aside>
@@ -172,11 +188,12 @@ const metrics = [
 .heading-tail { stroke: #8a729e; stroke-width: 2; }
 .compass-missing { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); font: 26px Consolas, monospace; }
 .operation-panel { display: flex; flex-direction: column; }
-.status-tabs { display: grid; grid-template-columns: 1fr 1fr; border-bottom: 1px solid #28252f; flex-shrink: 0; }
+.status-tabs { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; border-bottom: 1px solid #28252f; flex-shrink: 0; }
 .status-tabs button { min-height: 45px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: #000; color: #a99fb3; font-size: 13px; }
 .status-tabs button:hover { background: #130f19; }
 .status-tabs button.selected { background: #21172e; border-bottom-color: #a586bf; color: #e4d3ff; }
 .operation-content { min-height: 0; flex: 1; padding: 16px; }
+.operation-content.manual-content { padding: 0; overflow-y: auto; }
 .operation-content h4 { font-size: 21px; margin: 0 0 14px; font-weight: 500; }
 .operation-content h4 small { color: #a396af; font-size: 12px; margin-left: 7px; }
 .home-details > div { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 11px 0; border-bottom: 1px solid #25202b; }

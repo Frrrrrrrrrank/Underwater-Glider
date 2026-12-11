@@ -1,0 +1,174 @@
+T5A00 000:004.039   SEGGER J-Link V9.46 Log File
+T5A00 000:004.202   DLL Compiled: May 27 2026 12:23:54
+T5A00 000:004.226   Logging started @ 2026-11-27 08:33
+T5A00 000:004.248   Process: D:\SEGGER\JLink_V946\JLink.exe
+T5A00 000:004.279 - 4.270ms 
+T5A00 000:005.126 JLINK_SelectUSB(Port = 0)
+T5A00 000:011.943 - 6.819ms returns 0
+T5A00 000:012.060 JLINK_SetWarnOutHandler(...)
+T5A00 000:012.095 - 0.034ms 
+T5A00 000:012.153 JLINK_ExecCommand("SuppressGUI = 1", ...). 
+T5A00 000:012.194 - 0.046ms returns 0x00
+T5A00 000:012.231 JLINK_OpenEx(...)
+T5A00 000:019.125   Firmware: J-Link STLink V2 compiled Aug 12 2019 10:28:03
+T5A00 000:019.851   Firmware: J-Link STLink V2 compiled Aug 12 2019 10:28:03
+T5A00 000:024.674   Hardware: V1.00
+T5A00 000:024.701   S/N: 770000000
+T5A00 000:024.729   OEM: SEGGER
+T5A00 000:024.743   Feature(s): None
+T5A00 000:025.490   Bootloader: (FW returned invalid version)
+T5A00 000:026.465   TELNET listener socket opened on port 19021
+T5A00 000:026.671 - 14.435ms returns "O.K."
+T5A00 000:026.853 JLINK_SetFlashProgProgressCallback(...)
+T5A00 000:026.882 - 0.040ms 
+T5A00 000:026.897 JLINK_GetFirmwareString(...)
+T5A00 000:026.907 - 0.011ms 
+T5A00 000:027.038 JLINK_GetHardwareVersion()
+T5A00 000:027.054 - 0.016ms returns 10000
+T5A00 000:027.150 JLINK_GetHWInfo(...)
+T5A00 000:027.334 - 0.199ms returns 0
+T5A00 000:027.522 JLINK_GetSN()
+T5A00 000:027.539 - 0.019ms returns 770000000
+T5A00 000:027.652 JLINK_GetAvailableLicense()
+T5A00 000:030.868 - 3.215ms returns 0x00
+T5A00 000:030.897 JLINK_GetOEMString(...)
+T5A00 000:030.914 JLINK_EMU_GetCurrConnectionInfo()
+T5A00 000:031.155 - 0.240ms returns 0
+T5A00 000:031.182 JLINK_EMU_HasCapEx(0x00000026)
+T5A00 000:031.193 - 0.010ms returns 0
+T5A00 000:031.204 JLINK_GetEmuCaps()
+T5A00 000:031.217 - 0.012ms returns 0x98EA5A33
+T5A00 000:031.245 JLINK_GetEmuCaps()
+T5A00 000:031.254 - 0.009ms returns 0x98EA5A33
+T5A00 000:031.266 JLINK_GetHWStatus(...)
+T5A00 000:031.452 - 0.186ms returns 0
+T5A00 000:031.473 JLINK_EMU_HasCapEx(0x00000044)
+T5A00 000:031.483 - 0.009ms returns 0
+T5A00 000:031.781 JLINK_DEVICE_GetIndex(sDeviceName = STM32H743VI)
+T5A00 000:051.224 - 19.442ms returns 11659
+T5A00 000:051.251 JLINK_ExecCommand("device=STM32H743VI", ...). 
+T5A00 000:052.314   Flash bank @ 0x08000000: SFL: Parsing sectorization info from ELF file
+T5A00 000:052.334     FlashDevice.SectorInfo[0]: .SectorSize = 0x00020000, .SectorStartAddr = 0x00000000
+T5A00 000:052.348   FlashBank @0x08000000: Sectorization info from SFL ELF file ignored because sectorization override from DLL / XML file is active.
+T5A00 000:052.704   Flash bank @ 0x08100000: SFL: Parsing sectorization info from ELF file
+T5A00 000:052.721     FlashDevice.SectorInfo[0]: .SectorSize = 0x00020000, .SectorStartAddr = 0x00000000
+T5A00 000:052.734   FlashBank @0x08100000: Sectorization info from SFL ELF file ignored because sectorization override from DLL / XML file is active.
+T5A00 000:053.064   Flash bank @ 0x90000000: SFL: Parsing sectorization info from ELF file
+T5A00 000:053.080     FlashDevice.SectorInfo[0]: .SectorSize = 0x00010000, .SectorStartAddr = 0x00000000
+T5A00 000:064.133   Device "STM32H743VI" selected.
+T5A00 000:066.418 - 15.165ms returns 0x00
+T5A00 000:066.447 JLINK_EnableLog(...)
+T5A00 000:066.458 - 0.010ms 
+T5A00 000:066.619 JLINK_GetEmuCaps()
+T5A00 000:066.656 - 0.035ms returns 0x98EA5A33
+T5A00 000:066.675 JLINK_TIF_GetAvailable(...)
+T5A00 000:066.943 - 0.267ms 
+T5A00 000:066.976 JLINK_TIF_Select(JLINKARM_TIF_SWD)
+T5A00 000:067.735 - 0.768ms returns 0x00
+T5A00 000:067.880 JLINK_IsConnected()
+T5A00 000:067.897 - 0.017ms returns FALSE
+T5A00 000:067.909 JLINK_SetSpeed(1000)
+T5A00 000:068.008 - 0.098ms 
+T5A00 000:068.031 JLINK_Connect()
+T5A00 000:068.433   ConfigTargetSettings() start
+T5A00 000:068.462    J-Link Script File: Executing ConfigTargetSettings()
+T5A00 000:068.682   ConfigTargetSettings() end - Took 33us
+T5A00 000:068.934   InitTarget() start
+T5A00 000:068.970    J-Link Script File: Executing InitTarget()
+T5A00 000:069.405   SWD selected. Executing JTAG -> SWD switching sequence.
+T5A00 000:071.453   DAP initialized successfully.
+T5A00 000:081.868   InitTarget() end - Took 12.6ms
+T5A00 000:082.178   Looking for J-Link GUI Server exe at: D:\SEGGER\JLink_V946\JLinkGUIServer.exe
+T5A00 000:082.201   Forking J-Link GUI Server: D:\SEGGER\JLink_V946\JLinkGUIServer.exe
+T5A00 000:120.200   J-Link GUI Server info: "J-Link GUI server V9.46 "
+T5A00 004:033.713   Found SW-DP with ID 0x6BA02477
+T5A00 004:035.455   Old FW that does not support reading DPIDR via DAP jobs
+T5A00 004:036.531   DPv0 detected
+T5A00 004:036.752   CoreSight SoC-400 or earlier
+T5A00 004:036.962   Scanning AP map to find all available APs
+T5A00 004:038.747   AP[3]: Stopped AP scan as end of AP map has been reached
+T5A00 004:038.944   AP[0]: AHB-AP (IDR: 0x84770001, ADDR: 0x00000000)
+T5A00 004:039.130   AP[1]: AHB-AP (IDR: 0x84770001, ADDR: 0x01000000)
+T5A00 004:039.303   AP[2]: APB-AP (IDR: 0x54770002, ADDR: 0x02000000)
+T5A00 004:039.479   Iterating through AP map to find AHB-AP to use
+T5A00 004:040.870   AP[0]: Core found
+T5A00 004:041.143   AP[0]: AHB-AP ROM base: 0xE00FE000
+T5A00 004:041.891   CPUID register: 0x411FC271. Implementer code: 0x41 (ARM)
+T5A00 004:042.592   Cache: L1 I/D-cache present
+T5A00 004:042.869   Found Cortex-M7 r1p1, Little endian.
+T5A00 004:043.325   -- Max. mem block: 0x00003620
+T5A00 004:044.235   CPU_ReadMem(4 bytes @ 0xE000EDF0)
+T5A00 004:044.850   CPU_ReadMem(4 bytes @ 0xE0002000)
+T5A00 004:045.917   FPUnit: 8 code (BP) slots and 0 literal slots
+T5A00 004:045.990   CPU_ReadMem(4 bytes @ 0xE000EDFC)
+T5A00 004:046.545   CPU_WriteMem(4 bytes @ 0xE000EDFC)
+T5A00 004:047.153   CPU_ReadMem(4 bytes @ 0xE0001000)
+T5A00 004:047.675   CPU_WriteMem(4 bytes @ 0xE0001000)
+T5A00 004:048.224   CPU_ReadMem(4 bytes @ 0xE000ED88)
+T5A00 004:048.783   CPU_WriteMem(4 bytes @ 0xE000ED88)
+T5A00 004:049.416   CPU_ReadMem(4 bytes @ 0xE000ED88)
+T5A00 004:050.013   CPU_WriteMem(4 bytes @ 0xE000ED88)
+T5A00 004:050.724   CoreSight components:
+T5A00 004:050.983   ROMTbl[0] @ E00FE000
+T5A00 004:051.032   CPU_ReadMem(64 bytes @ 0xE00FE000)
+T5A00 004:052.263   CPU_ReadMem(32 bytes @ 0xE00FFFE0)
+T5A00 004:053.330   [0][0]: E00FF000 CID B105100D PID 000BB4C7 ROM Table
+T5A00 004:053.545   ROMTbl[1] @ E00FF000
+T5A00 004:053.592   CPU_ReadMem(64 bytes @ 0xE00FF000)
+T5A00 004:054.953   CPU_ReadMem(32 bytes @ 0xE000EFE0)
+T5A00 004:056.208   [1][0]: E000E000 CID B105E00D PID 000BB00C SCS-M7
+T5A00 004:056.252   CPU_ReadMem(32 bytes @ 0xE0001FE0)
+T5A00 004:057.329   [1][1]: E0001000 CID B105E00D PID 000BB002 DWT
+T5A00 004:057.368   CPU_ReadMem(32 bytes @ 0xE0002FE0)
+T5A00 004:058.400   [1][2]: E0002000 CID B105E00D PID 000BB00E FPB-M7
+T5A00 004:058.484   CPU_ReadMem(32 bytes @ 0xE0000FE0)
+T5A00 004:059.640   [1][3]: E0000000 CID B105E00D PID 000BB001 ITM
+T5A00 004:059.696   CPU_ReadMem(32 bytes @ 0xE0041FE0)
+T5A00 004:060.715   [0][1]: E0041000 CID B105900D PID 001BB975 ETM-M7
+T5A00 004:060.761   CPU_ReadMem(32 bytes @ 0xE0043FE0)
+T5A00 004:061.863   [0][2]: E0043000 CID B105900D PID 004BB906 CTI
+T5A00 004:061.913   CPU_WriteMem(4 bytes @ 0xE000ED84)
+T5A00 004:062.453   CPU_ReadMem(4 bytes @ 0xE000ED80)
+T5A00 004:063.264   I-Cache L1: 16 KB, 256 Sets, 32 Bytes/Line, 2-Way
+T5A00 004:063.318   CPU_WriteMem(4 bytes @ 0xE000ED84)
+T5A00 004:063.853   CPU_ReadMem(4 bytes @ 0xE000ED80)
+T5A00 004:064.603   D-Cache L1: 16 KB, 128 Sets, 32 Bytes/Line, 4-Way
+T5A00 004:064.716 - 3996.684ms returns 0x00
+T5A00 004:064.755 JLINK_GetIdData(pIdData)
+T5A00 004:065.061   pIdData->ScanLen=4
+T5A00 004:065.102   pIdData->NumDevices=1
+T5A00 004:065.128   pIdData->aId[0]=0x6BA02477
+T5A00 004:065.155   pIdData->aIrRead[0]=0
+T5A00 004:065.179   pIdData->aScanLen[0]=0
+T5A00 004:065.204   pIdData->aScanRead[0]=0
+T5A00 004:065.229 - 0.473ms 
+T5A00 004:065.265 JLINK_GetMemZones(...)
+T5A00 004:065.286 - 0.020ms returns 1
+T5A00 004:065.966 JLINK_HasError()
+T5A00 004:066.011 JLINK_CORE_GetFound()
+T5A00 004:066.033 - 0.021ms returns 0xE0100FF
+T5A00 004:067.752 JLINK_ReadMemEx_64(0x08000000, 0x74CF4 Bytes, ...)
+T5A00 004:067.917   CPU_ReadMem(478452 bytes @ 0x08000000)
+T5A00 009:033.414   Data:  00 00 02 20 8D 66 03 08 15 77 00 08 19 77 00 08 ...
+T5A00 009:033.450 - 4965.698ms returns 478452 (0x74CF4)
+T5A00 009:034.574 JLINK_IsOpen()
+T5A00 009:034.607 - 0.032ms returns 0x01
+T5A00 009:039.198 JLINK_Close()
+T5A00 009:046.961   OnDisconnectTarget() start
+T5A00 009:047.022    J-Link Script File: Executing OnDisconnectTarget()
+T5A00 009:047.073   CPU_WriteMem(4 bytes @ 0x5C001004)
+T5A00 009:047.638   CPU_WriteMem(4 bytes @ 0x5C001034)
+T5A00 009:048.206   CPU_WriteMem(4 bytes @ 0x5C001054)
+T5A00 009:049.261   OnDisconnectTarget() end - Took 1.86ms
+T5A00 009:049.315   CPU_ReadMem(4 bytes @ 0xE0001000)
+T5A00 009:071.778 - 32.577ms
+T5A00 009:071.862   
+T5A00 009:071.886   Closed
+Independent Python byte comparison:
+Expected firmware bytes: 478452
+Readback bytes: 478452
+BYTE_EQUAL: True
+BIN SHA256: 2f5e005cab4d7e62cb7cd2448deecac29b4def2be07b9ea902ae848b67ba7a9e
+ELF SHA256: 647e5bf34071b1ac17a45bdaf92b0b610cededa837fefc097730b1124a418a98
+Target UID: 00300018 3333510D 32323931
+Flash already matched on reconnect; this verification session did not execute loadfile.

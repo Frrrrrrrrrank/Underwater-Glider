@@ -61,8 +61,8 @@
 #define ETHERNET_UART_STREAM_ALL \
   (ETHERNET_UART_STREAM_EKF | ETHERNET_UART_STREAM_MAG | ETHERNET_UART_STREAM_CTL | ETHERNET_UART_STREAM_WRM | ETHERNET_UART_STREAM_BAT | ETHERNET_UART_STREAM_RDSS | ETHERNET_UART_STREAM_RAW)
 
-/* EKF 遥测定义，单行 ASCII 帧上限（NMEA 风格 $UGEKF,...*HH），以及周期(ms)。
- * 行内全部字段定点格式化，正常约 200B，留足余量到 512；100ms=10Hz。 */
+/* EKF 遥测为 NMEA 风格的 63 字段，不计包头 $UGEKF；周期 100ms。
+ * 每个字段（含前置逗号）最多 15 字节，加 6 字节包头和 5 字节尾部，仍小于 1024。 */
 #define ETHERNET_UART_EKF_LINE_MAX 1024U
 #define ETHERNET_UART_EKF_PERIOD_MS 100U//遥测频率定义
 #define ETHERNET_UART_GPS_PERIOD_MS 1000U /* GNSS 融合诊断，跟随 EKF 订阅 */
@@ -236,6 +236,7 @@ void EthernetUartDriver_UpdateSystemSnapshot(void);
 /* 拼一行 $UGEKF,...*HH 的 EKF 状态估计遥测并发送（线程上下文，由以太网任务周期调用）。 */
 void EthernetUartDriver_SendEkfTelemetry(void);
 HAL_StatusTypeDef EthernetUartDriver_SendGpsTelemetry(void);
+HAL_StatusTypeDef EthernetUartDriver_SendIoTelemetry(void);
 /* 拼一行 $UGMAG,seq,t_ms,mx,my,mz*HH 的原始磁力计遥测并发送（磁标定采集用；
  * 线程上下文，由独立 MAG 遥测开关和周期调度，~10Hz）。 */
 HAL_StatusTypeDef EthernetUartDriver_SendMagTelemetry(void);

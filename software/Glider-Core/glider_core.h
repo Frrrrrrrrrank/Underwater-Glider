@@ -63,6 +63,21 @@ extern volatile GliderTargetCoordinate g_target_coordinate;
 extern volatile uint32_t g_rdss_fix_update_count;
 extern volatile uint32_t g_rdss_rn_request_count;
 
+/* UART7 收发与模式切换诊断。毫秒字段使用 HAL 时基，计数从本次启动累计。 */
+typedef struct
+{
+  uint32_t rx_loops, last_rx_task_ms, max_rx_task_gap_ms;
+  uint32_t rx_lines, last_lf_rx_ms, last_lf_task_ms;
+  uint32_t last_lf_wait_ms, max_lf_wait_ms, uart_drop;
+  uint32_t gnss_lines, last_gnss_rx_ms, last_gnss_wait_ms, max_gnss_wait_ms;
+  uint32_t tx_loops, last_tx_task_ms, max_tx_task_gap_ms;
+  uint32_t rn_request_count, last_rn_request_ms;
+  uint32_t rn_reply_count, last_rn_reply_ms, tc_reply_count;
+} GliderIoDiagnostics;
+
+extern volatile GliderIoDiagnostics g_uart7_io_diag;
+void GliderCore_CopyIoDiagnostics(GliderIoDiagnostics *out);
+
 void GliderCore_Init(UART_HandleTypeDef *uart_handle);
 void GliderCore_RunRxTask(void);
 void GliderCore_RunTxTask(void);

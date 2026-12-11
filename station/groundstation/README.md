@@ -2,14 +2,14 @@
 
 简称：URGC。
 
-这是常驻地面站核心的只读遥测阶段。默认监听板端 TCP 客户端使用的
+这是常驻地面站核心，支持遥测、会话记录及显式启用的手动控制。默认监听板端 TCP 客户端使用的
 `192.168.57.100:8800`，复用 `contcp_t.py` 的解析规则接收 `$UGEKF`、
-`$UGCTL`、`$UGWRM` 和 `$UGRDS`，再把最新状态发布到共享状态。
+`$UGCTL`、`$UGWRM`、`$UGBAT`、`$UGRDS`、`$UGPS`、`$UGIO`，再把最新状态发布到共享状态。
 
-建立连接后仅发送 `MSG_STREAM_CONTROL`：先请求 `EKF | CTL | WRM`
-（`0x0D`），再尝试加入 RDSS（`0x2D`）；旧固件拒绝 RDSS 位时仍保留基础遥测。
-有效 UGRDS schema2 使用共享解析器，按2秒时效发布并记录到会话 `rdss.csv`；
-网页专用北斗面板及 BAT 接入尚未完成。当前没有执行器、回零、PID、参数写入或任务控制接口。
+建立连接后分级发送 `MSG_STREAM_CONTROL`：基础主题 `0x0D` → 电池 `0x1D` → 北斗 `0x3D`；
+启用RAW时再发 `0x7D`，续订只发最终掩码。旧固件拒绝扩展位时仍保留已接受的基础遥测。
+电池、北斗、IO接收时效分别为3秒、2秒、2秒；电池还检查板端样本年龄500ms与有效性。
+主页“定位/北斗”页签提供GPS与EKF位置、模块信号和短信结果。PID、参数写入及校准启动仍未开放。
 URGC 是设备 socket 的唯一所有者，因此运行它时不要同时启动 `contcp_t.py`，否则两个程序会
 竞争同一个 8800 端口。旧脚本仍保留，可在不启动 URGC 时单独使用。
 
@@ -57,6 +57,22 @@ D:/xinjian/python.exe -B station/tools/analyze_gnss_capture.py "实际会话目�
 ```
 
 若此次实验明确保持天线静止，再追加 `--static`。输出 `summary.json` 和 `epochs.csv`；先看采集损失/截断、有效位置比例、NO_FIX、重复/乱序，再看报文到达与独立UTC频率、定位间断和恢复。静止统计描述相对采样中心的重复性，不自动作为EKF位置方差或绝对精度。GGA/GST的出现只作为后续质量接入依据，当前板端定位输入仍是严格合格的GNRMC。
+
+## GPS、EKF 与 IMU 气压实验图表
+
+对 `contcp_t` 的实验目录，可用 `station/tools/analyze_gps_ekf.py` 生成同一时间轴的离线报告。需要 Python 环境已有 numpy、pandas、matplotlib、openpyxl；复用原绘图工具的中文样式与站端气压有效性规则。在仓库根目录运行：
+
+```powershell
+D:/xinjian/python.exe -B station/tools/analyze_gps_ekf.py station/logs/control/experiments/20261128_101945_588410_dd4a5609 --output-dir station/logs/control/analysis/20261128_101945_gps_ekf --condition "10:19开始，已下水；具体下潜/上浮时刻未记录"
+```
+
+输出目录包含 `report.html`、`comparison.xlsx`、`summary.json` 和五张 PNG：水平轨迹、北东位置/定位年龄、深度/姿态、IMU气压、GPS差值/更新间隔。Excel 的“GPS_EKF逐历元”把经纬度、GPS北东位置、EKF北东位置及差值放在同一行；“IMU气压独立样本”保留压力、参考压力、温度、高度、序号与年龄。
+
+`read_topic()` 从原 CSV 的 `row_json` 读取完整字段；`build_epochs()` 按独立UTC去重，并按同一启动段、原点和GPS样本序号匹配第一条新鲜UGEKF。NO_FIX、缓存旧位置不算新定位，重锚前后轨迹断开。差值是更新后/传播后的EKF与同帧GPS的一致程度，不能当作绝对定位误差。当前整份报告只接受单启动段、单地理原点，检测到变化时要求拆分记录后分析。
+
+气压图按专属 `imu_baro_seq` 去重，过滤无效或超过1000ms的样本，绘制压力与参考压力、压差、温度、高度四组曲线，保留设备原值。气压高度不能代替外接水压计的下潜深度。横轴采用板端启动时间；短信准备状态及重锚事件在相关图中标出。没有UGRAW也可分析遥测，但逐条NMEA校验/丢行仍需上节原始采集。
+
+脚本只读原实验目录，输出必须放在其外部。输入文件SHA256写入 `summary.json`。回归检查：`D:/xinjian/python.exe -B -m unittest discover -s station/tools -p test_gps_ekf_analysis.py -v`。
 
 ## 网页手柄只读预览（G0）
 
@@ -164,10 +180,10 @@ CLI 默认实验目录新增 `telemetry_ugps.csv`，原 CSV 列顺序保留，GP
 URGC 共用同一个严格解析器和字段有效性，状态 API 可读 `telemetry.ugps`，
 会话目录增加 `gps_日期_时间.csv`。两种CSV都使用包含schema2的列超集，混合旧帧时新增列为空。
 schema2 最大行长上限1024字符，schema1仍限512；沿用现有接收拆包与设备socket。
-本阶段不新增网页 GPS 专页。终端显示全部schema2诊断建议至少60行。
+本阶段不新增网页 GPS 专页。完整schema2诊断保留在快照和日志中，monitor只显示定位核心字段。
 
 例如恢复帧上报 `reset_before_n_mm=500000`、`reset_after_n_mm=1200`、`reset_age_ms=300`，
-面板显示300ms前从 N=500m恢复到 N=1.2m；`est_n_mm` 是当前估计，可随之后的预测继续变化。
+日志表示300ms前从 N=500m恢复到 N=1.2m；`est_n_mm` 是当前估计，可随之后的预测继续变化。
 若恢复后速度采用未知先验，速度可信位仍为0、速度融合年龄仍未知，不把该先验显示成有效速度测量。
 
 ## contcp_t 双终端监控（旧主题无需更新固件）
@@ -198,14 +214,21 @@ contcp_t 退出后面板显示不可用，并等待它再次启动；contcp_t �
 | Pitch 百分比 | UGWRM；ref_kind=2 为校准行程，1 只能表示本次观测范围且标为未校准；无参考/跨度无效/反馈过期时不可用 |
 | Roll 百分比、校准状态 | UGWRM schema3；schema2 没有的字段显示未上报；roll 百分比依赖自己的有效位 |
 | 姿态与深度 | 有效 UGEKF 的 pitch/roll/yaw（°）和深度（m），不使用 PID OFF 时的清零占位值 |
+| EKF/GPS 坐标 | 最多四行：定位状态/原点ID/接收与融合年龄、GPS经纬度、EKF XY、GPS XY；X=北/Y=东，XY单位m，经纬度7位小数。没有有效坐标时合并为一行。优先使用45/52字段UGEKF；旧固件有独立UGPS时整组回退，不重复列诊断 |
+| IMU 气压 | 两行显示UGEKF 52字段的pressure、pressure_contrast、temperature、height原值和年龄；不依赖EKF就绪位。超过1000ms标历史，无数据时合并一行；设备单位未核定，不作换算 |
 | 电池 | UGBAT 滤波总电压（V）和有效性；考虑 valid、板端样本年龄及本机停流超时，无 SOC 估算 |
-| 北斗 | UGRDS schema2；信号、就绪、模块回执/失败计数、卡号状态、缓存定位和收到的目标坐标。模块确认不等于对端送达，缓存定位年龄没有上报 |
-| 实验记录 | 顶部显示记录状态、丢记录数和当前目录；记录失败会在控制台主动提示 |
-| 尾舵上位机指令 | 最近一次 `sendall` 成功的发送角度（°）、来源/阶段、发送时间和记录年龄；不是板端执行确认或实测角度。失败发送不覆盖最近成功值；超过2.5s标“发送记录超龄”，断连保留历史标识，重连清空旧值 |
+| 北斗 | 一行显示UGRDS信号和短信结果（空闲/待发/模块确认/失败等）；模块确认不等于对端送达 |
+| 实验记录 | 顶部显示连接状态、记录状态和丢记录数；实际记录错误额外显示一行，长目录不常驻 |
+| 尾舵指令 | 有发送记录才显示一行：最近一次 `sendall` 成功的角度（°）、直控/释放、年龄；这是发送指令。超过2.5s标“历史/超龄”，断连保留历史标识，旧连接/无效值隐藏 |
 | 四个限位 | UGWRM.limit_bits：bit0=PB3/Roll 0%，bit1=PB4/Pitch机头，bit2=PB5/Roll 100%，bit3=PD7/Pitch机尾；0触发、1释放；未知不显示成释放 |
-| PID | 模式、阶段、ARM、故障、请求深度/俯仰及有效算法俯仰设定；参数有效位与CRC。请求深度不等于上浮阶段的即时目标 |
-| 整套 Kp/Ki/Kd、限幅参数 | 当前固件没有读回接口，显示未上报；不把本机草稿或P/I/D输出分量当作生效参数 |
-| 左右最终 PWM 百分比及µs | 当前固件没有上报，显示未上报；UGCTL.thrust_pct 为 PID 请求，不代表最终双路输出 |
+| PID | 一行显示模式、ARM和故障；非零核心故障保留。运行时增加一行目标深度/Pitch和有效算法设定，深度模式另标下潜/上浮 |
+
+GPS与气压只有各自样本超龄时保留数值并标“历史”；本机EKF遥测停流过期、断链、旧连接或
+接口失败时隐藏这些值。新字段仍经 `contcp_t.receive_thread → MonitorBridge.publish → /snapshot`
+送到面板，不新增设备连接。更新Python后重启monitor即可；板端需已运行对应的坐标/气压扩展固件。
+
+面板移除了重复GPS诊断、原点经纬度、累计计数、CRC、长路径和常驻解释；
+这些已上报字段仍保留在原HTTP快照及日志中。未提供读回的整套PID参数、最终PWM不再占行。
 
 默认逐层请求 EKF/CTL/WRM（0x0D）、含 BAT 的0x1D、再含 RDSS 的0x3D。
 每次包含 RDSS 的订阅更新/恢复都会先发送兼容掩码，旧固件拒绝未知位时仍能保留支持的主题。
@@ -213,7 +236,7 @@ contcp_t 退出后面板显示不可用，并等待它再次启动；contcp_t �
 保留显式 `ekfoff/wormoff` 的含义，面板随后显示过期。面板5Hz刷新不改变板端采样/上报频率；
 实时主题接收超时500ms、电池3000ms、北斗2000ms，重复帧不续期；断连、缺失、无效数据不填假0。
 旧固件是否具备 roll/BAT/RDSS 取决于实际烧录版本，本机源码包含这些功能不等于板上已经运行。
-完整面板收到 GPS 诊断后会增加多行，建议终端高度至少45行；窗口过矮会显示截断提示。
+紧凑面板最多18行，80列×24行窗口可显示全部常用字段；无定位或无气压时进一步收缩。
 
 ### 尾舵 DS820MG：网线指令、记录与 Ozone 调试
 
@@ -236,8 +259,8 @@ B只回中尾舵，推进、pitch和roll仍按原输入控制。X/ESC则发送�
 连接后输入 `auto_sti`，或 `auto_sti 0 20` 指定槽位0和推进上限20%（不改变尾舵30°/s）。
 单独检查手柄输入可运行 `python -B station/tools/gamepad_monitor.py`，它不会连接控制板或发送指令。
 
-monitor顶部显示实际成功发送的字段，不用板端PWM反推实测角度，也不新增设备连接。
-“发送记录超龄”的2.5s只是PC显示阈值，不证明板端收包、租约超时或实际舵机位置。
+monitor的“尾舵指令”行显示实际成功发送的字段，不用板端PWM反推实测角度，也不新增设备连接。
+“历史/超龄”的2.5s是PC显示阈值，不证明板端收包、租约超时或实际舵机位置。
 旧19字节中立/释放包没有尾舵字段，按其撤销偏角语义显示0°；释放后其他来源可能接管。
 
 每次连接的 `commands.csv` 保留 `rudder_angle_cdeg`（百分之一度），并追加易读列
@@ -320,21 +343,48 @@ python -B -m unittest discover -s station/tools -p 'test_monitor*.py' -v
 
 ## 启动
 
-在 station 目录执行：
+日常使用：双击 `station/URGC.cmd`。启动器自动使用项目 `.venv`，启动核心并在健康检查通过后打开网页。
+管理窗口提供“打开地面站 / 查看运行日志 / 退出核心”，使用现有 Redbird 图标。
+关闭浏览器只关闭界面；退出核心请点击管理窗口的“退出核心”或关闭该窗口，等待连接与记录收尾。
+如果收尾仍未完成，窗口继续等待；若记录出错，窗口保留错误，确认后再关闭。
 
-    python -m pip install -r groundstation/requirements.txt
-    python -m groundstation
+再次双击会先确认本机 8000 上的服务身份；确认是 URGC 后只打开已有网页，不创建第二个设备核心。
+由终端启动的既有核心仍在原终端用 Ctrl+C 退出。其他程序占用端口时显示错误，不会替你结束该程序。
+启动日志保存在 `station/logs/launcher/`。
+
+观察使用 `URGC.cmd`；台架手动控制使用 `URGC-Control.cmd`（设置 `URGC_CONTROL_ENABLED=1`）。
+切换前先退出已有核心；重复启动只复用原核心，不会改变其控制开关。
+进入主页“遥控”，选择网页点动或手柄及槽位、推进上限，然后点击“接管”。默认推进上限20%；
+pitch/roll沿用当前100/300 RPM配置，推进上限不改变这两个轴的速度。
+接管先等待输入回中，再发送中立并等待新的PID OFF、校准非运行及保持解除反馈；满足后显示“控制中”。
+网页按钮按住才动、松开停止；尾舵松开保持目标角，回中按钮返回0°。退出控制会发中立/释放。
+手柄映射仍为左摇杆推进、Y/A俯仰轴、十字键横滚轴、RT/LT尾舵、B回中、X退出。
+切换页签、窗口失焦、页面隐藏/关闭、输入或遥测超时、设备重连都会退出，恢复后须重新点击接管。
+
+控制软件已做主机和浏览器模拟验证，实际方向、停止响应、手柄与板端联调仍需现场逐轴验收。
+
+需要设备网卡配置或无设备预览时，可以先在 PowerShell 设置本节环境变量，再执行 `.\URGC.cmd`；
+启动器继承该终端环境。资源管理器双击通常使用默认配置，默认设备监听与手柄预览均开启。
+
+首次安装依赖时，在 station 目录执行（已有 `.venv` 时不必重建）：
+
+    python -m venv .venv
+    .\.venv\Scripts\python.exe -m pip install -r groundstation/requirements.txt
+
+保留原终端启动方式：
+
+    .\.venv\Scripts\python.exe -B -m groundstation
 
 设备网卡地址或端口不同时，可在 PowerShell 中先设置：
 
     $env:URGC_DEVICE_HOST = "192.168.57.100"
     $env:URGC_DEVICE_PORT = "8800"
-    python -m groundstation
+    .\URGC.cmd
 
 只查看网页骨架、不监听设备端口时：
 
     $env:URGC_DEVICE_LINK_ENABLED = "0"
-    python -m groundstation
+    .\URGC.cmd
 
 服务默认只监听 127.0.0.1:8000：
 
@@ -342,7 +392,9 @@ python -B -m unittest discover -s station/tools -p 'test_monitor*.py' -v
 - GET /api/v1/state：完整只读状态快照；
 - GET /api/v1/input/gamepad：核心手柄采样、质量及基础映射意图；
 - GET /api/v1/recording：本次设备会话的记录目录、文件、行数及写入错误；
+- GET /api/v1/sessions：分页历史会话；`/{source}/{name}`读取文件列表，`/files/{filename}`下载原文件；
 - WS /api/v1/ws/state：遥测与手柄共享推送，按 100ms 周期合并变更/发送新鲜度心跳；
+- WS /api/v1/ws/control：本机页面的单操作者控制连接，`acquire/heartbeat/release`，默认关闭；
 - /docs：FastAPI 自动接口文档。
 
 frontend/dist 存在时会由核心托管；开发阶段可单独运行 Vite。不要使用多 worker：设备 TCP
@@ -354,8 +406,17 @@ socket 必须只有一个所有者，多 worker 会产生多个互相竞争的�
 
 - raw.log：主机收包时间和收到的完整文本行，包含未通过解析的行；不是逐字节抓包。
 - events.jsonl：会话建立、断开原因。
+- control.jsonl：控制接管/阶段/退出、实际发送结果及对应输入；首次控制事件创建。
+  `send_start_ns/send_end_ns`包围实际sendall，`success`只表示该次socket写入结果；
+  每条绑定设备session_id与control_id。退出中立和释放分别记录，磁盘故障不会阻断停止发送。
 - ekf_日期_时间.csv、ctl_日期_时间.csv、worm_日期_时间.csv：复用旧 CLI 的列定义，
   相应主题首次到达时创建。host_iso 使用实际接收时的 UTC 时间。
+- battery/rdss/gps/io/uart7_raw_日期_时间.csv：相应主题首次到达时创建，保留协议原值。
+- telemetry_quality.jsonl：旁路质量记录，以 `topic/csv_file/row_index` 关联 CSV 数据行（不含表头，从1起）。
+  `frame` 保存本次报文的字段有效性；`state` 保存同锁发布后核心保留样本的年龄、有效性和 `duplicate`。
+  重传仍完整进入原始行与 CSV，但不会刷新核心最新值；同身份载荷冲突时，`frame` 与 `state` 可不同。
+  `received_ns` 为该批字节实际收包时的主机单调时间，后台写盘等待不会改变它。
+  RAW 维持独立原文记录，不生成质量行；独立调用记录器但没有发布状态时 `state=null`，不虚构新鲜度。
 
 CSV 可以交给原绘图工具，输入目录需指定到对应会话目录；旧默认目录不会自动递归查找 sessions。
 记录由有界队列和单独磁盘线程完成。写入失败或队列溢出会报告 error/dropped_records，
@@ -363,7 +424,20 @@ CSV 可以交给原绘图工具，输入目录需指定到对应会话目录；�
 原始数据/CSV保留故障 nan，网页快照将非有限值转换成 null 并附无效原因。
 
 可用环境变量 URGC_LOG_DIR 指定目录；URGC_RECORDING_ENABLED=0 可禁用记录。
-禁用设备链路时也不会创建日志。网页尚未提供历史会话浏览、下载和回放入口。
+禁用设备链路时也不会创建日志。“会话记录→历史会话”统一浏览Web的logs/sessions与CLI的
+logs/control/experiments，分页查看完整性并下载原文件；旧实验目录和格式不迁移、不重写。
+历史曲线回放尚未实现。
+
+## 手动控制模块
+
+`station/manual_control.py`是CLI与Web共享的纯状态机；`step()`接收输入和CTL/WRM快照，
+返回订阅/发送意图，`begin_send/complete_send`记录发送尝试及结果。尾舵积分、短B回中、
+接管条件和中立/释放数据都由该模块定义。
+`control_service.py`托管20ms循环，每次只取最新输入；操作者500ms租约、浏览器100ms心跳，
+手柄与网页输入均受200ms输入超时约束。`EthernetRealtimeLink.send_manual_packet()`
+在同一发送锁内重新检查连接身份及发送资格，不保留待重放运动队列。
+原有板端STREAM租约约2.5秒；请求/已发送/板端状态/机械响应分别呈现。
+核心默认只接受本机工作台来源，控制WS断开会撤销所属会话，其他观察窗口不能释放它。
 
 ## 数据质量
 
@@ -372,6 +446,11 @@ fresh 仅表示接收时间满足阈值；quality 和 invalid_fields 表示字�
 不能把任何一个标志单独当作允许控制的依据。数值有限但板端判为无效时，原数保留供诊断，
 正常监视面板应显示不可用。网页另用本地时钟检测推送中断，不依赖下一条后台心跳才变灰。
 
+后端与网页现已对齐 PID 计算反馈、pitch 校准参考/驱动反馈、roll 独立参考和 EKF uint32 有效位规则。
+PID 请求目标与故障诊断原值仍保留；GPS/IMU 气压的独立有效性规则不受此改动影响。
+同主题、同来源、同会话的连续相同 `(schema, seq, t_ms)` 帧不刷新值、接收年龄或状态版本；
+缺失合法身份时不去重，连接新会话/清空状态后重新接收。这是连续重传检测，不按板时大小推断乱序或重启。
+
 后续实施和验收安排统一记录在仓库根目录的本地 `project_status.md`（不随 Git 分发）。
 
 ## 本地验证
@@ -379,12 +458,15 @@ fresh 仅表示接收时间满足阈值；quality 和 invalid_fields 表示字�
 在仓库根目录，使用已装 requirements 的 station/.venv：
 
     station\.venv\Scripts\python.exe -B -m unittest discover -s station/tools -p 'test_groundstation_*.py' -v
-    python -B -m unittest discover -s station/tools -p 'test_frontend_gamepad.py' -v
+    station\.venv\Scripts\python.exe -B -m unittest discover -s station/tools -p 'test_frontend_*.py' -v
     station\.venv\Scripts\python.exe -X utf8 -B station/tools/verify_groundstation_workbench.py
+    station\.venv\Scripts\python.exe -X utf8 -B station/tools/verify_groundstation_control.py
 
-后一项需要先构建前端，默认使用 Windows 已安装的 Edge，可用 --edge 指定浏览器路径。
+浏览器项需要先构建前端，默认使用 Windows 已安装的 Edge，可用 --edge 指定浏览器路径。
 它只运行明确标记的本地测试夹具，验证三个视口的五个页面、纯黑/渐变/导航样式、
 关键表格完整可见、长记录路径、缺失有效位、非有限数、遥测停流、恢复和核心断开；
 另验证假手柄按住/松开、槽位选择保持、无板端预览、手柄独立过期及全程无HTTP写请求。
 截图默认输出到仓库 `.buildtmp/urgc-workbench-check`，检查完清理本次产物。
 不会启动设备 8800 监听，也不代表真实板端或控制功能验收通过。
+控制夹具使用真实核心状态机和纯内存发送端，覆盖pointer松开/触摸取消、失焦/隐藏/切页、
+租约与再次接管及合成手柄拔出；输出目录为`.buildtmp/urgc-control-check`或指定`--output`。

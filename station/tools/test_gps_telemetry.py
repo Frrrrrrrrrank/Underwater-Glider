@@ -209,7 +209,7 @@ class GpsMonitorTests(unittest.TestCase):
     def test_optional_topic_duplicate_timeout_and_session_boundary(self):
         initial = self.bridge.snapshot()
         self.assertNotIn("ugps", initial["state"]["required_topics"])
-        self.assertIn("旧固件可能不支持", monitor.render_panel(initial))
+        self.assertIn("GPS：未收到", monitor.render_panel(initial))
         row = gps.ugps_parse(frame())
         self.assertTrue(self.bridge.publish("ugps", row))
         self.clock.now += 2.5
@@ -219,7 +219,9 @@ class GpsMonitorTests(unittest.TestCase):
         self.bridge.publish("ugps", dict(row, seq=11, rx_age_ms=7000, state=3))
         panel = monitor.render_panel(self.bridge.snapshot(), width=160)
         self.assertIn("失锁推算", panel)
-        self.assertIn("接收龄：7000ms", panel)
+        self.assertIn("接收=7000ms", panel)
+        self.assertIn("GPS经纬度：+22.0000001°, +114.5000001°  历史", panel)
+        self.assertIn("EKF XY(m 北/东)：+1.100, -1.900  推算", panel)
         self.bridge.set_link("disconnected")
         self.assertNotIn("+22.0000001°", monitor.render_panel(self.bridge.snapshot(), width=160))
         self.bridge.set_link("connected")
@@ -227,19 +229,36 @@ class GpsMonitorTests(unittest.TestCase):
 
     def test_panel_separates_measurements_fusion_and_unverified_reference(self):
         self.bridge.publish("ugps", gps.ugps_parse(frame()))
-        panel = monitor.render_panel(self.bridge.snapshot(), width=160)
-        for text in ("自身定位（纬,经）：+22.0000001°", "接收龄：120ms", "融合龄：50ms",
-                     "NE测量(m)：+1.000, -2.000", "NE估计(m)：+1.100, -1.900",
-                     "NIS：1.250", "R配置(m²)：25.0000", "4.0000/-0.5000/9.0000",
-                     "安装杆臂/真北未实测确认", "非导航就绪", "不是接收机报告精度"):
+        snapshot = self.bridge.snapshot()
+        panel = monitor.render_panel(snapshot, width=160)
+        for text in ("GPS经纬度：+22.0000001°, +114.5000001°  当前", "接收=120ms", "融合=50ms",
+                     "GPS XY(m 北/东)：+1.000, -2.000  当前",
+                     "EKF XY(m 北/东)：+1.100, -1.900  辅助", "原点=1"):
             self.assertIn(text, panel)
+        # 紧凑页保留当前测量与估计；诊断数值留在快照，不要求常驻大段解释。
+        row = snapshot["telemetry"]["ugps"]["data"]
+        self.assertEqual((row["nis_milli"], row["r_var_cm2"], row["pnn_cm2"],
+                          row["pne_cm2"], row["pee_cm2"]), (1250, 250000, 40000, -5000, 90000))
+        for hidden in ("NIS：", "R配置", "协方差", "安装杆臂/真北未实测确认"):
+            self.assertNotIn(hidden, panel)
+        self.assertEqual(len([line for line in panel.splitlines()
+                              if line.startswith(("GPS", "EKF XY"))]), 4)
         self.bridge.publish("ugps", gps.ugps_parse(frame(seq=11, flags=0,
                             rx_age_ms=0xFFFFFFFF, fuse_age_ms=0xFFFFFFFF)))
-        panel = monitor.render_panel(self.bridge.snapshot(), width=160)
-        for text in ("无有效测量", "尚未锚定", "无有效创新", "协方差无效", "尚未融合", "年龄未知"):
-            self.assertIn(text, panel)
+        snapshot = self.bridge.snapshot()
+        panel = monitor.render_panel(snapshot, width=160)
+        self.assertIn("定位/水平位置暂无有效数据", panel)
+        invalid = snapshot["telemetry"]["ugps"]["invalid_fields"]
+        for field, reason in (("lat_e7", "gps_measurement_unavailable"),
+                              ("est_n_mm", "gps_not_anchored"),
+                              ("nis_milli", "gps_innovation_unavailable"),
+                              ("pnn_cm2", "gps_covariance_unavailable"),
+                              ("fuse_age_ms", "gps_never_fused"), ("rx_age_ms", "gps_age_unknown")):
+            self.assertEqual(invalid[field], reason)
         self.assertNotIn("+22.0000001°", panel)
-        self.assertNotIn("NE估计(m)：+1.100", panel)
+        self.assertNotIn("+1.100", panel)
+        self.assertEqual(len([line for line in panel.splitlines()
+                              if line.startswith(("GPS", "EKF XY"))]), 1)
 
     def test_web_store_uses_shared_quality_and_duplicate_does_not_refresh(self):
         store = StateStore(clock=self.clock)
@@ -258,36 +277,56 @@ class GpsMonitorTests(unittest.TestCase):
 
     def test_schema1_and_schema2_keep_distinct_state_meanings_and_missing_extensions(self):
         self.bridge.publish("ugps", gps.ugps_parse(frame(state=1)))
-        panel = monitor.render_panel(self.bridge.snapshot(), width=220)
-        self.assertIn("状态：质量观察", panel)
-        self.assertIn("速度可信：--（旧协议未上报）", panel)
+        old_snapshot = self.bridge.snapshot()
+        panel = monitor.render_panel(old_snapshot, width=220)
+        self.assertIn("GPS：质量观察", panel)
+        self.assertNotIn("velocity_source", old_snapshot["telemetry"]["ugps"]["data"])
+        self.assertNotIn("est_vn_mmps", old_snapshot["telemetry"]["ugps"]["data"])
         # 同序号、时刻的协议升级不是同一份快照。
         self.assertTrue(self.bridge.publish("ugps", gps.ugps_parse(frame(schema=2, state=1,
                             flags=247, velocity_source=0, vel_fuse_age_ms=0xFFFFFFFF))))
-        panel = monitor.render_panel(self.bridge.snapshot(), width=220)
-        self.assertIn("状态：仅位置锚定", panel)
-        self.assertIn("位置锚定：是", panel)
-        self.assertIn("速度可信：否", panel)
-        self.assertIn("速度来源：未知", panel)
-        self.assertIn("速度融合龄：--（年龄未知）", panel)
-        self.assertIn("NE速度估计(m/s)：--（速度尚不可信）", panel)
-        self.assertNotIn("状态：连续跟踪", panel)
+        snapshot = self.bridge.snapshot()
+        panel = monitor.render_panel(snapshot, width=220)
+        self.assertIn("GPS：仅位置锚定", panel)
+        self.assertIn("原点=1", panel)
+        sample = snapshot["telemetry"]["ugps"]
+        self.assertEqual((sample["data"]["schema"], sample["data"]["velocity_source"]), (2, 0))
+        self.assertEqual(sample["invalid_fields"]["est_vn_mmps"], "gps_velocity_untrusted")
+        self.assertEqual(sample["invalid_fields"]["vel_fuse_age_ms"], "gps_age_unknown")
+        self.assertNotIn("est_n_mm", sample["invalid_fields"])
+        self.assertNotIn("连续跟踪", panel)
 
     def test_schema2_panel_keeps_measurement_current_estimate_and_recovery_separate(self):
         self.bridge.publish("ugps", gps.ugps_parse(frame(schema=2, reset_valid_mask=253,
                                                        quality_source=1)))
-        panel = monitor.render_panel(self.bridge.snapshot(), width=240)
-        for text in ("状态：连续跟踪", "测量有效：是", "位置锚定：是", "速度可信：是",
-                     "速度来源：RMC", "NE速度测量(m/s)：+1.250, -0.500",
-                     "NE速度估计(m/s)：+1.200, -0.450", "速度融合龄：50ms",
-                     "最近恢复：辅助失锁", "恢复龄：2000ms", "无定位计数：3",
-                     "恢复前 NE(m)：+100.000, --（该恢复值无效）",
-                     "恢复后锚点 NE(m)：+1.000, -2.000", "NE估计(m)：+1.100, -1.900",
-                     "速度接受/拒绝：2/1", "质量来源：设备报告", "位置R(m²)：25.0000"):
+        snapshot = self.bridge.snapshot()
+        panel = monitor.render_panel(snapshot, width=240)
+        for text in ("GPS：连续跟踪", "原点=1", "接收=120ms", "融合=50ms",
+                     "GPS XY(m 北/东)：+1.000, -2.000  当前",
+                     "EKF XY(m 北/东)：+1.100, -1.900  辅助"):
             self.assertIn(text, panel)
-        self.assertNotIn("R配置", panel)
+        # 速度/恢复诊断不占默认页，快照仍区分原始测量、当前估计与恢复历史。
+        sample = snapshot["telemetry"]["ugps"]
+        row, invalid = sample["data"], sample["invalid_fields"]
+        expected = dict(meas_vn_mmps=1250, meas_ve_mmps=-500,
+                        est_vn_mmps=1200, est_ve_mmps=-450, velocity_source=1,
+                        vel_fuse_age_ms=50, recovery_reason=2, reset_age_ms=2000,
+                        reset_before_n_mm=100000, reset_before_e_mm=-200000,
+                        reset_after_n_mm=1000, reset_after_e_mm=-2000, est_n_mm=1100,
+                        no_fix_count=3, vel_accept_count=2, vel_reject_count=1,
+                        quality_source=1, r_var_cm2=250000)
+        for field, value in expected.items():
+            self.assertEqual(row[field], value)
+        self.assertEqual(invalid["reset_before_e_mm"], "gps_recovery_value_unavailable")
+        for field in ("reset_before_n_mm", "reset_after_n_mm", "est_n_mm", "est_vn_mmps"):
+            self.assertNotIn(field, invalid)
+        for hidden in ("速度来源", "NE速度估计", "恢复前", "恢复后锚点", "R配置"):
+            self.assertNotIn(hidden, panel)
         self.clock.now += 3.1
         stale = monitor.render_panel(self.bridge.snapshot(), width=240)
+        self.assertIn("GPS：数据过期", stale)
+        self.assertNotIn("+22.0000001°", stale)
+        self.assertNotIn("+1.100", stale)
         self.assertNotIn("+100.000", stale)
         self.assertNotIn("+1.200", stale)
 

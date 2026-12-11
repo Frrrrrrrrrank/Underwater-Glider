@@ -147,7 +147,8 @@ class WormTelemetryTests(unittest.TestCase):
         self.assertIn('位置=不可用', legacy)
 
     def test_pitch_and_roll_validity_are_independent(self):
-        row = contcp_t.ugwrm_parse(worm_line(data_fresh=0, roll_valid=1))
+        # 已校准 pitch 只受自身反馈时效影响；roll 仍独立判断软件参考。
+        row = contcp_t.ugwrm_parse(worm_line(ref_kind=2, data_fresh=0, roll_valid=1))
         _, invalid, _ = evaluate_telemetry_quality('ugwrm', row)
         self.assertIn('stroke_percent', invalid)
         self.assertNotIn('roll_percent', invalid)

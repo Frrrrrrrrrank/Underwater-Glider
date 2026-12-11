@@ -12,12 +12,14 @@
 #include <string.h>
 #include <math.h>
 
-//本板深度计为【表压】传感器（空气里≈0）：depth = P_gauge/(ρg) = bar*1e5/(ρg)，不减大气压。
-//系数与 wrapper 默认一致；空气中 gauge≈0 故 depth≈0，不受 rho 取值影响
+/* 驱动统一输出 bar；MS5837 为绝压，旧 Keller 为表压。
+ * 两者均减本次水面参考压力；绝压的参考已含大气压，不再重复减101325Pa。 */
 static const float kWaterRho = 1028.0f;   /* 水密度 kg/m^3 */
 static const float kGravity  = 9.81f;     /* 重力 m/s^2 */
-/* 压力真实新样本约 5Hz；至少 10 个样本，相当于约 2 秒静止数据。 */
+/* 压力真实新样本约 5Hz；30 个不同样本约需6秒。 */
 static const uint32_t kPressureZeroMinSamples = 30U;
+static const uint32_t kPressureMaxAgeMs = 600U;
+static const uint64_t kPressureImuMaxAgeUs = 250000ULL;
 
 /* 磁力计硬铁/软铁标定（模块系/FLU，uT）
  * 目前版本为 2026-07-17 14:29采样标定版本, 样本 7966, station/tools/mag_calib_fit.py（station/logs/mag/mag_20260717_141522.csv）。
@@ -74,8 +76,11 @@ static uint32_t s_gnss_head, s_gnss_count, s_gnss_drop_count;
 static uint64_t s_last_imu_used_us;
 static GnssNavigation s_gnss_nav;
 static uint32_t    s_pressure_last_seq = 0;
+static uint32_t    s_depth_measurement_seq = 0;
 static uint32_t    s_depth_measurement_tick_ms = 0;
-static float       s_pressure_zero_sum_bar = 0.0f;
+static uint8_t     s_depth_measurement_valid = 0U;
+static double      s_pressure_zero_sum_bar = 0.0;
+static uint8_t     s_pressure_zero_manual = 0U;
 
 // 暴露给OZone的输出快照，观察参数用
 StateEstimate     g_state_estimate;
@@ -88,6 +93,10 @@ volatile float    g_ekf_depth_meas = 0.0f;   // 换算后的深度测量值(m)�
 volatile float    g_ekf_pressure_zero_bar = 0.0f;
 volatile uint32_t g_ekf_pressure_zero_sample_count = 0U;
 volatile uint8_t  g_ekf_pressure_zero_valid = 0U;
+volatile uint8_t  g_ekf_pressure_zero_request = 0U;
+volatile uint8_t  g_ekf_pressure_status = EKF_PRESSURE_WAIT_SENSOR;
+volatile uint32_t g_ekf_pressure_sample_age_ms = UINT32_MAX;
+volatile uint32_t g_ekf_pressure_stale_count = 0U;
 volatile float    g_ekf_mag_cal[3] = {0.0f, 0.0f, 0.0f};  // 校正后 mag(模块系,uT)；转动时 |·| 应≈常数
 volatile uint32_t g_ekf_mag_cal_crc = 0U;
 volatile uint8_t  g_ekf_mag_cal_valid = 0U;
@@ -98,23 +107,127 @@ volatile uint32_t g_ekf_mag_cal_reject_count = 0U;
 /* 压力归零窗口必须与 IMU 静态对齐窗口一起重置，避免混入晃动前的数据。 */
 static void resetPressureZeroAverage(void)
 {
-  s_pressure_zero_sum_bar = 0.0f;
+  s_pressure_zero_sum_bar = 0.0;
   g_ekf_pressure_zero_bar = 0.0f;
   g_ekf_pressure_zero_sample_count = 0U;
   g_ekf_pressure_zero_valid = 0U;
   g_ekf_depth_meas = 0.0f;
 }
 
-/* 进入 RUNNING 后锁定本次上电零点；运行中不再更新，避免吞掉真实水压。 */
+/* 完成后锁定参考；普通运行和传感器重连均不更新，避免吞掉真实水压。 */
 static void finishPressureZeroAverage(void)
 {
   if (g_ekf_pressure_zero_valid == 0U &&
       g_ekf_pressure_zero_sample_count >= kPressureZeroMinSamples)
   {
     g_ekf_pressure_zero_bar =
-        s_pressure_zero_sum_bar /
-        (float)g_ekf_pressure_zero_sample_count;
+        (float)(s_pressure_zero_sum_bar /
+        (double)g_ekf_pressure_zero_sample_count);
     g_ekf_pressure_zero_valid = 1U;
+    s_pressure_zero_manual = 0U;
+  }
+}
+
+/* 只有EKF任务调用；跨任务只复制驱动快照，不在临界区内换算或更新滤波器。 */
+static void processPressureInput(const UgEkfOutput *out, PressureDepthDiagnostics *diag,
+                                 uint32_t *submitted_tick_ms)
+{
+  uint32_t valid, seq, tick_ms;
+  float pressure_bar;
+  uint8_t request;
+  taskENTER_CRITICAL();
+  valid = g_pressure_sensor_readout.pressure_valid;
+  seq = g_pressure_sensor_readout.pressure_update_seq;
+  tick_ms = g_pressure_sensor_readout.pressure_update_tick;
+  pressure_bar = g_pressure_sensor_readout.pressure_bar;
+  diag->sensor_type = g_pressure_sensor_diag.sensor_type;
+  diag->driver_error = g_pressure_sensor_diag.last_error;
+  request = g_ekf_pressure_zero_request;
+  g_ekf_pressure_zero_request = 0U;
+  taskEXIT_CRITICAL();
+
+  if (request != 0U) {
+    resetPressureZeroAverage();
+    s_pressure_zero_manual = 1U;
+    s_depth_measurement_valid = 0U;
+    s_depth_measurement_tick_ms = 0U;
+    /* 请求前已读取的那一帧不作为新的归零样本。 */
+    s_pressure_last_seq = seq;
+  }
+  const uint64_t now_us = GliderTime_NowUs();
+  const uint32_t age_ms = (uint32_t)((uint32_t)(now_us / 1000ULL) - tick_ms);
+  const uint8_t new_sample = (seq != s_pressure_last_seq);
+  if (new_sample) s_pressure_last_seq = seq;
+  g_ekf_pressure_sample_age_ms = (valid != 0U) ? age_ms : UINT32_MAX;
+  diag->pressure_bar = pressure_bar;
+  diag->sample_seq = seq;
+  diag->sample_age_ms = g_ekf_pressure_sample_age_ms;
+  diag->valid = valid != 0U;
+
+  if (valid == 0U || !isfinite(pressure_bar)) {
+    if (g_ekf_pressure_zero_valid == 0U) resetPressureZeroAverage();
+    g_ekf_pressure_status = valid ? EKF_PRESSURE_INVALID : EKF_PRESSURE_WAIT_SENSOR;
+    return;
+  }
+  if (age_ms > kPressureMaxAgeMs || now_us < (uint64_t)age_ms * 1000ULL) {
+    if (new_sample) g_ekf_pressure_stale_count++;
+    if (g_ekf_pressure_zero_valid == 0U) resetPressureZeroAverage();
+    g_ekf_pressure_status = EKF_PRESSURE_STALE;
+    return;
+  }
+  if (s_last_imu_used_us == 0U || now_us < s_last_imu_used_us ||
+      now_us - s_last_imu_used_us > kPressureImuMaxAgeUs) {
+    if (g_ekf_pressure_zero_valid == 0U) resetPressureZeroAverage();
+    g_ekf_pressure_status = EKF_PRESSURE_WAIT_IMU;
+    return;
+  }
+  if (out->status == UG_EKF_WAIT_BOOT_DELAY || out->status == UG_EKF_WAIT_STILL) {
+    if (g_ekf_pressure_zero_valid == 0U) resetPressureZeroAverage();
+    g_ekf_pressure_status = EKF_PRESSURE_WAIT_ALIGNMENT;
+    return;
+  }
+  if (out->status != UG_EKF_ALIGNING && out->status != UG_EKF_RUNNING) {
+    g_ekf_pressure_status = EKF_PRESSURE_WAIT_ALIGNMENT;
+    return;
+  }
+  if (g_ekf_pressure_zero_valid == 0U) {
+    if (out->still == 0U) {
+      resetPressureZeroAverage();
+      g_ekf_pressure_status = EKF_PRESSURE_WAIT_ALIGNMENT;
+      return;
+    }
+    if (out->status == UG_EKF_ALIGNING || s_pressure_zero_manual != 0U) {
+      if (new_sample) {
+        s_pressure_zero_sum_bar += (double)pressure_bar;
+        g_ekf_pressure_zero_sample_count++;
+      }
+    }
+    if (out->status == UG_EKF_RUNNING) finishPressureZeroAverage();
+    if (g_ekf_pressure_zero_valid == 0U) {
+      /* 错过上电对齐窗口后只接受明确的水面归零请求，不在水下自动重置深度。 */
+      g_ekf_pressure_status = (out->status == UG_EKF_RUNNING && !s_pressure_zero_manual)
+          ? EKF_PRESSURE_ZERO_REQUIRED : EKF_PRESSURE_COLLECT_ZERO;
+      return;
+    }
+  }
+  if (out->status != UG_EKF_RUNNING) {
+    g_ekf_pressure_status = EKF_PRESSURE_WAIT_ALIGNMENT;
+    return;
+  }
+  g_ekf_pressure_status = EKF_PRESSURE_READY;
+  if (new_sample) {
+    const float depth = (pressure_bar - g_ekf_pressure_zero_bar) *
+        1.0e5f / (kWaterRho * kGravity);
+    if (!isfinite(depth)) {
+      g_ekf_pressure_status = EKF_PRESSURE_INVALID;
+      return;
+    }
+    g_ekf_depth_meas = depth;
+    *submitted_tick_ms = tick_ms;
+    /* 将驱动32位HAL采样tick映射到统一64位时间；不把排队时间伪装成新样本。
+     * 核心当前未做历史回滚，因此先用上面的样本年龄门限控制延迟。 */
+    UgEkf_PushDepth(depth, now_us - (uint64_t)age_ms * 1000ULL);
+    g_ekf_pressure_push_count++;
   }
 }
 
@@ -343,8 +456,16 @@ void EkfBridge_Init(void)
   s_imu_in_seq = 0;
   s_imu_last_seq = 0;
   s_pressure_last_seq = 0;
+  s_depth_measurement_seq = 0;
   s_depth_measurement_tick_ms = 0;
+  s_depth_measurement_valid = 0U;
   resetPressureZeroAverage();
+  s_pressure_zero_manual = 0U;
+  g_ekf_pressure_zero_request = 0U;
+  g_ekf_pressure_status = EKF_PRESSURE_WAIT_SENSOR;
+  g_ekf_pressure_sample_age_ms = UINT32_MAX;
+  g_ekf_pressure_stale_count = 0U;
+  g_ekf_pressure_push_count = 0U;
   memset(&s_mag_cal_pending, 0, sizeof(s_mag_cal_pending));
   s_mag_cal_pending_seq = 0U;
   s_mag_cal_handled_seq = 0U;
@@ -354,6 +475,7 @@ void EkfBridge_Init(void)
   g_ekf_mag_cal_apply_count = 0U;
   g_ekf_mag_cal_reject_count = 0U;
   memset(&g_state_estimate, 0, sizeof(g_state_estimate));
+  g_state_estimate.pressure.sample_age_ms = UINT32_MAX;
   s_snap_seq = 0;
   /* 最后发布 ready，避免其他任务观察到半初始化状态。 */
   taskENTER_CRITICAL();
@@ -484,62 +606,31 @@ void EkfBridge_Step(void)//在EKF的task里调用
     }
   }
 
-  /* 读取刚处理完 IMU 后的状态，让压力归零窗口与现有静态对齐状态机同步。 */
+  /* 2) 压力：水面零点、真实采样时间和新鲜度均在桥接层统一处理。 */
+  PressureDepthDiagnostics pressure = {0};
+  uint32_t submitted_tick_ms = 0U;
   UgEkf_GetOutput(&out);
-  if (out.status == UG_EKF_WAIT_BOOT_DELAY ||
-      out.status == UG_EKF_WAIT_STILL)
-  {
-    resetPressureZeroAverage();
+  const uint32_t accepted_before_pressure = out.accept_depth;
+  processPressureInput(&out, &pressure, &submitted_tick_ms);
+  UgEkf_GetOutput(&out);
+  if (out.accept_depth != accepted_before_pressure) {
+    /* 仅成功融合的观测刷新深度外环的序号和年龄；0 留作当前零点尚未接受。 */
+    if (++s_depth_measurement_seq == 0U) s_depth_measurement_seq = 1U;
+    s_depth_measurement_tick_ms = submitted_tick_ms;
+    s_depth_measurement_valid = 1U;
   }
-  else if (out.status == UG_EKF_RUNNING)
-  {
-    finishPressureZeroAverage();
-  }
-
-  /* 2) 压力：对齐期间只累计静止样本；零点锁定后才向 EKF push 深度。
-   *    本板深度计是【表压】：depth = (bar-zero)*1e5/(ρg)，不减大气压，
-   *    故绕过 UgEkf_PushPressureBar（它按绝对压减 p_atm，会多出 -10m 偏置）。
-   *    先在临界区拷出同一版 pressure/value/tick/seq，避免任务切换造成字段跨帧。 */
-  uint32_t pressure_valid;
-  uint32_t pressure_seq;
-  uint32_t pressure_tick_ms;
-  float pressure_bar;
-  taskENTER_CRITICAL();
-  pressure_valid = g_pressure_sensor_readout.pressure_valid;
-  pressure_seq = g_pressure_sensor_readout.pressure_update_seq;
-  pressure_tick_ms = g_pressure_sensor_readout.pressure_update_tick;
-  pressure_bar = g_pressure_sensor_readout.pressure_bar;
-  taskEXIT_CRITICAL();
-
-  if (pressure_valid != 0U && pressure_seq != s_pressure_last_seq) {
-    s_pressure_last_seq = pressure_seq;
-
-    if (isfinite(pressure_bar)) {
-      if (g_ekf_pressure_zero_valid == 0U &&
-          out.status == UG_EKF_ALIGNING &&
-          out.still != 0U)
-      {
-        s_pressure_zero_sum_bar += pressure_bar;
-        g_ekf_pressure_zero_sample_count++;
-      }
-
-      if (g_ekf_pressure_zero_valid != 0U) {
-        s_depth_measurement_tick_ms = pressure_tick_ms;
-        g_ekf_depth_meas =
-            (pressure_bar - g_ekf_pressure_zero_bar) *
-            1.0e5f / (kWaterRho * kGravity);
-        UgEkf_PushDepth(g_ekf_depth_meas, GliderTime_NowUs());
-        g_ekf_pressure_push_count++;
-      }
-    }
-  }
+  pressure.zero_bar = g_ekf_pressure_zero_bar;
+  pressure.zero_samples = g_ekf_pressure_zero_sample_count;
+  pressure.zero_valid = g_ekf_pressure_zero_valid;
+  pressure.status = g_ekf_pressure_status;
+  pressure.push_count = g_ekf_pressure_push_count;
+  pressure.depth_meas_m = g_ekf_depth_meas;
 
   /* 3) mag 已在 1b 随 IMU 帧 push（校正+yaw更新）。 */
 
   /* 4) 新自机 GNSS 只消费一次；即使停流，20ms 兜底仍刷新年龄/失锁状态。 */
   GnssSample gnss;
   const uint64_t now_us = GliderTime_NowUs();
-  UgEkf_GetOutput(&out);
   s_gnss_nav.diag.input_reject_count = GliderCore_GetGnssRejectedCount();
   GnssNavigation_Step(&s_gnss_nav, NULL, now_us, s_last_imu_used_us, &out);
   for (uint32_t i = 0; i < GNSS_STEP_BUDGET && takeGnssInput(&gnss); ++i) {
@@ -549,10 +640,12 @@ void EkfBridge_Step(void)//在EKF的task里调用
   taskENTER_CRITICAL();//嵌入式的保护读写
   g_state_estimate.out = out;
   g_state_estimate.update_seq = ++s_snap_seq;
-  g_state_estimate.depth_measurement_seq = g_ekf_pressure_push_count;
+  g_state_estimate.depth_measurement_seq = s_depth_measurement_valid != 0U
+      ? s_depth_measurement_seq : 0U;
   g_state_estimate.depth_measurement_tick_ms = s_depth_measurement_tick_ms;
   g_state_estimate.update_tick_ms = (uint32_t)(now_us / 1000ULL);
   g_state_estimate.gnss = s_gnss_nav.diag;
+  g_state_estimate.pressure = pressure;
   taskEXIT_CRITICAL();
 }
 

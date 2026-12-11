@@ -85,7 +85,7 @@ def unsigned_decimal(value):
 
 
 def classify_payload(payload, flags=0):
-    """复核原 core 的去 CR/C 字符串和严格 GNRMC builder，不声称已被 EKF 接受。"""
+    """按当前板端的字符串处理和 GNRMC 输入规则回放，不代表采集时 EKF 已接受。"""
     normalized = payload.replace(b"\r", b"").split(b"\x00", 1)[0].strip(b" \t\n\v\f")
     text = normalized.decode("latin1")
     header = text[1:].split(",", 1)[0].split("*", 1)[0] if text.startswith("$") else ""
@@ -136,10 +136,9 @@ def classify_payload(payload, flags=0):
             elif mode not in ("A", "D", "F", "R", "P") and not (no_fix and mode in ("E", "M", "S")):
                 raise ValueError("mode")
         if len(fields) > 13 and fields[13]:
-            status = fields[13]
-            if status == "V":
-                no_fix = True
-            elif status != "S" and not (no_fix and status in ("C", "U")):
+            # 本艇第13项 V 单独出现不否决位置；第2项 V 或第12项 N 仍为无定位。
+            nav_status = fields[13]
+            if nav_status not in ("S", "V") and not (no_fix and nav_status in ("C", "U")):
                 raise ValueError("navigation_status")
         if len(fields) > 14:
             raise ValueError("extra_fields")
@@ -479,6 +478,7 @@ def analyze_records(records, metadata=None, static=False, gap_s=5.0):
                "valid_position_fraction_new_epochs": counts["new_position"] / counts["new_epochs"] if counts["new_epochs"] else None,
                "timing": {}, "segments": [], "static_repeatability": None,
                "notes": ["频率是采集到的报文/独立UTC，存在丢包时不能还原接收机真实全部输出。",
+                         "按当前解码规则回放：第13项V不单独否决位置；采集时旧固件的实际融合结果看同场UGPS遥测。",
                          "UTC身份去重是离线输入资格复核，不表示这些样本实际通过了EKF状态/新鲜度/NIS检查。",
                          "queue_delay_ms是MCU原始行接收至发送时间戳间隔，不含PC/TCP到达延迟，也不是GNSS绝对延迟。",
                          "队列行丢弃、UART字节丢弃、decoder超长行和原始序号缺口单位/范围不同，不能直接相加。",

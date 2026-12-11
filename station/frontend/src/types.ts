@@ -52,7 +52,7 @@ export interface StationState {
   stale_topics: string[]
   required_topics?: string[]
   missing_topics?: string[]
-  command_capability: 'disabled'
+  command_capability: 'disabled' | 'manual'
   capabilities: CapabilityState
 }
 
@@ -65,6 +65,7 @@ export interface GroundStationSnapshot {
   state: StationState
   // 独立输入源，不受板端连接状态约束；旧核心允许没有此字段。
   gamepad?: GamepadPreview | null
+  control?: import('./domain/control').ControlSnapshot | null
 }
 
 export interface GamepadConfig {

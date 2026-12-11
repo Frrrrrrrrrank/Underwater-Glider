@@ -1,0 +1,228 @@
+T1780 000:011.499   SEGGER J-Link V9.46 Log File
+T1780 000:011.988   DLL Compiled: May 27 2026 12:23:54
+T1780 000:012.112   Logging started @ 2026-11-20 07:59
+T1780 000:012.198   Process: D:\SEGGER\JLink_V946\JLink.exe
+T1780 000:012.298 - 12.281ms 
+T1780 000:012.629 JLINK_EMU_SelectByUSBSN(SerialNo = 770000000)
+T1780 000:030.020 - 17.390ms returns 0x00
+T1780 000:030.292 JLINK_SetWarnOutHandler(...)
+T1780 000:030.395 - 0.102ms 
+T1780 000:030.538 JLINK_ExecCommand("SuppressGUI = 1", ...). 
+T1780 000:030.737 - 0.202ms returns 0x00
+T1780 000:030.867 JLINK_OpenEx(...)
+T1780 000:049.842   Firmware: J-Link STLink V2 compiled Aug 12 2019 10:28:03
+T1780 000:051.469   Firmware: J-Link STLink V2 compiled Aug 12 2019 10:28:03
+T1780 000:055.549   Hardware: V1.00
+T1780 000:055.657   S/N: 770000000
+T1780 000:055.706   OEM: SEGGER
+T1780 000:055.756   Feature(s): None
+T1780 000:056.654   Bootloader: (FW returned invalid version)
+T1780 000:057.778   TELNET listener socket opened on port 19021
+T1780 000:058.247 - 27.369ms returns "O.K."
+T1780 000:058.574 JLINK_SetFlashProgProgressCallback(...)
+T1780 000:058.627 - 0.059ms 
+T1780 000:058.673 JLINK_GetFirmwareString(...)
+T1780 000:058.707 - 0.040ms 
+T1780 000:058.925 JLINK_GetHardwareVersion()
+T1780 000:058.966 - 0.037ms returns 10000
+T1780 000:059.132 JLINK_GetHWInfo(...)
+T1780 000:059.393 - 0.263ms returns 0
+T1780 000:059.596 JLINK_GetSN()
+T1780 000:059.637 - 0.052ms returns 770000000
+T1780 000:059.784 JLINK_GetAvailableLicense()
+T1780 000:067.900 - 8.114ms returns 0x00
+T1780 000:067.994 JLINK_GetOEMString(...)
+T1780 000:068.051 JLINK_EMU_GetCurrConnectionInfo()
+T1780 000:068.327 - 0.275ms returns 0
+T1780 000:068.399 JLINK_EMU_HasCapEx(0x00000026)
+T1780 000:068.425 - 0.025ms returns 0
+T1780 000:068.452 JLINK_GetEmuCaps()
+T1780 000:068.478 - 0.025ms returns 0x98EA5A33
+T1780 000:068.517 JLINK_GetEmuCaps()
+T1780 000:068.551 - 0.033ms returns 0x98EA5A33
+T1780 000:068.591 JLINK_GetHWStatus(...)
+T1780 000:068.914 - 0.323ms returns 0
+T1780 000:068.961 JLINK_EMU_HasCapEx(0x00000044)
+T1780 000:068.984 - 0.022ms returns 0
+T1780 000:069.223 JLINK_DEVICE_GetIndex(sDeviceName = Cortex-M7)
+T1780 000:118.211 - 48.985ms returns 23
+T1780 000:118.311 JLINK_ExecCommand("device=Cortex-M7", ...). 
+T1780 000:120.557   Device "CORTEX-M7" selected.
+T1780 000:126.648 - 8.335ms returns 0x00
+T1780 000:126.737 JLINK_EnableLog(...)
+T1780 000:126.782 - 0.045ms 
+T1780 000:126.956 JLINK_GetEmuCaps()
+T1780 000:127.008 - 0.051ms returns 0x98EA5A33
+T1780 000:127.053 JLINK_TIF_GetAvailable(...)
+T1780 000:127.286 - 0.231ms 
+T1780 000:127.342 JLINK_TIF_Select(JLINKARM_TIF_SWD)
+T1780 000:128.041 - 0.707ms returns 0x00
+T1780 000:128.231 JLINK_IsConnected()
+T1780 000:128.266 - 0.035ms returns FALSE
+T1780 000:128.296 JLINK_SetSpeed(1000)
+T1780 000:128.440 - 0.143ms 
+T1780 000:128.510 JLINK_Connect()
+T1780 000:129.295   Looking for J-Link GUI Server exe at: D:\SEGGER\JLink_V946\JLinkGUIServer.exe
+T1780 000:129.357   Forking J-Link GUI Server: D:\SEGGER\JLink_V946\JLinkGUIServer.exe
+T1780 000:205.879   J-Link GUI Server info: "J-Link GUI server V9.46 "
+T1780 062:051.956   Found SW-DP with ID 0x6BA02477
+T1780 062:054.944   Old FW that does not support reading DPIDR via DAP jobs
+T1780 062:056.276   DPv0 detected
+T1780 062:056.504   CoreSight SoC-400 or earlier
+T1780 062:056.724   Scanning AP map to find all available APs
+T1780 062:058.548   AP[3]: Stopped AP scan as end of AP map has been reached
+T1780 062:058.804   AP[0]: AHB-AP (IDR: 0x84770001, ADDR: 0x00000000)
+T1780 062:059.060   AP[1]: AHB-AP (IDR: 0x84770001, ADDR: 0x01000000)
+T1780 062:059.328   AP[2]: APB-AP (IDR: 0x54770002, ADDR: 0x02000000)
+T1780 062:059.596   Iterating through AP map to find AHB-AP to use
+T1780 062:060.992   AP[0]: Core found
+T1780 062:061.548   AP[0]: AHB-AP ROM base: 0xE00FE000
+T1780 062:062.668   CPUID register: 0x411FC271. Implementer code: 0x41 (ARM)
+T1780 062:063.800   Cache: L1 I/D-cache present
+T1780 062:064.332   Found Cortex-M7 r1p1, Little endian.
+T1780 062:065.016   -- Max. mem block: 0x00003620
+T1780 062:066.360   CPU_ReadMem(4 bytes @ 0xE000EDF0)
+T1780 062:067.112   CPU_WriteMem(4 bytes @ 0xE000EDF0)
+T1780 062:067.924   CPU_ReadMem(4 bytes @ 0xE0002000)
+T1780 062:069.560   FPUnit: 8 code (BP) slots and 0 literal slots
+T1780 062:069.752   CPU_ReadMem(4 bytes @ 0xE000EDFC)
+T1780 062:070.752   CPU_WriteMem(4 bytes @ 0xE000EDFC)
+T1780 062:071.532   CPU_ReadMem(4 bytes @ 0xE0001000)
+T1780 062:072.296   CPU_WriteMem(4 bytes @ 0xE0001000)
+T1780 062:073.068   CPU_ReadMem(4 bytes @ 0xE000ED88)
+T1780 062:073.728   CPU_WriteMem(4 bytes @ 0xE000ED88)
+T1780 062:074.312   CPU_ReadMem(4 bytes @ 0xE000ED88)
+T1780 062:074.904   CPU_WriteMem(4 bytes @ 0xE000ED88)
+T1780 062:075.800   CoreSight components:
+T1780 062:076.200   ROMTbl[0] @ E00FE000
+T1780 062:076.280   CPU_ReadMem(64 bytes @ 0xE00FE000)
+T1780 062:077.632   CPU_ReadMem(32 bytes @ 0xE00FFFE0)
+T1780 062:079.488   [0][0]: E00FF000 CID B105100D PID 000BB4C7 ROM Table
+T1780 062:080.724   ROMTbl[1] @ E00FF000
+T1780 062:080.844   CPU_ReadMem(64 bytes @ 0xE00FF000)
+T1780 062:082.560   CPU_ReadMem(32 bytes @ 0xE000EFE0)
+T1780 062:084.200   [1][0]: E000E000 CID B105E00D PID 000BB00C SCS-M7
+T1780 062:084.288   CPU_ReadMem(32 bytes @ 0xE0001FE0)
+T1780 062:085.672   [1][1]: E0001000 CID B105E00D PID 000BB002 DWT
+T1780 062:085.784   CPU_ReadMem(32 bytes @ 0xE0002FE0)
+T1780 062:087.224   [1][2]: E0002000 CID B105E00D PID 000BB00E FPB-M7
+T1780 062:087.328   CPU_ReadMem(32 bytes @ 0xE0000FE0)
+T1780 062:088.760   [1][3]: E0000000 CID B105E00D PID 000BB001 ITM
+T1780 062:088.928   CPU_ReadMem(32 bytes @ 0xE0041FE0)
+T1780 062:090.840   [0][1]: E0041000 CID B105900D PID 001BB975 ETM-M7
+T1780 062:090.964   CPU_ReadMem(32 bytes @ 0xE0043FE0)
+T1780 062:092.884   [0][2]: E0043000 CID B105900D PID 004BB906 CTI
+T1780 062:093.024   CPU_WriteMem(4 bytes @ 0xE000ED84)
+T1780 062:093.972   CPU_ReadMem(4 bytes @ 0xE000ED80)
+T1780 062:095.352   I-Cache L1: 16 KB, 256 Sets, 32 Bytes/Line, 2-Way
+T1780 062:095.468   CPU_WriteMem(4 bytes @ 0xE000ED84)
+T1780 062:096.308   CPU_ReadMem(4 bytes @ 0xE000ED80)
+T1780 062:097.620   D-Cache L1: 16 KB, 128 Sets, 32 Bytes/Line, 4-Way
+T1780 062:097.792 - 61969.280ms returns 0x00
+T1780 062:098.836 JLINK_GetIdData(pIdData)
+T1780 062:099.336   pIdData->ScanLen=4
+T1780 062:099.432   pIdData->NumDevices=1
+T1780 062:099.480   pIdData->aId[0]=0x6BA02477
+T1780 062:099.544   pIdData->aIrRead[0]=0
+T1780 062:099.624   pIdData->aScanLen[0]=0
+T1780 062:099.672   pIdData->aScanRead[0]=0
+T1780 062:099.724 - 0.888ms 
+T1780 062:099.788 JLINK_GetMemZones(...)
+T1780 062:099.832 - 0.040ms returns 1
+T1780 062:100.472 JLINK_HasError()
+T1780 062:101.108 JLINK_CORE_GetFound()
+T1780 062:101.192 - 0.085ms returns 0xE0100FF
+T1780 062:104.264 JLINK_ReadMemU32_64(0x1FF1E800, 0x3 Items)
+T1780 062:104.396   CPU_ReadMem(12 bytes @ 0x1FF1E800)
+T1780 062:105.176   Data:  22 00 4B 00 19 51 33 33 37 38 36 32
+T1780 062:105.260 - 1.000ms returns 3 (0x3)
+T1780 062:105.300 JLINK_HasError()
+T1780 062:107.636 JLINK_ReadMemU32_64(0x52002018, 0x6 Items)
+T1780 062:107.736   CPU_ReadMem(24 bytes @ 0x52002018)
+T1780 062:108.672   Data:  01 00 00 00 F0 AA C6 0B F0 AA C6 0B 00 00 00 00 ...
+T1780 062:108.780 - 1.141ms returns 6 (0x6)
+T1780 062:108.844 JLINK_HasError()
+T1780 062:111.752 JLINK_ReadMemU32_64(0x52002010, 0x1 Items)
+T1780 062:111.992   CPU_ReadMem(4 bytes @ 0x52002010)
+T1780 062:113.064   Data:  00 00 00 00
+T1780 062:113.176 - 1.427ms returns 1 (0x1)
+T1780 062:113.224 JLINK_HasError()
+T1780 062:115.552 JLINK_ReadMemU32_64(0x08001100, 0x2 Items)
+T1780 062:116.360   CPU_ReadMem(8 bytes @ 0x08001100)
+T1780 062:117.368   Data:  08 B5 2D ED 04 8B B0 EE
+T1780 062:117.484 - 1.936ms returns 2 (0x2)
+T1780 062:117.544 JLINK_HasError()
+T1780 062:119.768 JLINK_ReadMemU32_64(0x08000400, 0x2 Items)
+T1780 062:120.040   CPU_ReadMem(8 bytes @ 0x08000400)
+T1780 062:120.968   Data:  00 00 00 00 00 00 00 00
+T1780 062:121.056 - 1.293ms returns 2 (0x2)
+T1780 062:121.108 JLINK_HasError()
+T1780 062:122.784 JLINK_ReadMemU32_64(0x52002010, 0x1 Items)
+T1780 062:123.128   CPU_ReadMem(4 bytes @ 0x52002010)
+T1780 062:123.896   Data:  00 00 80 00
+T1780 062:123.980 - 1.200ms returns 1 (0x1)
+T1780 062:124.040 JLINK_HasError()
+T1780 087:047.216 JLINK_Halt()
+T1780 087:052.576 - 5.364ms returns 0x00
+T1780 087:052.656 JLINK_GetDeviceFamily
+T1780 087:052.680 - 0.024ms returns 14
+T1780 087:052.816 JLINK_CORE_GetFound()
+T1780 087:052.856 - 0.041ms returns 0xE0100FF
+T1780 087:052.912 JLINK_GetDebugInfo(0x01 = Unknown)
+T1780 087:052.944   Value=0x00000001
+T1780 087:052.976 - 0.058ms returns 0
+T1780 087:053.008 JLINK_ReadRegs(NumRegs = 28)
+T1780 087:053.072   CPU_ReadMem(4 bytes @ 0xE0001004)
+T1780 087:053.728   
+  R0 (0)         = 0x0C                 R1 (1)         = 0x20                 R2 (2)         = 0x6000D0             R3 (3)         = 0x40004400        
+  R4 (4)         = 0x6000D0             R5 (5)         = 0x20001594           R6 (6)         = 0x20                 R7 (7)         = 0x00              
+  R8 (8)         = 0x14                 R9 (9)         = 0x1C3C6              R10 (10)       = 0xA5A5A5A5           R11 (11)       = 0xA5A5A5A5        
+  R12 (12)       = 0x20000590           R13 (SP) (13)  = 0x20009FC0           MSP (17)       = 0x2001FFE0           PSP (18)       = 0x20009FC0        
+  R14 (14)       = 0x801EEA3            R15 (PC) (15)  = 0x801EE8A            XPSR (16)      = 0x41000000           APSR (21)      = 0x40000000        
+  EPSR (22)      = 0x1000000            IPSR (23)      = 0x00                 CFBP (20)      = 0x2000000            CONTROL (27)   = 0x2000000         
+  FAULTMASK (26) = 0x00                 BASEPRI (25)   = 0x00                 PRIMASK (24)   = 0x00                 CycleCnt (65)  = 0xDE1FD71C        
+T1780 087:053.776 - 0.771ms returns 0x00
+T1780 087:055.968 JLINK_ReadRegs(NumRegs = 33)
+T1780 087:063.968   
+  FPS0 (33)  = 0x00                 FPS1 (34)  = 0x3FF00000           FPS2 (35)  = 0x00                 FPS3 (36)  = 0x00              
+  FPS4 (37)  = 0x40000000           FPS5 (38)  = 0x3FC90FDB           FPS6 (39)  = 0x43020000           FPS7 (40)  = 0x42B40000        
+  FPS8 (41)  = 0x42480000           FPS9 (42)  = 0x3CF5C28F           FPS10 (43) = 0x00                 FPS11 (44) = 0x00              
+  FPS12 (45) = 0x00                 FPS13 (46) = 0x408F4000           FPS14 (47) = 0x00                 FPS15 (48) = 0x3E8             
+  FPS16 (49) = 0x00                 FPS17 (50) = 0x00                 FPS18 (51) = 0x00                 FPS19 (52) = 0x00              
+  FPS20 (53) = 0x00                 FPS21 (54) = 0x00                 FPS22 (55) = 0x00                 FPS23 (56) = 0x00              
+  FPS24 (57) = 0x00                 FPS25 (58) = 0x00                 FPS26 (59) = 0x00                 FPS27 (60) = 0x00              
+  FPS28 (61) = 0x00                 FPS29 (62) = 0x00                 FPS30 (63) = 0x00                 FPS31 (64) = 0xFFFFFFFF        
+  FPSCR (32) = 0x80000010        
+T1780 087:064.056 - 8.092ms returns 0x00
+T1780 087:068.272 JLINK_WriteU32_64(0x52002014, 0x00800000)
+T1780 087:069.072   CPU_WriteMem(4 bytes @ 0x52002014)
+T1780 087:070.064 - 1.794ms returns 0 (0x00000000)
+T1780 087:072.384 JLINK_WriteU32_64(0x52002008, 0x08192A3B)
+T1780 087:072.480   CPU_WriteMem(4 bytes @ 0x52002008)
+T1780 087:073.168 - 0.787ms returns 0 (0x00000000)
+T1780 087:074.552 JLINK_WriteU32_64(0x52002008, 0x4C5D6E7F)
+T1780 087:074.640   CPU_WriteMem(4 bytes @ 0x52002008)
+T1780 087:075.312 - 0.761ms returns 0 (0x00000000)
+T1780 087:077.296 JLINK_WriteU8_64(0x52002021, 0x000000BB)
+T1780 087:077.376   CPU_WriteMem(1 bytes @ 0x52002021)
+T1780 087:078.056 - 0.754ms returns 0 (0x00000000)
+T1780 087:079.504 JLINK_ReadMemU32_64(0x52002018, 0x6 Items)
+T1780 087:079.592   CPU_ReadMem(24 bytes @ 0x52002018)
+T1780 087:080.512   Data:  00 00 00 00 F0 AA C6 0B F0 BB C6 0B 00 00 00 00 ...
+T1780 087:080.600 - 1.092ms returns 6 (0x6)
+T1780 087:080.648 JLINK_HasError()
+T1780 098:418.352 JLINK_WriteU32_64(0x52002018, 0x00000002)
+T1780 098:418.440   CPU_WriteMem(4 bytes @ 0x52002018)
+T1780 098:419.072 - 0.712ms returns 0 (0x00000000)
+T1780 098:921.760 JLINK_ReadMemU32_64(0x52002018, 0x6 Items)
+T1780 098:921.840   CPU_ReadMem(24 bytes @ 0x52002018)
+T1780 098:922.728   Data:  00 00 00 00 F0 BB C6 0B F0 BB C6 0B 00 00 00 00 ...
+T1780 098:922.784 - 1.027ms returns 6 (0x6)
+T1780 098:922.816 JLINK_HasError()
+T1780 098:925.384 JLINK_IsOpen()
+T1780 098:925.472 - 0.091ms returns 0x01
+T1780 098:931.416 JLINK_Close()
+T1780 098:931.992   CPU_ReadMem(4 bytes @ 0xE0001000)
+T1780 098:946.256 - 14.834ms
+T1780 098:946.320   
+T1780 098:946.352   Closed

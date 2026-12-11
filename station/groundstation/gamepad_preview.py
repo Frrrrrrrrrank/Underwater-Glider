@@ -57,6 +57,7 @@ class GamepadPreview:
         self._service = None
         self._status = "stopped" if enabled else "disabled"
         self._error: Optional[str] = None
+        self._shutdown_error: Optional[str] = None
 
     def start(self) -> None:
         """仅在应用生命周期启动采样；缺少 XInput 不阻断遥测服务。"""
@@ -82,6 +83,7 @@ class GamepadPreview:
     def stop(self) -> None:
         """退出时停止采样；异常线程未退出时保留引用，防止重启第二个线程。"""
         with self._lock:
+            self._shutdown_error = None
             self._status = "stopped" if self.enabled else "disabled"
             if self._service is None:
                 return
@@ -94,6 +96,28 @@ class GamepadPreview:
             except Exception as exc:
                 self._status = "error"
                 self._error = "停止手柄采样失败：" + (str(exc) or type(exc).__name__)
+                self._shutdown_error = self._error
+
+    @property
+    def shutdown_error(self) -> Optional[str]:
+        """仅返回停止阶段错误，启动缺少 XInput 不算作记录收尾失败。"""
+        with self._lock:
+            return self._shutdown_error
+
+    def control_sample(self, index: int) -> tuple:
+        """控制与预览共用采样线程；未运行时返回断开样本，不重新读硬件。"""
+        if type(index) is not int or not 0 <= index <= 3:
+            raise ValueError("手柄槽位必须是0到3的整数")
+        with self._lock:
+            if self._service is None or not self._service.is_alive():
+                return GamepadSnapshot(index=index), False
+            return self._service.snapshot(index), True
+
+    @property
+    def shutdown_pending(self) -> bool:
+        """使用实际采样线程状态，不能把启动缺 DLL 当作退出仍未完成。"""
+        with self._lock:
+            return self._service is not None and bool(self._service.is_alive())
 
     @staticmethod
     def _unavailable_slot(index: int, reason: str) -> dict:

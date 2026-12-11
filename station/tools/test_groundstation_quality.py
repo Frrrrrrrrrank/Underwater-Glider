@@ -20,6 +20,7 @@ from groundstation.legacy_telemetry import (  # noqa: E402
 )
 from groundstation.models import DEFAULT_REQUIRED_TOPICS, LinkStatus  # noqa: E402
 from groundstation.state_store import StateStore  # noqa: E402
+from groundstation.telemetry_quality import evaluate_telemetry_quality, PID_COMPUTED_FIELDS  # noqa: E402
 
 
 class FakeClock:
@@ -172,14 +173,14 @@ class TelemetryFieldQualityTests(unittest.TestCase):
         self.assertFalse(snapshot["state"]["capabilities"]["realtime_control"])
 
     def test_worm_span_gate_does_not_hide_raw_position_or_diagnostics(self):
-        self.store.publish_telemetry("ugwrm", {"span_valid": 0, "data_fresh": 1, "pulse": 123, "stroke_percent": 0.0, "mm_from_front": 0.0, "alarm": 1, "home_fail": 0})
+        self.store.publish_telemetry("ugwrm", {"ref_kind": 2, "span_valid": 0, "data_fresh": 1, "pulse": 123, "stroke_percent": 0.0, "mm_from_front": 0.0, "alarm": 1, "home_fail": 0})
         sample = self.store.read()[1]["telemetry"]["ugwrm"]
         self.assertEqual(sample["invalid_fields"], {"stroke_percent": "worm_span_invalid", "mm_from_front": "worm_span_invalid"})
         self.assertEqual(sample["data"]["pulse"], 123)
         self.assertEqual(sample["data"]["alarm"], 1)
 
     def test_worm_feedback_gate_and_non_finite_reason_are_independent(self):
-        self.store.publish_telemetry("ugwrm", {"span_valid": 1, "data_fresh": 0, "pulse": 123, "stroke_percent": float("nan"), "mm_from_front": 0.0, "poll_fail": 5})
+        self.store.publish_telemetry("ugwrm", {"ref_kind": 2, "span_valid": 1, "data_fresh": 0, "pulse": 123, "stroke_percent": float("nan"), "mm_from_front": 0.0, "poll_fail": 5})
         sample = self.store.read()[1]["telemetry"]["ugwrm"]
         self.assertEqual(sample["invalid_fields"], {"stroke_percent": "non_finite", "pulse": "worm_feedback_stale", "mm_from_front": "worm_feedback_stale"})
         self.assertEqual(sample["data"]["poll_fail"], 5)
@@ -188,14 +189,86 @@ class TelemetryFieldQualityTests(unittest.TestCase):
         self.store.publish_telemetry("ugekf", {"depth": 1.0})
         sample = self.store.read()[1]["telemetry"]["ugekf"]
         self.assertEqual(sample["quality"], {"status": "unknown", "reasons": ["ekf_validity_not_reported"]})
+        self.assertEqual(sample["invalid_fields"], {"depth": "ekf_validity_not_reported"})
 
-    def test_disarmed_control_status_is_valid_diagnostic_data(self):
-        row = {"armed": 0, "output_valid": 0, "fault": 1, "depth": 3.0}
+    def test_disarmed_control_status_remains_visible_but_feedback_is_unavailable(self):
+        row = {"mode": 1, "armed": 0, "output_valid": 0, "fault": 1, "depth": 3.0}
         self.store.publish_telemetry("ugctl", row)
         sample = self.store.read()[1]["telemetry"]["ugctl"]
         self.assertEqual(sample["data"], row)
-        self.assertEqual(sample["invalid_fields"], {})
-        self.assertEqual(sample["quality"]["status"], "valid")
+        self.assertEqual(sample["invalid_fields"], {"depth": "pid_feedback_inactive"})
+        self.assertEqual(sample["quality"]["status"], "invalid")
+
+    def test_pid_computed_fields_follow_mode_and_service_validity(self):
+        values = {name: 1.25 for name in PID_COMPUTED_FIELDS}
+        values.update(mode=1, armed=1, output_valid=1, fault=0, target_depth=3.0,
+                      target_pitch_deg=4.0, pid_valid=1, worm_rpm=20)
+        for override, reason in (
+            ({}, None), ({"mode": 2}, None), ({"mode": 0}, "pid_off"),
+            ({"mode": None}, "pid_mode_unknown"), ({"mode": 9}, "pid_mode_unknown"),
+            ({"mode": True}, "pid_mode_unknown"), ({"mode": "1"}, "pid_mode_unknown"),
+            ({"armed": 0}, "pid_feedback_inactive"), ({"armed": True}, "pid_feedback_inactive"),
+            ({"output_valid": None}, "pid_feedback_inactive"), ({"fault": 1}, "pid_feedback_inactive"),
+            ({"fault": False}, "pid_feedback_inactive"),
+        ):
+            with self.subTest(override=override):
+                row = {**values, **override}
+                cleaned, invalid, _ = evaluate_telemetry_quality("ugctl", row)
+                self.assertEqual(cleaned, row)
+                self.assertEqual(invalid, {} if reason is None else {
+                    name: reason for name in PID_COMPUTED_FIELDS})
+
+    def test_pid_non_finite_reason_precedes_off_reason(self):
+        row = {"mode": 0, "depth": float("nan"), "pitch_deg": 0.0, "target_depth": 3.0}
+        cleaned, invalid, _ = evaluate_telemetry_quality("ugctl", row)
+        self.assertIsNone(cleaned["depth"])
+        self.assertEqual(invalid, {"depth": "non_finite", "pitch_deg": "pid_off"})
+        self.assertEqual(cleaned["target_depth"], 3.0)
+
+    def test_ekf_flags_require_uint32_and_preserve_diagnostics(self):
+        for flags in (None, True, False, -1, 2.5, 0x100000000, "2", [], {}):
+            with self.subTest(flags=flags):
+                row = {"fl": flags, "depth": 2.0, "status": 4, "seq": 1}
+                cleaned, invalid, quality = evaluate_telemetry_quality("ugekf", row)
+                self.assertEqual(cleaned, row)
+                self.assertEqual(invalid, {"depth": "ekf_validity_not_reported",
+                                           "fl": "ekf_validity_not_reported"})
+                self.assertEqual(quality["status"], "unknown")
+        for flags in (2, 2.0, 0xFFFFFFFF):
+            with self.subTest(valid_flags=flags):
+                _, invalid, _ = evaluate_telemetry_quality("ugekf", {"fl": flags, "depth": 2.0})
+                self.assertEqual(invalid, {})
+
+    def test_calibration_gate_priorities_and_independent_roll(self):
+        row = {"ref_kind": 2, "span_valid": 1, "data_fresh": 1, "stroke_percent": 40.0,
+               "mm_from_front": 10.0, "pulse": 123, "fb_rpm": 4.0, "roll_valid": 1,
+               "roll_percent": 50.0, "calib_state": 0}
+        for override, travel_reason, feedback_reason in (
+            ({"ref_kind": 1, "span_valid": 0, "data_fresh": 0}, "worm_not_calibrated", "worm_feedback_stale"),
+            ({"ref_kind": None}, "worm_reference_invalid", None),
+            ({"span_valid": 0}, "worm_span_invalid", None),
+            ({"span_valid": True}, "worm_span_validity_not_reported", None),
+            ({"data_fresh": 0}, "worm_feedback_stale", "worm_feedback_stale"),
+            ({"data_fresh": True}, "worm_feedback_validity_not_reported", "worm_feedback_validity_not_reported"),
+        ):
+            with self.subTest(override=override):
+                current = {**row, **override}
+                cleaned, invalid, _ = evaluate_telemetry_quality("ugwrm", current)
+                self.assertEqual(cleaned, current)
+                expected = {key: travel_reason for key in ("stroke_percent", "mm_from_front")}
+                if feedback_reason is not None:
+                    expected.update({key: feedback_reason for key in ("pulse", "fb_rpm")})
+                self.assertEqual(invalid, expected)
+
+    def test_roll_reference_unknown_does_not_hide_pitch(self):
+        for value, reason in ((None, "roll_validity_not_reported"), (True, "roll_validity_not_reported"),
+                              (0, "roll_reference_invalid"), (1, None)):
+            with self.subTest(roll_valid=value):
+                row = {"ref_kind": 2, "span_valid": 1, "data_fresh": 1, "stroke_percent": 40.0,
+                       "roll_valid": value, "roll_percent": 50.0}
+                cleaned, invalid, _ = evaluate_telemetry_quality("ugwrm", row)
+                self.assertEqual(cleaned, row)
+                self.assertEqual(invalid, {} if reason is None else {"roll_percent": reason})
 
 
 if __name__ == "__main__":

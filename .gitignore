@@ -35,6 +35,7 @@ __pycache__/
 /station/logs/battery/*
 /station/logs/rsdd/
 /station/logs/sessions/
+/station/logs/launcher/
 /station/plots/*
 !/station/plots/.gitkeep
 

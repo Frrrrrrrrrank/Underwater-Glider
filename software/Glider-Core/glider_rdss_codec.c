@@ -1294,12 +1294,13 @@ static bool parse_plain_text(const char *line, size_t line_len, GliderRdssDecode
 
   copy_token(out_frame->text, sizeof(out_frame->text), line, line_len);
 
-  if (str_equal(line, "RD Mode!"))
+  if (str_equal(line, "RD Mode!") || str_equal(line, "RD mode!"))
   {
     out_frame->is_rd_mode = true;
   }
 
-  if (str_equal(line, "RNMODE!") || str_equal(line, "RN Mode!"))
+  if (str_equal(line, "RNMODE!") || str_equal(line, "RN Mode!") ||
+      str_equal(line, "RN mode!"))
   {
     out_frame->is_rn_mode = true;
   }
@@ -1649,9 +1650,10 @@ bool GliderRdssCodec_TryMakeGnssSample(const GliderRdssDecodedFrame *frame,
   }
   if (extract_csv_field(body, body_len, 13U, &field, &len) && len != 0U)
   {
+    /* 实测 RMC 的第2、12、13项为 A/A/V；末尾 V 不覆盖定位状态和模式。 */
     if (len != 1U) { return false; }
-    if (field[0] == 'V') { no_fix = true; }
-    else if (!(field[0] == 'S' || (no_fix && (field[0] == 'C' || field[0] == 'U'))))
+    if (!(field[0] == 'V' || field[0] == 'S' ||
+          (no_fix && (field[0] == 'C' || field[0] == 'U'))))
     { return false; }
   }
   if (extract_csv_field(body, body_len, 14U, &field, &len)) { return false; }

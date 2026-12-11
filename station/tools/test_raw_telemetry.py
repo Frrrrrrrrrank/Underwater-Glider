@@ -231,15 +231,15 @@ class RawWebTests(unittest.TestCase):
         old = FakeSocket(allowed=0x0F)
         link = EthernetRealtimeLink(store, raw_capture_enabled=True)
         link._send_stream_subscription(old)
-        self.assertEqual(old.masks, [0x0D, 0x2D, 0x6D])
+        self.assertEqual(old.masks, [0x0D, 0x1D, 0x3D, 0x7D])
         self.assertEqual(old.active_mask, 0x0D)
         link._renew_raw_subscription(old, link._raw_last_renew_s + 4.99)
-        self.assertEqual(len(old.masks), 3)
+        self.assertEqual(len(old.masks), 4)
         link._renew_raw_subscription(old, link._raw_last_renew_s + 5)
-        self.assertEqual(old.masks, [0x0D, 0x2D, 0x6D, 0x6D])
+        self.assertEqual(old.masks, [0x0D, 0x1D, 0x3D, 0x7D, 0x7D])
         default = FakeSocket()
         EthernetRealtimeLink(store)._send_stream_subscription(default)
-        self.assertEqual(default.masks, [0x0D, DEFAULT_STREAM_MASK])
+        self.assertEqual(default.masks, [0x0D, 0x1D, DEFAULT_STREAM_MASK])
 
     def test_continuous_rx_renew_and_single_receiver_without_state_publication(self):
         store = StateStore()
@@ -251,7 +251,7 @@ class RawWebTests(unittest.TestCase):
         with patch.object(link, '_renew_raw_subscription', side_effect=lambda sock: original(sock, link._raw_last_renew_s + 5)) as renew:
             self.assertEqual(link._receive_lines(conn, 'session'), 'peer_closed')
         self.assertEqual(renew.call_count, 4)
-        self.assertEqual(conn.masks, [0x6D] * 4)
+        self.assertEqual(conn.masks, [0x7D] * 4)
         self.assertEqual(len(conn.recv_owners), 1)
         self.assertEqual(recorder.record.call_count, 2)
         self.assertEqual(recorder.record.call_args.args[0], frame)

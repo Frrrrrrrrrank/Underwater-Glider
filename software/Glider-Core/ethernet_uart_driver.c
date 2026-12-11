@@ -11,7 +11,8 @@
 #include "glider_core.h"
 #include "raw_capture.h"
 #include "glider_time.h"
-#include "ekf_bridge.h"   /* EkfBridge_CopyState / StateEstimate / g_ekf_depth_meas */
+#include "imu_core.h"
+#include "ekf_bridge.h"   /* EkfBridge_CopyState / StateEstimate */
 #include "ekf_task.h"     /* g_ekf_imu_hz */
 #include "pid_control_service.h"
 #include "FreeRTOS.h"
@@ -1353,6 +1354,7 @@ void EthernetUartDriver_RunTask(void *argument)
   static size_t setup_index = 0U;
   static uint32_t s_last_rdss_tx_tick = 0U;
   static uint32_t s_last_gps_tx_tick = 0U;
+  static uint32_t s_last_io_tx_tick = 0U;
   static uint32_t s_last_ekf_tx_tick = 0U; /* EKF 遥测上次推送 tick */
   static uint32_t s_last_mag_tx_tick = 0U; /* MAG 遥测有自己的周期，不依赖 EKF */
   static uint32_t s_last_ctl_tx_tick = 0U; /* PID 控制/ACK 独立周期 */
@@ -1476,6 +1478,11 @@ void EthernetUartDriver_RunTask(void *argument)
         {
           s_last_wrm_tx_tick = now;
         }
+      }
+      else if (s_tx_busy == 0U && s_ekf_telem_enabled != 0U &&
+               (uint32_t)(now - s_last_io_tx_tick) >= 1000U)
+      {
+        if (EthernetUartDriver_SendIoTelemetry() == HAL_OK) s_last_io_tx_tick = now;
       }
       else if (s_tx_busy == 0U)
       {
@@ -1651,13 +1658,43 @@ static int EthernetUartDriver_AppendFixed(char *p, float v, int decimals)
   return w;
 }
 
+static int EthernetUartDriver_AppendPressureBar(char *p, float bar, uint32_t valid)
+{
+  /* 覆盖支持的传感器量程，保证 5 位定点小数转换能装入 STM32 的 32 位整数。 */
+  const float printable_bar = (valid != 0U && fabsf(bar) <= 10000.0f) ? bar : NAN;
+  return EthernetUartDriver_AppendFixed(p, printable_bar, 5);
+}
+
+/* 经纬度按有符号 e7 整数传输，避免先转 float 丢失约米级的低位。 */
+static int EthernetUartDriver_AppendInt32(char *p, int32_t value)
+{
+  uint32_t magnitude = (uint32_t)value;
+  int n = 0;
+  if (value < 0)
+  {
+    p[n++] = '-';
+    magnitude = 0U - magnitude; /* 包含 INT32_MIN，不做有符号取负。 */
+  }
+  return n + EthernetUartDriver_AppendUint(p + n, (unsigned long)magnitude, 1);
+}
+
 void EthernetUartDriver_SendEkfTelemetry(void)
 {
   static const char hex_chars[] = "0123456789ABCDEF";
   static char line[ETHERNET_UART_EKF_LINE_MAX]; /* static：IT 发送期间须保持有效 */
   StateEstimate se;
+  IMU_BaroSnapshot baro;
   const UgEkfOutput *o;
+  const PressureDepthDiagnostics *pressure;
   uint32_t fl;
+  uint32_t gps_flags;
+  uint32_t telem_tick_ms;
+  uint32_t baro_received;
+  uint32_t baro_age_ms;
+  uint32_t baro_valid;
+  float baro_values[4];
+  float gps_n;
+  float gps_e;
   uint8_t cks = 0U;
   int i = 0;
   int k;
@@ -1674,7 +1711,44 @@ void EthernetUartDriver_SendEkfTelemetry(void)
   }
 
   (void)EkfBridge_CopyState(&se); /* 防撕裂整体快照 */
+  /* 气压是独立传感器遥测，不向 EKF 投喂；读取不消费 IMU 任务的 updated。 */
+  baro_received = IMU_Core_CopyBaroSnapshot(&baro);
+  telem_tick_ms = HAL_GetTick();
+  baro_age_ms = baro_received ? (telem_tick_ms - baro.update_tick_ms) : UINT32_MAX;
+  baro_valid = baro_received;
+  baro_values[0] = baro.height;
+  baro_values[1] = baro.temperature;
+  baro_values[2] = baro.pressure;
+  baro_values[3] = baro.pressure_contrast;
+  for (k = 0; k < 4; k++)
+  {
+    /* 保留设备原始单位；未知或超格式化范围用 nan，避免变成有效零值/钳位值。 */
+    if (!baro_received || !isfinite(baro_values[k]) || fabsf(baro_values[k]) > 1.0e6f)
+    {
+      baro_values[k] = NAN;
+      baro_valid = 0U;
+    }
+  }
+  if (baro.pressure <= 0.0f || baro.pressure_contrast <= 0.0f)
+  {
+    baro_valid = 0U;
+  }
   o = &se.out;
+  pressure = &se.pressure;
+  gps_flags = se.gnss.flags;
+  gps_n = se.gnss.meas_n;
+  gps_e = se.gnss.meas_e;
+  /* 超格式化范围的 GPS 坐标显示 nan，不能钳成看似有效的边界位置。 */
+  if (!isfinite(gps_n) || fabsf(gps_n) > 1.0e6f)
+  {
+    gps_n = NAN;
+    gps_flags &= ~GNSS_FLAG_MEASUREMENT;
+  }
+  if (!isfinite(gps_e) || fabsf(gps_e) > 1.0e6f)
+  {
+    gps_e = NAN;
+    gps_flags &= ~GNSS_FLAG_MEASUREMENT;
+  }
 
   /* 健康 / 状态位打包：bit0 healthy,1 valid_for_control,2 still,3 finite,4 aligned */
   fl = (o->healthy ? 1UL : 0UL);
@@ -1692,7 +1766,7 @@ void EthernetUartDriver_SendEkfTelemetry(void)
 
   /* 时序 / 状态 */
   line[i++] = ','; i += EthernetUartDriver_AppendUint(line + i, (unsigned long)se.update_seq, 1);
-  line[i++] = ','; i += EthernetUartDriver_AppendUint(line + i, (unsigned long)HAL_GetTick(), 1);
+  line[i++] = ','; i += EthernetUartDriver_AppendUint(line + i, (unsigned long)telem_tick_ms, 1);
   line[i++] = ','; i += EthernetUartDriver_AppendUint(line + i, (unsigned long)o->status, 1);
   line[i++] = ','; i += EthernetUartDriver_AppendUint(line + i, (unsigned long)fl, 1);
   /* 姿态 deg */
@@ -1725,7 +1799,7 @@ void EthernetUartDriver_SendEkfTelemetry(void)
   line[i++] = ','; i += EthernetUartDriver_AppendUint(line + i, (unsigned long)o->depth_reject_streak, 1);
   line[i++] = ','; i += EthernetUartDriver_AppendUint(line + i, (unsigned long)o->depth_reset_count, 1);
   /* 交叉验证 / 时序诊断 */
-  line[i++] = ','; i += EthernetUartDriver_AppendFixed(line + i, g_ekf_depth_meas, 3);
+  line[i++] = ','; i += EthernetUartDriver_AppendFixed(line + i, pressure->depth_meas_m, 3);
   line[i++] = ','; i += EthernetUartDriver_AppendFixed(line + i, o->dt_last, 4);
   line[i++] = ','; i += EthernetUartDriver_AppendFixed(line + i, g_ekf_imu_hz, 2);
   line[i++] = ','; i += EthernetUartDriver_AppendFixed(line + i, o->t_last, 3);
@@ -1734,6 +1808,46 @@ void EthernetUartDriver_SendEkfTelemetry(void)
       line + i, (unsigned long)g_ekf_mag_cal_crc, 1);
   line[i++] = ','; i += EthernetUartDriver_AppendUint(
       line + i, (unsigned long)g_ekf_mag_cal_valid, 1);
+
+  /* 追加 GPS 坐标与来源，不移动原 33 字段（尤其磁标定 ACK）。
+   * XY 对应北/东；GPS 观测与 EKF 的 pN/pE 来自同一个 StateEstimate。
+   * 经纬度单位 1e-7 度，局部位置 m，年龄 ms；年龄未知值为 UINT32_MAX。 */
+  line[i++] = ','; i += EthernetUartDriver_AppendInt32(line + i, se.gnss.lat_e7);
+  line[i++] = ','; i += EthernetUartDriver_AppendInt32(line + i, se.gnss.lon_e7);
+  line[i++] = ','; i += EthernetUartDriver_AppendFixed(line + i, gps_n, 3);
+  line[i++] = ','; i += EthernetUartDriver_AppendFixed(line + i, gps_e, 3);
+  line[i++] = ','; i += EthernetUartDriver_AppendUint(line + i, (unsigned long)se.gnss.origin_id, 1);
+  line[i++] = ','; i += EthernetUartDriver_AppendInt32(line + i, se.gnss.origin_lat_e7);
+  line[i++] = ','; i += EthernetUartDriver_AppendInt32(line + i, se.gnss.origin_lon_e7);
+  line[i++] = ','; i += EthernetUartDriver_AppendUint(line + i, (unsigned long)se.gnss.state, 1);
+  line[i++] = ','; i += EthernetUartDriver_AppendUint(line + i, (unsigned long)gps_flags, 1);
+  line[i++] = ','; i += EthernetUartDriver_AppendUint(line + i, (unsigned long)se.gnss.sample_seq, 1);
+  line[i++] = ','; i += EthernetUartDriver_AppendUint(line + i, (unsigned long)se.gnss.rx_age_ms, 1);
+  line[i++] = ','; i += EthernetUartDriver_AppendUint(line + i, (unsigned long)se.gnss.fuse_age_ms, 1);
+
+  /* 气压扩展：原始高度/温度/气压/参考气压、帧序号、解析后年龄ms、数值有效位。
+   * valid 不代表新鲜；断流时序号不变、年龄增长，PC据此显示历史值。 */
+  for (k = 0; k < 4; k++)
+  {
+    line[i++] = ','; i += EthernetUartDriver_AppendFixed(line + i, baro_values[k], 3);
+  }
+  line[i++] = ','; i += EthernetUartDriver_AppendUint(line + i, (unsigned long)baro.update_seq, 1);
+  line[i++] = ','; i += EthernetUartDriver_AppendUint(line + i, (unsigned long)baro_age_ms, 1);
+  line[i++] = ','; i += EthernetUartDriver_AppendUint(line + i, (unsigned long)baro_valid, 1);
+
+  /* 外接水压扩展：同一 EKF 快照中的驱动、零点和投喂诊断，前 52 字段索引不变。
+   * 压力/零点用 bar，未知年龄传 UINT32_MAX；驱动有效位和桥接状态各自保留。 */
+  line[i++] = ','; i += EthernetUartDriver_AppendUint(line + i, (unsigned long)pressure->sensor_type, 1);
+  line[i++] = ','; i += EthernetUartDriver_AppendUint(line + i, (unsigned long)pressure->driver_error, 1);
+  line[i++] = ','; i += EthernetUartDriver_AppendPressureBar(line + i, pressure->pressure_bar, pressure->valid);
+  line[i++] = ','; i += EthernetUartDriver_AppendUint(line + i, (unsigned long)pressure->sample_seq, 1);
+  line[i++] = ','; i += EthernetUartDriver_AppendUint(line + i, (unsigned long)pressure->sample_age_ms, 1);
+  line[i++] = ','; i += EthernetUartDriver_AppendUint(line + i, (unsigned long)(pressure->valid != 0U), 1);
+  line[i++] = ','; i += EthernetUartDriver_AppendPressureBar(line + i, pressure->zero_bar, pressure->zero_valid);
+  line[i++] = ','; i += EthernetUartDriver_AppendUint(line + i, (unsigned long)pressure->zero_samples, 1);
+  line[i++] = ','; i += EthernetUartDriver_AppendUint(line + i, (unsigned long)(pressure->zero_valid != 0U), 1);
+  line[i++] = ','; i += EthernetUartDriver_AppendUint(line + i, (unsigned long)pressure->status, 1);
+  line[i++] = ','; i += EthernetUartDriver_AppendUint(line + i, (unsigned long)pressure->push_count, 1);
 
   /* NMEA 异或校验：$ 与 * 之间所有字符 */
   for (k = 1; k < i; k++)
@@ -2033,12 +2147,66 @@ HAL_StatusTypeDef EthernetUartDriver_SendBatteryTelemetry(void)
   return status;
 }
 
-/* 双轴位置/校准 $UGWRM schema3：原 schema2 的 30 字段保持顺序，尾加 11 字段。
- * 快照只占短临界区，格式化/发送在区外；整数脉冲不能转 float，以免大坐标失精度。
- * 41 个字段每个最多 11 字符，加逗号、前缀和校验仍小于 512B；snprintf 再检查边界。
- * static 缓冲在异步 UART 发送期间保持不变；发送成功才推进序号。
- */
-/* RDSS short-message delivery status, schema 2. Coordinates use degrees * 1e7. */
+/* UART7 收发与 EKF 调度诊断，所有时间和等待均以毫秒表示。 */
+HAL_StatusTypeDef EthernetUartDriver_SendIoTelemetry(void)
+{
+  static char line[384];
+  static uint32_t sequence;
+  static const char hex_chars[] = "0123456789ABCDEF";
+  GliderIoDiagnostics io;
+  uint32_t step_last, step_max, yield_count;
+  uint8_t checksum = 0U;
+  int length;
+  HAL_StatusTypeDef status;
+
+  if (s_uart == NULL) return HAL_ERROR;
+  if (s_tx_busy != 0U) return HAL_BUSY;
+
+  GliderCore_CopyIoDiagnostics(&io);
+  taskENTER_CRITICAL();
+  step_last = g_ekf_step_last_ms;
+  step_max = g_ekf_step_max_ms;
+  yield_count = g_ekf_yield_count;
+  taskEXIT_CRITICAL();
+  length = snprintf(line, sizeof(line),
+      "$UGIO,1,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu",
+      (unsigned long)(sequence + 1U), (unsigned long)HAL_GetTick(),
+      (unsigned long)io.rx_loops,
+      (unsigned long)io.last_rx_task_ms,
+      (unsigned long)io.max_rx_task_gap_ms,
+      (unsigned long)io.rx_lines,
+      (unsigned long)io.last_lf_rx_ms,
+      (unsigned long)io.last_lf_task_ms,
+      (unsigned long)io.last_lf_wait_ms,
+      (unsigned long)io.max_lf_wait_ms,
+      (unsigned long)io.uart_drop,
+      (unsigned long)io.gnss_lines,
+      (unsigned long)io.last_gnss_rx_ms,
+      (unsigned long)io.last_gnss_wait_ms,
+      (unsigned long)io.max_gnss_wait_ms,
+      (unsigned long)io.tx_loops,
+      (unsigned long)io.last_tx_task_ms,
+      (unsigned long)io.max_tx_task_gap_ms,
+      (unsigned long)io.rn_request_count,
+      (unsigned long)io.last_rn_request_ms,
+      (unsigned long)io.rn_reply_count,
+      (unsigned long)io.last_rn_reply_ms,
+      (unsigned long)io.tc_reply_count,
+      (unsigned long)step_last, (unsigned long)step_max, (unsigned long)yield_count);
+  if (length < 0 || (size_t)length + 6U > sizeof(line)) return HAL_ERROR;
+  for (int i = 1; i < length; ++i) checksum ^= (uint8_t)line[i];
+  line[length++] = '*';
+  line[length++] = hex_chars[checksum >> 4U];
+  line[length++] = hex_chars[checksum & 0x0FU];
+  line[length++] = '\r';
+  line[length++] = '\n';
+  line[length] = '\0';
+  status = EthernetUartDriver_SendRaw((const uint8_t *)line, (uint16_t)length);
+  if (status == HAL_OK) sequence++;
+  return status;
+}
+
+/* 短报文投递状态 schema 2，经纬度单位为度乘 1e7。 */
 HAL_StatusTypeDef EthernetUartDriver_SendRdssTelemetry(void)
 {
   static char line[384];
@@ -2098,6 +2266,11 @@ HAL_StatusTypeDef EthernetUartDriver_SendRdssTelemetry(void)
   return status;
 }
 
+/* 双轴位置/校准 $UGWRM schema3：原 schema2 的 30 字段保持顺序，尾加 11 字段。
+ * 快照只占短临界区，格式化/发送在区外；整数脉冲不能转 float，以免大坐标失精度。
+ * 41 个字段每个最多 11 字符，加逗号、前缀和校验仍小于 512B；snprintf 再检查边界。
+ * static 缓冲在异步 UART 发送期间保持不变；发送成功才推进序号。
+ */
 HAL_StatusTypeDef EthernetUartDriver_SendWormTelemetry(void)
 {
   static const char hex_chars[] = "0123456789ABCDEF";

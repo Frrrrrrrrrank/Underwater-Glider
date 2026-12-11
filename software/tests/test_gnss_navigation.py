@@ -22,6 +22,10 @@ typedef struct {
   float pressure_bar;
 } TestPressure;
 extern TestPressure g_pressure_sensor_readout;
+typedef struct {
+  uint32_t sensor_type, last_error;
+} TestPressureDiag;
+extern TestPressureDiag g_pressure_sensor_diag;
 """
 HARNESS = r"""
 #include "ekf_bridge.h"
@@ -36,6 +40,7 @@ HARNESS = r"""
 
 unsigned critical_depth, critical_entries;
 TestPressure g_pressure_sensor_readout;
+TestPressureDiag g_pressure_sensor_diag;
 static UgEkfOutput filter;
 static uint64_t now_us;
 static unsigned gps_calls, reset_calls, velocity_calls, init_calls, imu_calls;

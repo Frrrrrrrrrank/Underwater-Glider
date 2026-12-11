@@ -19,7 +19,7 @@ export function isSnapshot(value: unknown): value is GroundStationSnapshot {
   if (!isRecord(link) || !LINK_STATUSES.includes(String(link.status)) || typeof link.transport !== 'string') return false
   if (!['peer', 'session_id', 'connected_at', 'last_rx_at', 'last_tx_at', 'last_error'].every(key => isNullableString(link[key]))) return false
   if (!isRecord(state) || !isFiniteNumber(state.generation) || typeof state.overall_fresh !== 'boolean' || !isNullableString(state.stale_reason)) return false
-  if (!isStrings(state.stale_topics) || !isRecord(state.capabilities) || state.command_capability !== 'disabled') return false
+  if (!isStrings(state.stale_topics) || !isRecord(state.capabilities) || !['disabled', 'manual'].includes(String(state.command_capability))) return false
   if (state.required_topics !== undefined && !isStrings(state.required_topics)) return false
   if (state.missing_topics !== undefined && !isStrings(state.missing_topics)) return false
   if (!isRecord(telemetry)) return false

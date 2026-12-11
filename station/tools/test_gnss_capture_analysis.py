@@ -19,6 +19,10 @@ if str(TOOLS) not in sys.path:
 import analyze_gnss_capture as analysis
 
 
+# 11月20日岸上实采：两个 A、一枚尾部 V，航向为空。保留原校验和以覆盖实际输入。
+SHORE_RMC = b"$GNRMC,111447.00,A,2247.77204,N,11402.12330,E,0.12,,201126,,,A,V*27"
+
+
 def checksum(body):
     value = 0
     for byte in body:
@@ -91,7 +95,8 @@ class CaptureAnalysisTests(unittest.TestCase):
         self.assertEqual((row["lat_deg_e7"], row["lon_deg_e7"]), (-302520576, -1205000000))
 
     def test_no_fix_modes_and_bad_optional_velocity_keep_position(self):
-        for changes in ({"2": "V", "3": "", "4": "", "5": "", "6": ""}, {"12": "N"}, {"13": "V"}):
+        for changes in ({"2": "V", "3": "", "4": "", "5": "", "6": ""}, {"12": "N"},
+                        {"2": "V", "13": "V"}, {"12": "N", "13": "V"}):
             row = analysis.classify_payload(rmc(**changes))
             self.assertEqual(row["firmware_status"], "no_fix")
             self.assertNotIn("lat_deg_e7", row)
@@ -108,6 +113,14 @@ class CaptureAnalysisTests(unittest.TestCase):
         self.assertAlmostEqual(row["vel_e_mps"], 1.0288889, places=6)
         self.assertTrue(analysis.classify_payload(rmc(**{"7": "0.5832", "8": "90"}))["velocity_valid"])
         self.assertEqual(row["quality_source"], "unknown")
+
+    def test_shore_rmc_with_trailing_v_is_a_position_epoch(self):
+        summary, rows = analysis.analyze_records(decoded(capture(SHORE_RMC)))
+        self.assertEqual((summary["counts"]["new_position"], summary["counts"]["new_no_fix"]), (1, 0))
+        row = rows[0]
+        self.assertEqual(row["firmware_status"], "position")
+        self.assertEqual((row["lat_deg_e7"], row["lon_deg_e7"]), (227962007, 1140353883))
+        self.assertFalse(row["velocity_valid"])
 
     def test_arrival_rate_and_new_epochs_differ_with_burst_duplicate_no_fix(self):
         events = [capture(rmc(**{"1": "120000"}), seq=1, rx_us=1000000),
@@ -375,14 +388,15 @@ int main(int argc,char **argv) {
             raise RuntimeError(result.stderr)
 
     def test_python_classification_matches_actual_c_builder_boundary_matrix(self):
-        cases = [rmc()]
+        cases = [rmc(), SHORE_RMC]
         for field, values in {"0":["GPRMC","GNGGA"],"1":["120000","120000.1","120000.12","120000.123","120000.1234","120060"],
             "2":["V","AA","a"],"3":["3015.123456789","3015.1234567890","9000.0","9000.1","3060.0"],
             "4":["S","NN"],"7":["0.5831","0.5832","NaN","1e2","999999999.999999999"],
             "9":["290200","290226","311226"],"12":["","A","D","F","R","P","N","E","M","S"],
             "13":["S","V","C","U"],"14":["","extra"]}.items():
             cases.extend(rmc(**{field:value}) for value in values)
-        cases.extend([rmc(**{"2":"V","12":"E","13":"C"}),rmc(**{"12":"E","13":"V"})])
+        cases.extend(rmc(**fields) for fields in ({"2":"V","12":"E","13":"C"}, {"12":"E","13":"V"},
+                                                  {"2":"V","13":"V"}, {"12":"N","13":"V"}))
         cases.extend([rmc().split(b"*")[0],rmc()[:-2]+b"ZZ",rmc()+b"X"])
         for payload in cases:
             with self.subTest(payload=payload):

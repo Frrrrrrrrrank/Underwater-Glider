@@ -28,6 +28,7 @@ from groundstation.models import LinkStatus
 from groundstation.state_store import StateStore
 from groundstation.legacy_telemetry import EKF_FIELDS, UGCTL_FIELDS, UGWRM_FIELDS, UGWRM_FIELDS_V2
 from groundstation.session_recorder import disabled_recording_snapshot
+from groundstation.session_catalog import SessionCatalog
 from gamepad_control import GamepadSnapshot
 
 
@@ -35,6 +36,35 @@ def free_port():
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         return listener.getsockname()[1]
+
+
+def history_fixture(root):
+    """生成52个小型历史夹具，只验证临时目录，不扫描用户真实实验记录。"""
+    web, cli = Path(root) / "web", Path(root) / "cli"
+    web.mkdir(); cli.mkdir()
+    for index in range(51):
+        name = "20261204_1200{:02d}_000000Z_fixture".format(index)
+        directory = web / name
+        directory.mkdir()
+        events = [
+            {"type": "session.started", "session_id": "history-fixture-{:02d}".format(index),
+             "received_at": "2026-12-04T12:00:{:02d}Z".format(index)},
+            {"type": "session.ended", "received_at": "2026-12-04T12:01:00Z",
+             "complete": index != 50, "dropped_records": 2 if index == 50 else 0,
+             "last_error": "本地夹具：两条记录未落盘" if index == 50 else None},
+        ]
+        (directory / "events.jsonl").write_text(
+            "".join(json.dumps(event, ensure_ascii=False) + "\n" for event in events), encoding="utf-8")
+        (directory / "battery_20261204_120000.csv").write_bytes(b"host_iso,filtered_mv\nfixture,24650\n")
+    directory = cli / "20261203_120000_000000_cli"
+    directory.mkdir()
+    (directory / "session.json").write_text(json.dumps({
+        "session_id": "cli-history-fixture", "started_iso": "2026-12-03T12:00:00Z",
+        "stopped_iso": "2026-12-03T12:01:00Z", "complete": True,
+        "dropped_records": 0, "last_error": None,
+    }), encoding="utf-8")
+    (directory / "commands.csv").write_bytes(b"source,success\nfixture,True\n")
+    return SessionCatalog({"web": web, "cli": cli})
 
 
 @contextmanager
@@ -222,7 +252,9 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
                            item['width'] <= 0 or item['height'] <= 0 or
                            item['bottom'] > item['containerBottom'] + 1 for item in readouts):
                         raise AssertionError({'home_readouts': readouts, 'width': width, 'height': height})
-                    for action, panel in (('calibration', 'calibration'), ('overview', 'status')):
+                    for action, panel in (('calibration', 'home-calibration-panel'),
+                                          ('navigation', 'navigation-status'), ('rdss', 'rdss-status'),
+                                          ('overview', 'home-status-panel')):
                         await cdp.evaluate("document.querySelector('[data-home-tab=" + action + "]').click()")
                         await asyncio.sleep(0.1)
                         clipped = await cdp.evaluate("""(() => {
@@ -232,7 +264,7 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
                         if clipped:
                             raise AssertionError({'home_action_clipped': action, 'width': width, 'height': height})
                         panel_bounds = await cdp.evaluate("""(() => {
-                            const e = document.querySelector('[data-testid=home-""" + panel + """-panel]');
+                            const e = document.querySelector('[data-testid=""" + panel + """ ]');
                             if (!e) return {missing: true};
                             const r = e.getBoundingClientRect();
                             const container = e.closest('.operation-content');
@@ -252,12 +284,18 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
                         if action == 'calibration' and width == 1366:
                             screenshot = await cdp.call('Page.captureScreenshot', format='png')
                             (output / 'home-homing-test-fixture.png').write_bytes(base64.b64decode(screenshot['data']))
+                        if action in ('navigation', 'rdss'):
+                            screenshot = await cdp.call('Page.captureScreenshot', format='png')
+                            (output / ('home-%s-%dx%d-test-fixture.png' % (action, width, height))).write_bytes(base64.b64decode(screenshot['data']))
                     results.append({'home_readouts': readouts, 'home_panels_fit': True,
                                     'width': width, 'height': height})
                 if tab == "运行监控":
-                    tables = await cdp.evaluate("""[...document.querySelectorAll('.measurements-panel .panel-scroll, .actuator-panel .panel-scroll, .link-panel .panel-scroll')].map(e => ({height: e.clientHeight, contentHeight: e.scrollHeight, width: e.clientWidth, contentWidth: e.scrollWidth}))""")
-                    if len(tables) != 3 or any(item['contentHeight'] > item['height'] + 1 or item['contentWidth'] > item['width'] + 1 for item in tables):
+                    tables = await cdp.evaluate("""[...document.querySelectorAll('.measurements-panel .panel-scroll, .actuator-panel .panel-scroll')].map(e => ({height: e.clientHeight, contentHeight: e.scrollHeight, width: e.clientWidth, contentWidth: e.scrollWidth}))""")
+                    if len(tables) != 2 or any(item['contentHeight'] > item['height'] + 1 or item['contentWidth'] > item['width'] + 1 for item in tables):
                         raise AssertionError({'critical_tables_clipped': tables, 'width': width, 'height': height})
+                    link_table = await cdp.evaluate("""(() => { const e = document.querySelector('.link-panel .panel-scroll'); return {width: e.clientWidth, contentWidth: e.scrollWidth, rows: e.querySelectorAll('tbody tr').length}; })()""")
+                    if link_table['contentWidth'] > link_table['width'] + 1 or link_table['rows'] != 7:
+                        raise AssertionError({'link_topics': link_table})
                     screenshot = await cdp.call("Page.captureScreenshot", format="png")
                     # 测试产物仅写入本次输出目录，不进入应用静态资源。
                     (output / ("workbench-%dx%d-test-fixture.png" % (width, height))).write_bytes(base64.b64decode(screenshot["data"]))
@@ -323,7 +361,8 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
                     results.append({'gamepad_details_expand_and_scroll': True, 'width': width, 'height': height})
                 if tab == '遥测诊断':
                     await cdp.evaluate("document.querySelector('[data-testid=diagnostic-raw-toggle]').click()")
-                    for topic, expected_field in (('ugekf', 'fl'), ('ugctl', 'target_depth'), ('ugwrm', 'stroke_percent')):
+                    for topic, expected_field in (('ugekf', 'fl'), ('ugctl', 'target_depth'), ('ugwrm', 'stroke_percent'),
+                                                  ('ugbat', 'filtered_mv'), ('ugrds', 'send_ok_count'), ('ugps', 'lat_e7'), ('ugio', 'uart_drop')):
                         await cdp.evaluate("document.querySelector('[data-topic=" + topic + "]').click()")
                         await asyncio.sleep(.1)
                         raw = await cdp.evaluate("JSON.parse(document.querySelector('[data-testid=diagnostic-raw]').textContent)")
@@ -332,6 +371,86 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
                             raise AssertionError({'diagnostic_topic': topic, 'raw': raw})
                     await cdp.evaluate("document.querySelector('[data-testid=diagnostic-raw-toggle]').click()")
                     results.append({'diagnostic_raw_follows_topic': True, 'width': width, 'height': height})
+                if tab == '会话记录':
+                    await cdp.evaluate("[...document.querySelectorAll('.recording-tabs button')].find(b => b.textContent.trim() === '历史会话').click()")
+                    for _ in range(60):
+                        if await cdp.evaluate("document.querySelectorAll('.session-table tbody tr').length === 50 && document.querySelectorAll('.file-table tbody tr').length === 2"):
+                            break
+                        await asyncio.sleep(.05)
+                    else:
+                        raise AssertionError('历史会话列表或文件详情未加载')
+                    history_bounds = await cdp.evaluate("""(() => {
+                        const list = document.querySelector('.history-list');
+                        list.scrollTop = list.scrollHeight;
+                        const reached = list.scrollTop;
+                        list.scrollTop = 0;
+                        const rect = document.querySelector('.history-columns').getBoundingClientRect();
+                        return {width: document.documentElement.scrollWidth, height: document.documentElement.scrollHeight,
+                            right: rect.right, bottom: rect.bottom, listHeight: list.clientHeight, reached,
+                            incomplete: document.querySelector('.session-table tbody tr').innerText.includes('不完整')};
+                    })()""")
+                    if (history_bounds['width'] > width + 1 or history_bounds['height'] > height + 1
+                            or history_bounds['right'] > width + 1 or history_bounds['bottom'] > height + 1
+                            or history_bounds['listHeight'] <= 0 or history_bounds['reached'] <= 0
+                            or not history_bounds['incomplete']):
+                        raise AssertionError({'history_layout': history_bounds})
+                    screenshot = await cdp.call('Page.captureScreenshot', format='png')
+                    (output / ('history-%dx%d-test-fixture.png' % (width, height))).write_bytes(base64.b64decode(screenshot['data']))
+                    download = await cdp.evaluate("document.querySelector('.file-table a[download=\"battery_20261204_120000.csv\"]').getAttribute('href')")
+                    with urllib.request.urlopen(url + download, timeout=3) as response:
+                        if (response.read() != b"host_iso,filtered_mv\nfixture,24650\n"
+                                or 'attachment' not in response.headers.get('Content-Disposition', '')):
+                            raise AssertionError('历史下载内容或附件响应错误')
+                    await cdp.evaluate("[...document.querySelectorAll('.history-pagination button')].find(b => b.textContent.trim() === '下一页').click()")
+                    for _ in range(60):
+                        if await cdp.evaluate("document.querySelectorAll('.session-table tbody tr').length === 2"):
+                            break
+                        await asyncio.sleep(.05)
+                    else:
+                        raise AssertionError('历史会话分页未切换')
+                    await cdp.evaluate("document.querySelectorAll('.session-select')[1].click()")
+                    for _ in range(60):
+                        if await cdp.evaluate("!!document.querySelector('.file-table a[download=\"commands.csv\"]')"):
+                            break
+                        await asyncio.sleep(.05)
+                    else:
+                        raise AssertionError('CLI历史会话文件未加载')
+                    await cdp.evaluate("[...document.querySelectorAll('.recording-tabs button')].find(b => b.textContent.trim() === '当前会话').click()")
+                    results.append({'history_pagination_download_and_scroll': True, 'width': width, 'height': height})
+
+        # 监测页使用独立样本有效位，旧协议回退与停流恢复可在浏览器中复验。
+        await cdp.evaluate("[...document.querySelectorAll('.navigation nav button')].find(b => b.textContent.trim() === '主页').click()")
+        for mode, expected in (('low_battery', '电池低压预警'), ('critical_battery', '电池严重低压'), ('battery_invalid', '电池采样无效')):
+            fixture_mode['monitor_case'] = mode
+            await asyncio.sleep(.4)
+            notice = await cdp.evaluate("document.querySelector('[data-testid=station-notice]')?.textContent ?? ''")
+            if expected not in notice:
+                raise AssertionError({'battery_case': mode, 'notice': notice})
+        fixture_mode['monitor_case'] = 'valid'
+        await asyncio.sleep(.4)
+        if not await cdp.evaluate("document.querySelector('[data-testid=battery-status]').textContent.includes('24.50 V') && !document.querySelector('[data-testid=station-notice]')"):
+            raise AssertionError('电池恢复后未清除告警')
+        await cdp.evaluate("document.querySelector('[data-home-tab=navigation]').click()")
+        for mode, source, state, latitude in (
+                ('valid', 'UGEKF', '当前定位', '22.3456789°'),
+                ('gps_history', 'UGEKF', '历史定位', '22.3456789°'),
+                ('legacy_gps', 'UGPS', '当前定位', '22.3000000°'),
+                ('gps_no_fix', 'UGEKF', '无有效定位', '—')):
+            fixture_mode['monitor_case'] = mode
+            await asyncio.sleep(.4)
+            actual = await cdp.evaluate("""(() => ({
+                source: document.querySelector('[data-testid=navigation-status] small').textContent,
+                state: document.querySelector('[data-testid=navigation-measurement]').textContent,
+                latitude: document.querySelector('[data-testid=navigation-latitude]').textContent,
+            }))()""")
+            if actual != {'source': source, 'state': state, 'latitude': latitude}:
+                raise AssertionError({'navigation_case': mode, 'actual': actual})
+        await cdp.evaluate("document.querySelector('[data-home-tab=rdss]').click()")
+        if not await cdp.evaluate("document.querySelector('[data-testid=rdss-result]').textContent === '模块确认' && document.querySelector('[data-testid=rdss-cached-lat]').textContent === '22.3456789°'"):
+            raise AssertionError('北斗缓存位置或模块回执未正确显示')
+        fixture_mode['monitor_case'] = 'valid'
+        await cdp.evaluate("document.querySelector('[data-home-tab=overview]').click()")
+        results.append({'battery_navigation_rdss_recovery': True})
 
         # 核心在线、设备监听状态与估计器就绪分别判断。
         store.set_link(LinkStatus.STOPPED)
@@ -547,6 +666,9 @@ def main():
             seconds = time.monotonic() - started
             ekf = dict.fromkeys(EKF_FIELDS, 0)
             ekf.update(t_ms=int(seconds * 1000), fl=3, status=4, depth=2 + math.sin(seconds) * 0.1, roll_deg=12, pitch_deg=-5, yaw_deg=90)
+            ekf.update(gps_flags=167, gps_state=2, gps_lat_e7=223456789, gps_lon_e7=1141234567,
+                       gps_n=12.34, gps_e=-5.67, pN=11.8, pE=-5.2, gps_origin_id=3,
+                       gps_rx_age_ms=100, gps_fuse_age_ms=150)
             ctl = dict.fromkeys(UGCTL_FIELDS, 0)
             ctl.update(schema=2, t_ms=ekf["t_ms"], target_depth=2, depth=ekf["depth"], depth_error=2-ekf["depth"],
                        mode=2, armed=1, output_valid=1, fault=0,
@@ -555,6 +677,29 @@ def main():
             wrm.update(schema=3, t_ms=ekf["t_ms"], span_valid=1, data_fresh=1, stroke_percent=0, mm_from_front=0, ref_kind=2, home_state=3,
                        roll_pulse=500, roll_pulse_min=0, roll_pulse_max=1000, roll_span_pulses=1000, roll_percent=50,
                        roll_valid=1, roll_home_state=6, calib_state=2, calib_hold=1)
+            bat = dict(schema=1, seq=1, t_ms=ekf['t_ms'], valid=1, state=1, filtered_mv=24500,
+                       battery_mv=24500, adc_raw=18000, sample_age_ms=20, error_count=0)
+            rds = dict(schema=2, seq=1, t_ms=ekf['t_ms'], signal_good=1, ready_to_send=1, pending=0,
+                       waiting_ack=0, last_result=3, tx_mode=1, has_cached_fix=1,
+                       local_latitude_deg_e7=223456789, local_longitude_deg_e7=1141234567,
+                       target_valid=0, attempt_count=5, send_ok_count=2)
+            gps = dict(schema=2, seq=1, t_ms=ekf['t_ms'], flags=167, state=2, lat_e7=223000000,
+                       lon_e7=1141000000, meas_n_mm=12000, meas_e_mm=9000, est_n_mm=11000,
+                       est_e_mm=8500, origin_id=1, rx_age_ms=80, fuse_age_ms=100)
+            io = dict(schema=1, seq=1, t_ms=ekf['t_ms'], uart_drop=0, max_gnss_wait_ms=25)
+            monitor_case = fixture_mode.get('monitor_case', 'valid')
+            if monitor_case == 'low_battery':
+                bat.update(state=2, filtered_mv=21900)
+            elif monitor_case == 'critical_battery':
+                bat.update(state=3, filtered_mv=20900)
+            elif monitor_case == 'battery_invalid':
+                bat.update(state=4, valid=0)
+            elif monitor_case == 'gps_history':
+                ekf.update(gps_flags=163, gps_state=3, gps_rx_age_ms=6000, gps_fuse_age_ms=6000)
+            elif monitor_case == 'legacy_gps':
+                ekf['gps_flags'] = None
+            elif monitor_case == 'gps_no_fix':
+                ekf.update(gps_flags=0, gps_state=0)
             if case == 'missing_validity':
                 ekf.pop('fl')
             elif case == 'not_ready':
@@ -582,16 +727,20 @@ def main():
                 ctl['fault'] = 1
             elif case == 'wrm_observed_range':
                 wrm.update(ref_kind=1, stroke_percent=37.5, mm_from_front=22.05)
-            for topic, data in (("ugekf", ekf), ("ugctl", ctl), ("ugwrm", wrm)):
+            for topic, data in (("ugekf", ekf), ("ugctl", ctl), ("ugwrm", wrm),
+                                ('ugbat', bat), ('ugrds', rds), ('ugps', gps), ('ugio', io)):
                 if case == 'ekf_only' and topic != 'ugekf':
                     continue
-                store.publish_telemetry(topic, data, session_id="browser-verification-only")
+                store.publish_telemetry(topic, data, session_id="browser-verification-only",
+                                       stale_after_ms={'ugbat': 3000, 'ugrds': 2000, 'ugps': 3000, 'ugio': 2000}.get(topic, 500))
 
     publisher = threading.Thread(target=publish_fixture, daemon=True)
     publisher.start()
     port = free_port()
     preview = GamepadPreview(service_factory=lambda config: LocalFixtureGamepad(config, fixture_mode))
-    app = create_app(store, link_manager=LocalFixtureLink(), device_link_enabled=False, gamepad_preview=preview)
+    history_directory = tempfile.TemporaryDirectory(prefix="urgc-history-fixture-")
+    app = create_app(store, link_manager=LocalFixtureLink(), device_link_enabled=False, gamepad_preview=preview,
+                     session_catalog=history_fixture(history_directory.name), control_enabled=False)
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error", timeout_graceful_shutdown=1))
     server_thread = threading.Thread(target=server.run, daemon=True)
     server_thread.start()
@@ -633,6 +782,7 @@ def main():
                 except subprocess.TimeoutExpired:
                     browser.terminate()
                     browser.wait(timeout=5)
+            history_directory.cleanup()
 
 
 if __name__ == "__main__":

@@ -18,9 +18,14 @@ try:
     from ..raw_telemetry import UGRAW_RENEW_S
     from ..ugcp_protocol import (
         MSG_STREAM_CONTROL,
+        MSG_CONTROL21_STREAM,
+        MSG_CONTROL19_LATCHED,
+        pack_control21_payload,
+        pack_control_payload,
         STREAM_CTL,
         STREAM_EKF,
         STREAM_WRM,
+        STREAM_BAT,
         STREAM_RDSS,
         STREAM_RAW,
         SequenceCounter,
@@ -31,9 +36,14 @@ except ImportError:
     from raw_telemetry import UGRAW_RENEW_S
     from ugcp_protocol import (
         MSG_STREAM_CONTROL,
+        MSG_CONTROL21_STREAM,
+        MSG_CONTROL19_LATCHED,
+        pack_control21_payload,
+        pack_control_payload,
         STREAM_CTL,
         STREAM_EKF,
         STREAM_WRM,
+        STREAM_BAT,
         STREAM_RDSS,
         STREAM_RAW,
         SequenceCounter,
@@ -43,16 +53,15 @@ except ImportError:
 
 
 LOGGER = logging.getLogger(__name__)
-DEFAULT_STREAM_MASK = STREAM_EKF | STREAM_CTL | STREAM_WRM | STREAM_RDSS
+DEFAULT_STREAM_MASK = STREAM_EKF | STREAM_CTL | STREAM_WRM | STREAM_BAT | STREAM_RDSS
 MAX_LINE_BUFFER = 64 * 1024
 
 
 class EthernetRealtimeLink:
     """监听板端 TCP 客户端并把有效遥测发布到 StateStore。
 
-    本类是 socket 的唯一所有者。连接后只发送遥测流订阅；请求 RDSS 时先发
-    基础主题，再尝试扩展主题，兼容拒绝未知订阅位的旧固件。不暴露执行器、
-    PID、参数或回零命令。
+    本类是 socket 的唯一所有者。遥测分级订阅兼容旧固件；手动控制服务使用
+    同一发送锁、帧序号与连接身份提交直控目标，不提供PID/参数/校准命令。
     """
 
     def __init__(
@@ -79,6 +88,8 @@ class EthernetRealtimeLink:
         self._stop_event = threading.Event()
         self._listening_event = threading.Event()
         self._socket_lock = threading.Lock()
+        self._send_lock = threading.RLock()
+        self._connection_session: Optional[str] = None
         self._listener: Optional[socket.socket] = None
         self._connection: Optional[socket.socket] = None
         self._bound_endpoint: Optional[Tuple[str, int]] = None
@@ -106,6 +117,14 @@ class EthernetRealtimeLink:
     def wait_until_listening(self, timeout_s: float) -> bool:
         return self._listening_event.wait(timeout_s)
 
+    @property
+    def shutdown_pending(self) -> bool:
+        """接收与记录任一线程仍存活时，应用生命周期继续等待收尾。"""
+        receiver_alive = self._thread is not None and self._thread.is_alive()
+        recorder_alive = (self._recorder is not None
+                          and bool(getattr(self._recorder, "shutdown_pending", False)))
+        return receiver_alive or recorder_alive
+
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
@@ -131,8 +150,14 @@ class EthernetRealtimeLink:
         self._close_socket(listener)
         if self._thread is not None:
             self._thread.join(timeout=max(0.0, deadline - time.monotonic()))
-        self._thread = None
-        if self._recorder is not None:
+            if self._thread.is_alive():
+                # 保留引用，既不误报收尾完成，也不允许 start 创建第二个接收者。
+                LOGGER.warning("设备接收线程仍在退出，继续等待收尾")
+            else:
+                self._thread = None
+        # 活着的接收者还会提交残片和 session.end；由它的 finally 按顺序停记录。
+        # 接收者已退出或从未启动时在此补收尾，重复 stop 仍然幂等。
+        if self._recorder is not None and self._thread is None:
             self._recorder.stop()
 
     @staticmethod
@@ -157,9 +182,10 @@ class EthernetRealtimeLink:
                 host, port = listener.getsockname()[:2]
                 self._bound_endpoint = str(host), int(port)
 
-    def _set_connection(self, connection: Optional[socket.socket]) -> None:
-        with self._socket_lock:
+    def _set_connection(self, connection: Optional[socket.socket], session_id: Optional[str] = None) -> None:
+        with self._send_lock, self._socket_lock:
             self._connection = connection
+            self._connection_session = session_id
 
     def _run(self) -> None:
         try:
@@ -197,6 +223,9 @@ class EthernetRealtimeLink:
         finally:
             self._set_connection(None)
             self._store.set_link(LinkStatus.STOPPED)
+            if self._recorder is not None:
+                # _handle_connection 已先提交会话结束事件，再关闭记录队列消费者。
+                self._recorder.stop()
 
     def _handle_connection(
         self,
@@ -208,7 +237,7 @@ class EthernetRealtimeLink:
         reason = "peer_closed"
         if self._recorder is not None:
             self._recorder.begin_session(session_id, peer)
-        self._set_connection(connection)
+        self._set_connection(connection, session_id)
         connection.settimeout(0.5)
         self._store.clear_session_telemetry()
         self._store.set_link(
@@ -240,20 +269,81 @@ class EthernetRealtimeLink:
         masks = [self._stream_mask]
         if not renew:
             base = self._stream_mask & ~STREAM_RAW
+            # 旧固件会整包拒绝未知位；默认0x0D→0x1D→0x3D逐级兼容。
+            # RAW仅在末包启用，续租只发最终掩码，不能插入关闭RAW的包。
+            masks = [base & ~(STREAM_BAT | STREAM_RDSS)]
+            if base & STREAM_BAT:
+                masks.append(base & ~STREAM_RDSS)
+            masks.append(base)
             if self._stream_mask & STREAM_RAW:
-                masks.insert(0, base)
-            if base & STREAM_RDSS:
-                # 旧固件会整包拒绝未知位；初次分级订阅，续租不能插入关闭RAW的包。
-                masks.insert(0, base & ~STREAM_RDSS)
+                masks.append(self._stream_mask)
         for mask in dict.fromkeys(masks):
             self._send_stream_mask(connection, mask)
         if self._stream_mask & STREAM_RAW:
             self._raw_last_renew_s = time.monotonic()
 
     def _send_stream_mask(self, connection: socket.socket, mask: int) -> None:
-        frame = build_frame(MSG_STREAM_CONTROL, pack_stream_control_payload(mask), self._sequence.next())
-        connection.sendall(frame)
-        self._store.mark_tx()
+        with self._send_lock:
+            frame = build_frame(MSG_STREAM_CONTROL, pack_stream_control_payload(mask), self._sequence.next())
+            connection.sendall(frame)
+            self._store.mark_tx()
+
+    def record_control(self, session_id: str, event: dict) -> None:
+        """只把事件写进它绑定的连接会话，重连后的日志不接收旧控制事件。"""
+        with self._send_lock:
+            if self._recorder is not None and self._connection_session == session_id:
+                self._recorder.record_control(event)
+
+    def prepare_manual(self, session_id: str) -> bool:
+        """在当前连接上确保控制反馈已订阅，继续复用相同帧序列与发送锁。"""
+        with self._send_lock:
+            if self._connection is None or self._connection_session != session_id:
+                return False
+            self._stream_mask |= STREAM_CTL | STREAM_WRM
+            try:
+                self._send_stream_subscription(self._connection, renew=bool(self._stream_mask & STREAM_RAW))
+                return True
+            except OSError:
+                return False
+
+    def send_manual_packet(self, session_id: str, packet: dict, *, latched: bool = False,
+                           context: Optional[dict] = None, guard=None) -> dict:
+        """订阅和控制共用发送锁；发送前重新核对连接及租约，不缓存运动包。"""
+        payload = pack_control_payload(**packet) if latched else pack_control21_payload(**packet)
+        msg_type = MSG_CONTROL19_LATCHED if latched else MSG_CONTROL21_STREAM
+        event = {"type": "control.command", "session_id": session_id,
+                 "host_iso": utc_now_iso(), "packet": dict(packet),
+                 "message_type": msg_type, "context": context or {},
+                 "success": False, "error": None, "sequence": None,
+                 "send_start_ns": None, "send_end_ns": None}
+        with self._send_lock:
+            connection = self._connection
+            if connection is None or self._connection_session != session_id or self._stop_event.is_set():
+                event["error"] = "设备连接已变化"
+                return event
+            if guard is not None and not guard():
+                event["error"] = "发送前控制会话已失效"
+                return event
+            event["sequence"] = self._sequence.next()
+            frame = build_frame(msg_type, payload, event["sequence"])
+            try:
+                event["send_start_ns"] = time.monotonic_ns()
+                connection.sendall(frame)
+                event["success"] = True
+                self._store.mark_tx()
+            except OSError as exc:
+                event["error"] = str(exc) or type(exc).__name__
+                # 部分发送后协议字节边界未知，关闭本连接并由原接收线程收尾。
+                self._close_socket(connection)
+            finally:
+                event["send_end_ns"] = time.monotonic_ns()
+                if self._recorder is not None:
+                    try:
+                        self._recorder.record_control(event)
+                    except Exception as exc:
+                        event["recording_error"] = str(exc) or type(exc).__name__
+                        LOGGER.error("控制记录失败：%s", event["recording_error"])
+        return event
 
     def _renew_raw_subscription(self, connection: socket.socket, now: Optional[float] = None) -> None:
         if (self._stream_mask & STREAM_RAW and
@@ -307,20 +397,23 @@ class EthernetRealtimeLink:
                 line_buffer = line_buffer[newline_index + 1:]
                 is_raw = line.startswith("$UGRAW")
                 decoded = decode_telemetry_line(raw_line if is_raw else line)
+                state_sample = None
+                duplicate = None
+                if decoded is not None and not is_raw:
+                    # 发布和提取快照在同一把锁下完成，日志记录与网页采用同一个结果。
+                    _generation, state_sample, duplicate = self._store.publish_and_snapshot(
+                        decoded.topic,
+                        decoded.data,
+                        source="ethernet_tcp",
+                        device_tick_ms=decoded.device_tick_ms,
+                        session_id=session_id,
+                        stale_after_ms=decoded.stale_after_ms,
+                    )
                 if self._recorder is not None:
-                    if is_raw:
-                        self._recorder.record(raw_line, decoded, received_ns=received_ns, received_at=received_at)
-                    else:
-                        self._recorder.record(line, decoded)
-                if decoded is None or is_raw:
-                    continue
-                self._store.publish_telemetry(
-                    decoded.topic,
-                    decoded.data,
-                    source="ethernet_tcp",
-                    device_tick_ms=decoded.device_tick_ms,
-                    session_id=session_id,
-                    stale_after_ms=decoded.stale_after_ms,
-                )
+                    self._recorder.record(
+                        raw_line if is_raw else line, decoded,
+                        received_ns=received_ns, received_at=received_at,
+                        state_sample=state_sample, duplicate=duplicate,
+                    )
 
         return finish("station_stopped")

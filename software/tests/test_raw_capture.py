@@ -174,6 +174,7 @@ HAL_StatusTypeDef EthernetUartDriver_SendWormTelemetry(void) { event('W'); s_tx_
 HAL_StatusTypeDef EthernetUartDriver_SendBatteryTelemetry(void) { event('B'); s_tx_busy = 1; return HAL_OK; }
 HAL_StatusTypeDef EthernetUartDriver_SendRdssTelemetry(void) { event('R'); s_tx_busy = 1; return HAL_OK; }
 HAL_StatusTypeDef EthernetUartDriver_SendGpsTelemetry(void) { event('G'); s_tx_busy = 1; return HAL_OK; }
+HAL_StatusTypeDef EthernetUartDriver_SendIoTelemetry(void) { event('I'); s_tx_busy = 1; return HAL_OK; }
 static void osDelay(uint32_t ms) { assert(ms == ETHERNET_UART_TASK_PERIOD_MS && !critical_depth); longjmp(escape_task, 1); }
 '''
 
@@ -269,8 +270,8 @@ int main(int argc, char **argv) {
   } else if (!strcmp(argv[1], "priority")) {
     for (unsigned i = 1; i <= 4; ++i) { tick = i * ETHERNET_UART_HEARTBEAT_PERIOD_MS; s_tx_busy = 0; step(); }
     assert(setup_calls == 4 && !event_count); tick = 5000; subscribe(0x7F); observe(); s_snapshot_pending = 1;
-    for (unsigned i = 0; i < 9; ++i) { s_tx_busy = 0; step(); }
-    assert(event_count == 9 && !memcmp(events, "BRGSEMCWN", 9));
+    for (unsigned i = 0; i < 10; ++i) { s_tx_busy = 0; step(); }
+    assert(event_count == 10 && !memcmp(events, "BRGSEMCWIN", 10));
     observe(); tick += 15000; s_tx_busy = 1; step(); assert(!s_enabled && !s_count);
   } else assert(0);
   assert(!critical_depth); return 0;

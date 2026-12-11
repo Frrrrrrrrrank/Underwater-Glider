@@ -21,7 +21,7 @@ def extract_function(source, name):
         lambda match: " " * len(match.group()), source, flags=re.S,
     )
     match = re.search(
-        r"^(?:static\s+)?(?:HAL_StatusTypeDef|void|int)\s+"
+        r"^(?:static\s+)?(?:HAL_StatusTypeDef|void|int|uint32_t|float)\s+"
         + re.escape(name) + r"\s*\([^;{}]*\)\s*\{", masked, re.M,
     )
     if not match:
@@ -246,6 +246,7 @@ void EthernetUartDriver_SendText(const char *text)
 }
 void EthernetUartDriver_SendSystemSnapshot(void) { event('S'); s_tx_busy = 1U; }
 void EthernetUartDriver_SendRawCapture(void) { }
+HAL_StatusTypeDef EthernetUartDriver_SendIoTelemetry(void) { return HAL_OK; }
 void RawCapture_Poll(uint32_t now) { (void)now; }
 void EthernetUartDriver_SendEkfTelemetry(void) { event('E'); s_tx_busy = 1U; }
 HAL_StatusTypeDef EthernetUartDriver_SendMagTelemetry(void)

@@ -8,10 +8,14 @@ import DiagnosticView from './components/DiagnosticView.vue'
 import RecordingView from './components/RecordingView.vue'
 import HomeView from './components/HomeView.vue'
 import GamepadView from './components/GamepadView.vue'
+import { parseControl } from './domain/control'
+import { batterySummary } from './domain/monitoring'
 
 const { snapshot, coreConnection, coreLive, deviceStatus, lastEventAt, errorMessage, telemetry, events, now, gamepad, gamepadIssue } = useStationState()
 type Page = 'home' | 'gamepad' | 'monitor' | 'diagnostic' | 'recording'
 const page = ref<Page>('home')
+const homeManual = ref(false)
+const control = computed(() => parseControl(snapshot.value?.control))
 // 仅保存本浏览器的预览选择，不请求接管，也不因插拔自动选其它槽位。
 const selectedGamepadSlot = ref(0)
 const pages: { key: Page; label: string }[] = [
@@ -25,6 +29,7 @@ const coreLabel = computed(() => coreLive.value ? '核心在线' : { connecting:
 const deviceLabel = computed(() => ({ unknown: '设备状态未知', stopped: '设备未监听', waiting: '等待设备', connected: '设备已连接', disconnected: '设备已断开', error: '设备连接异常' }[deviceStatus.value]))
 const deviceTone = computed(() => deviceStatus.value === 'connected' ? 'ok' : ['disconnected', 'error'].includes(deviceStatus.value) ? 'warn' : 'muted')
 const estimationReady = computed(() => estimateReady(telemetry.value.ugekf))
+const battery = computed(() => batterySummary(telemetry.value.ugbat))
 // 普通等待只留在顶栏；异常横幅按当前链路与已接收的数据流生成。
 const notice = computed(() => {
   if (errorMessage.value) return errorMessage.value
@@ -32,6 +37,7 @@ const notice = computed(() => {
   if (deviceStatus.value === 'error') return snapshot.value?.device_link.last_error || '设备连接异常'
   if (deviceStatus.value === 'disconnected') return '设备连接中断'
   if (deviceStatus.value !== 'connected') return null
+  if (battery.value.notice) return battery.value.notice
   const stale = topics.filter(topic => telemetry.value[topic.key] && !telemetry.value[topic.key].fresh)
   if (stale.length) return '遥测超时：' + stale.map(topic => topic.label).join('、')
   const invalid = topics.filter(topic => Object.values(telemetry.value[topic.key]?.invalid_fields ?? {}).includes('non_finite'))
@@ -66,7 +72,8 @@ function timeLabel(value: string | null | undefined) {
         <span class="status-label" :class="coreLive ? 'tone-ok' : 'tone-warn'" data-testid="core-status"><i></i>{{ coreLabel }}</span>
         <span class="status-label" :class="'tone-' + deviceTone" data-testid="device-status" :data-status="deviceStatus"><i></i>{{ deviceLabel }}</span>
         <span class="status-label" :class="estimationReady ? 'tone-ok' : 'tone-muted'" data-testid="freshness-status" :data-ready="estimationReady"><i></i>{{ estimationReady ? '估计就绪' : '估计未就绪' }}</span>
-        <span class="readonly-label">只读观测</span>
+        <span class="status-label" :class="'tone-' + battery.tone" data-testid="battery-status" :title="'电池：' + battery.label">电池 {{ battery.voltage }}</span>
+        <span class="readonly-label">{{ control?.enabled ? control.occupied ? '手动控制' : '待接管' : '只读观测' }}</span>
       </div>
     </header>
     <div class="workspace">
@@ -74,8 +81,8 @@ function timeLabel(value: string | null | undefined) {
       <main class="main-workspace" :class="{ 'has-notice': !!notice }">
         <div class="workspace-heading"><h2>{{ pages.find(item => item.key === page)?.label }}</h2><span class="time-label">更新 {{ timeLabel(lastEventAt) }}</span></div>
         <div v-if="notice" class="notice-bar notice-warning" role="status" data-testid="station-notice"><span class="notice-dot"></span><span :title="notice">{{ notice }}</span><button class="notice-link" @click="page = 'diagnostic'">查看诊断 ↗</button></div>
-        <HomeView v-if="page === 'home'" :telemetry="telemetry" :core-live="coreLive" :device-status="deviceStatus" :gamepad="gamepad" :gamepad-issue="gamepadIssue" :gamepad-slot="selectedGamepadSlot" @navigate="page = $event" />
-        <GamepadView v-if="page === 'gamepad'" :gamepad="gamepad" :issue="gamepadIssue" :selected-slot="selectedGamepadSlot" @select-slot="selectedGamepadSlot = $event" />
+        <HomeView v-if="page === 'home'" :telemetry="telemetry" :core-live="coreLive" :device-status="deviceStatus" :gamepad="gamepad" :gamepad-issue="gamepadIssue" :gamepad-slot="selectedGamepadSlot" :control="control" :device-session="snapshot?.device_link.session_id ?? null" :initial-control="homeManual" @navigate="page = $event" />
+        <GamepadView v-if="page === 'gamepad'" :gamepad="gamepad" :issue="gamepadIssue" :selected-slot="selectedGamepadSlot" @select-slot="selectedGamepadSlot = $event" @control="homeManual = true; page = 'home'" />
         <div v-show="page === 'monitor'" class="monitor-grid">
           <section class="panel measurements-panel">
             <header class="panel-heading"><h2>姿态与深度</h2><span class="panel-meta">估计器 <DataValue :sample="telemetry.ugekf" topic="ugekf" field="status" /></span></header>

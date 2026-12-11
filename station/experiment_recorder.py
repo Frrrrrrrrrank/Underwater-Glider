@@ -15,6 +15,11 @@ import time
 import uuid
 
 try:
+    from .ekf_telemetry import EKF_GPS_FIELDS, EKF_BARO_FIELDS, EKF_PRESSURE_FIELDS
+except ImportError:
+    from ekf_telemetry import EKF_GPS_FIELDS, EKF_BARO_FIELDS, EKF_PRESSURE_FIELDS
+
+try:
     from .gps_telemetry import UGPS_FIELDS
 except ImportError:
     from gps_telemetry import UGPS_FIELDS
@@ -23,6 +28,11 @@ try:
     from .raw_telemetry import UGRAW_FIELDS
 except ImportError:
     from raw_telemetry import UGRAW_FIELDS
+
+try:
+    from .io_telemetry import UGIO_FIELDS
+except ImportError:
+    from io_telemetry import UGIO_FIELDS
 
 
 CONTROL_FIELDS = (
@@ -50,9 +60,13 @@ TELEMETRY_FIELDS = (
 GPS_TELEMETRY_FIELDS = tuple(name for name in UGPS_FIELDS if name not in TELEMETRY_FIELDS)
 RAW_TELEMETRY_FIELDS = tuple(name for name in UGRAW_FIELDS
                              if name not in TELEMETRY_FIELDS + GPS_TELEMETRY_FIELDS)
+IO_TELEMETRY_FIELDS = tuple(name for name in UGIO_FIELDS
+                           if name not in TELEMETRY_FIELDS + GPS_TELEMETRY_FIELDS + RAW_TELEMETRY_FIELDS)
+EKF_POSITION_FIELDS = ("pN", "pE") + tuple(EKF_GPS_FIELDS)
+EKF_SENSOR_FIELDS = tuple(EKF_BARO_FIELDS + EKF_PRESSURE_FIELDS)
 TELEMETRY_COLUMNS = COMMON_COLUMNS + ("batch_id", "line_index", "topic") + TELEMETRY_FIELDS + (
     "row_json", "raw", "nonfinite_fields_json",
-) + GPS_TELEMETRY_FIELDS + RAW_TELEMETRY_FIELDS
+) + GPS_TELEMETRY_FIELDS + RAW_TELEMETRY_FIELDS + IO_TELEMETRY_FIELDS + EKF_POSITION_FIELDS + EKF_SENSOR_FIELDS
 
 
 def _host_iso():
@@ -308,7 +322,7 @@ class ExperimentRecorder:
             if event.get("topic") == "ugraw" and not isinstance(parsed, dict):
                 with self._lock:
                     self._invalid_ugraw_count += 1
-            for key in TELEMETRY_FIELDS + GPS_TELEMETRY_FIELDS + RAW_TELEMETRY_FIELDS:
+            for key in TELEMETRY_FIELDS + GPS_TELEMETRY_FIELDS + RAW_TELEMETRY_FIELDS + IO_TELEMETRY_FIELDS + EKF_POSITION_FIELDS + EKF_SENSOR_FIELDS:
                 row[key] = parsed.get(key, "") if isinstance(parsed, dict) else ""
             # 全部字段存 JSON 列，避免老协议首帧决定表头后丢失新版字段。
             row["row_json"] = _json(parsed)

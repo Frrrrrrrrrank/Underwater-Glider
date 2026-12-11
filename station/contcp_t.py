@@ -14,6 +14,32 @@ from dataclasses import asdict
 from datetime import datetime
 
 try:
+    from .manual_control import (
+        ManualControlSession, build_auto_packet as _shared_build_auto_packet,
+        check_ready as _shared_check_ready, default_auto_packet as _shared_default_auto_packet,
+        update_rudder as _shared_update_rudder, neutral_release_packets,
+    )
+except ImportError:
+    from manual_control import (
+        ManualControlSession, build_auto_packet as _shared_build_auto_packet,
+        check_ready as _shared_check_ready, default_auto_packet as _shared_default_auto_packet,
+        update_rudder as _shared_update_rudder, neutral_release_packets,
+    )
+
+try:
+    from .ekf_telemetry import (
+        EKF_BASE_FIELDS, EKF_ACK_FIELDS, EKF_GPS_FIELDS, EKF_FIELDS,
+        EKF_INT_FIELDS, EKF_STATUS_NAMES, EKF_CSV_HEADER, ekf_parse,
+        format_ekf_position, format_ekf_baro, format_ekf_pressure,
+    )
+except ImportError:
+    from ekf_telemetry import (
+        EKF_BASE_FIELDS, EKF_ACK_FIELDS, EKF_GPS_FIELDS, EKF_FIELDS,
+        EKF_INT_FIELDS, EKF_STATUS_NAMES, EKF_CSV_HEADER, ekf_parse,
+        format_ekf_position, format_ekf_baro, format_ekf_pressure,
+    )
+
+try:
     from .gps_telemetry import (
         UGPS_FIELDS, UGPS_INT_FIELDS, UGPS_CSV_HEADER, ugps_parse, ugps_csv_row,
     )
@@ -26,6 +52,11 @@ try:
     from .raw_telemetry import UGRAW_RENEW_S, ugraw_parse
 except ImportError:
     from raw_telemetry import UGRAW_RENEW_S, ugraw_parse
+
+try:
+    from .io_telemetry import ugio_parse
+except ImportError:
+    from io_telemetry import ugio_parse
 
 try:
     from .monitor_bridge import MonitorBridge
@@ -1045,25 +1076,14 @@ def send_telem_control(conn, enabled):
 
 def send_neutral_and_release(conn):
     """正常退出：锁存全中立，再释放 Ethernet 控制权。"""
+    neutral, release = neutral_release_packets()
     previous_phase = getattr(EXPERIMENT_CONTEXT, 'value', {}).get('phase', '')
     _experiment_context(phase='NEUTRAL')
-    neutral_ok = send_control_packet(
-        conn,
-        0, 0, 0, 0,
-        0, 0, 0, 0,
-        0, 0, 0, 0, 1,
-        latched=True,
-    )
+    neutral_ok = send_control_packet(conn, **neutral, latched=True)
     if neutral_ok:
         time.sleep(0.05)
     _experiment_context(phase='RELEASE')
-    release_ok = send_control_packet(
-        conn,
-        0, 0, 0, 0,
-        0, 0, 0, 0,
-        0, 0, 0, 0, 0,
-        latched=True,
-    )
+    release_ok = send_control_packet(conn, **release, latched=True)
     _experiment_context(phase=previous_phase)
     return neutral_ok and release_ok
 
@@ -1172,87 +1192,18 @@ def _clamp(value, low, high):
 
 
 def _build_default_auto_packet():
-    return {
-        "pitchmotor_enable": 0,
-        "pitchmotor_speed_rpm": 0,
-        "rollmotor_enable": 0,
-        "rollmotor_speed_rpm": 0,
-        "thrustmotor_direction": 0,
-        "thrustmotor_direction2": 0,
-        "thrustmotor1se_speed_rpm": 0,
-        "thrustmotor2se_speed_rpm": 0,
-        "backup_for_thrust": 0,
-        "pump_direction": 0,
-        "pump_on_off": 0,
-        "ask_for_status": 0,
-        "eth_control_flag": 1,
-        "rudder_angle_cdeg": 0,
-    }
+    """保留键盘 AUTO 的旧入口，帧默认值由共享模块维护。"""
+    return _shared_default_auto_packet()
 
 
 def _build_auto_sti_packet(target, config, rudder_angle_cdeg=0):
-    """把推进、pitch/roll 和 PC 积分后的尾舵绝对角填入现有直控协议。"""
-    packet = _build_default_auto_packet()
-    speeds = (target.left_percent, target.right_percent)
-    if not config.motor1_is_left:
-        speeds = speeds[::-1]
-    for speed, direction, speed_key, direction_key in zip(
-            speeds, (config.motor1_forward_dir, config.motor2_forward_dir),
-            ('thrustmotor1se_speed_rpm', 'thrustmotor2se_speed_rpm'),
-            ('thrustmotor_direction', 'thrustmotor_direction2')):
-        if not math.isfinite(speed) or abs(speed) > config.max_percent:
-            raise ValueError('推进目标必须为限幅内的有限百分比')
-        magnitude = min(int(round(abs(speed))), int(config.max_percent))
-        packet[speed_key] = magnitude
-        packet[direction_key] = (direction if speed >= 0 else 1 - direction) if magnitude else 0
-    if (target.pitch_enable not in (0, 1) or
-            target.pitch_rpm not in (-config.pitch_rpm, 0, config.pitch_rpm) or
-            bool(target.pitch_enable) != bool(target.pitch_rpm)):
-        raise ValueError('pitch 目标使能与转速不一致')
-    packet['pitchmotor_enable'] = target.pitch_enable
-    packet['pitchmotor_speed_rpm'] = target.pitch_rpm
-    if (target.roll_enable not in (0, 1) or
-            target.roll_rpm not in (-config.roll_rpm, 0, config.roll_rpm) or
-            bool(target.roll_enable) != bool(target.roll_rpm)):
-        raise ValueError('roll 目标使能与转速不一致')
-    packet['rollmotor_enable'] = target.roll_enable
-    packet['rollmotor_speed_rpm'] = target.roll_rpm
-    if (type(rudder_angle_cdeg) is not int or
-            abs(rudder_angle_cdeg) > round(AUTO_RUDDER_LIMIT_DEG * 100)):
-        raise ValueError('尾舵目标必须为 ±4500 内的整数百分之一度')
-    packet['rudder_angle_cdeg'] = rudder_angle_cdeg
-    return packet
+    """兼容旧调用方；CLI 与网页使用同一份编码规则。"""
+    return _shared_build_auto_packet(target, config, rudder_angle_cdeg)
 
 
 def _update_auto_sti_rudder(state, target, sample, config, dt):
-    """仅在 ACTIVE 调用：速度意图积分为位置，回中后等待三项输入全松。"""
-    old_rate = state['rate_deg_s']
-    center_event = (sample.rudder_center_seq != state['center_seq'] or
-                    (target.rudder_center and not state['center_held']))
-    state['center_seq'] = sample.rudder_center_seq
-    state['center_held'] = target.rudder_center
-    rate = 0.0
-    if center_event or target.rudder_center:
-        # 序号捕获两次主循环之间的 B 短按；持续按住时不重复强制发送。
-        state['angle_deg'] = 0.0
-        state['wait_release'] = True
-    elif state['wait_release']:
-        if (sample.left_trigger <= config.trigger_deadzone and
-                sample.right_trigger <= config.trigger_deadzone):
-            state['wait_release'] = False
-    else:
-        rate = target.rudder_rate_deg_s
-        # 浮点状态避免小输入逐拍取整丢失；直接夹紧积分，端点没有积分积累。
-        state['angle_deg'] = _clamp(
-            state['angle_deg'] + rate * _clamp(dt, 0.0, AUTO_RUDDER_MAX_DT_S),
-            -AUTO_RUDDER_LIMIT_DEG, AUTO_RUDDER_LIMIT_DEG)
-        if ((rate > 0 and state['angle_deg'] >= AUTO_RUDDER_LIMIT_DEG) or
-                (rate < 0 and state['angle_deg'] <= -AUTO_RUDDER_LIMIT_DEG)):
-            rate = 0.0
-    state['rate_deg_s'] = rate
-    # 保持发生在非零舵角，不能用“角度变零”判定扳机松开。
-    force_send = center_event or (old_rate != 0.0 and rate == 0.0)
-    return int(round(state['angle_deg'] * 100)), force_send
+    """兼容旧调用方；尾舵积分只由本次共享控制会话推进。"""
+    return _shared_update_rudder(state, target, sample, config, dt)
 
 
 def _auto_sti_escape_pressed():
@@ -1262,35 +1213,14 @@ def _auto_sti_escape_pressed():
 
 def _check_auto_sti_ready(ctl_status, wrm_status, after_ctl, after_wrm,
                           now, timeout_s):
-    """返回观察条件是否满足及拒绝原因；状态观察不是逐命令执行 ACK。"""
-    for status, generation in ((ctl_status, after_ctl), (wrm_status, after_wrm)):
-        current, row, received_at = status
-        if current <= generation or row is None or received_at is None:
-            return False, ''
-        age = now - received_at
-        if not math.isfinite(age) or age < 0 or age > timeout_s:
-            return False, '板端遥测已过期'
-    ctl, wrm = ctl_status[1], wrm_status[1]
-    if wrm.get('schema') == 3:
-        if wrm.get('calib_state') == 1:
-            return False, '双轴正在校准；请先执行 calibstop，观察结束后重新进入'
-        if wrm.get('calib_state') not in (0, 2, 3, 4):
-            return False, '双轴校准状态未知'
-        if wrm.get('calib_hold') not in (0, 1):
-            return False, '校准后接管状态未知'
-        # 终态保持期间继续发送准备中立，等板端解除保持后再允许非零目标。
-        if wrm['calib_hold'] == 1:
-            return False, ''
-    elif wrm.get('home_state') in (1, 2):
-        return False, '蜗杆正在回零；请先执行 calibstop，观察结束后重新进入'
-    elif wrm.get('home_state') not in (0, 3, 4):
-        return False, '蜗杆回零状态未知'
-    return ctl.get('mode') == 0 and ctl.get('armed') == 0, ''
+    """兼容旧调用方，板端新鲜度与接管条件由共享模块维护。"""
+    return _shared_check_ready(ctl_status, wrm_status, after_ctl, after_wrm,
+                               now, timeout_s)
 
 
 def run_auto_sti_mode(conn, gamepad_service, ctl_store, wrm_store, link_closed,
                       config=None, controller_index=None):
-    """手柄接管：等待回中、观察板端状态、连续直控，所有已接管出口归中释放。"""
+    """控制台适配：采样/打印/发送留在 CLI，接管与积分交给共享状态机。"""
     config = config or GamepadConfig()
     if PID_MODE_ACTIVE.is_set():
         print('[AUTO_STI] 请先退出 PID 模式。')
@@ -1308,19 +1238,10 @@ def run_auto_sti_mode(conn, gamepad_service, ctl_store, wrm_store, link_closed,
         print('[AUTO_STI] 指定手柄未连接。')
         return
     initial = gamepad_service.snapshot(controller_index)
-    exit_seq, loss_seq = initial.exit_seq, initial.loss_seq
-    # 每次进入重建，退出后不复用上次角度、速度或回中抑制状态。
-    rudder = {'angle_deg': 0.0, 'rate_deg_s': 0.0,
-              'center_seq': initial.rudder_center_seq,
-              'center_held': False, 'wait_release': False}
+    session = ManualControlSession(initial, config, now=time.monotonic())
     previous_stream_mask = get_stream_control_mask()
     streams_changed = False
-    control_attempted = False
-    state = 'WAIT_CENTER'
-    after_ctl = after_wrm = 0
-    deadline = next_send = next_report = 0.0
-    last_loop = time.monotonic()
-    last_packet = None
+    next_report = 0.0
     reason = '控制循环结束'
     previous_context = dict(getattr(EXPERIMENT_CONTEXT, 'value', {}))
     EXPERIMENT_CONTEXT.value = {}
@@ -1336,104 +1257,60 @@ def run_auto_sti_mode(conn, gamepad_service, ctl_store, wrm_store, link_closed,
           '松开或双按保持，B直接回中，再次偏转前须松开B和两扳机。')
     try:
         while running and not link_closed.is_set():
+            # 全部快照先复制，再取时刻，避免把采样线程刚发布的数据判为未来。
             sample = gamepad_service.snapshot(controller_index)
-            # 先复制快照再取时刻，避免后台刚发布的数据比旧 now 晚而被误判。
+            ctl_status = ctl_store.snapshot_with_time()
+            wrm_status = wrm_store.snapshot_with_time()
             now = time.monotonic()
-            if _auto_sti_escape_pressed() or sample.button_x or sample.exit_seq != exit_seq:
-                reason = 'X/ESC 退出'
+            previous_phase = session.phase
+            decision = session.step(
+                sample, ctl_status, wrm_status, now=now,
+                service_alive=gamepad_service.is_alive(),
+                link_active=not link_closed.is_set(),
+                exit_requested=_auto_sti_escape_pressed())
+            if decision.finished:
+                reason = decision.reason
                 break
-            if (not gamepad_service.is_alive() or not sample.connected or
-                    sample.index != controller_index or sample.loss_seq != loss_seq):
-                reason = '手柄断开、采集失败或连接曾中断；重新进入才能接管'
-                break
-            age = now - sample.sample_time
-            if not math.isfinite(age) or age < 0 or age > config.input_timeout_s:
-                reason = '手柄输入样本过期'
-                break
-            if state != 'WAIT_CENTER' and now - last_loop > config.input_timeout_s:
-                reason = '控制循环发生长时间停顿'
-                break
-            dt = now - last_loop
-            last_loop = now
-            # 每拍重算输入意图；尾舵位置由本次会话单独保存。
-            target = map_gamepad_to_target(sample, config)
-            centered = is_gamepad_neutral(sample, config)
-            if state == 'WAIT_CENTER':
-                if not centered:
-                    time.sleep(config.poll_period_s)
-                    continue
-                after_ctl = ctl_store.snapshot()[0]
-                after_wrm = wrm_store.snapshot()[0]
+            if decision.subscribe:
                 streams_changed = True
                 if not send_stream_control(
                         conn, previous_stream_mask | STREAM_CTL | STREAM_WRM,
                         'AUTO_STI 状态订阅'):
                     reason = '无法订阅板端状态'
+                    session.stop(reason)
                     break
-                state = 'PREPARING'
-                _experiment_mode(state)
-                deadline = now + config.prepare_timeout_s
-                next_send = now
-                print('[AUTO_STI] 准备接管：发送中立，等待新 PID OFF、校准非运行及保持解除状态。')
-            if state in ('PREPARING', 'ACTIVE'):
-                ctl_status = ctl_store.snapshot_with_time()
-                wrm_status = wrm_store.snapshot_with_time()
-                now = time.monotonic()
-                ready, rejection = _check_auto_sti_ready(
-                    ctl_status, wrm_status,
-                    after_ctl, after_wrm, now, config.telemetry_timeout_s)
-                if rejection:
-                    reason = rejection
-                    break
-                if state == 'ACTIVE' and not ready:
-                    reason = '板端 PID 状态不再满足直控条件'
-                    break
-                if state == 'PREPARING':
-                    if ready and centered and control_attempted:
-                        state = 'ACTIVE'
-                        dt = 0.0
-                        rudder['center_seq'] = sample.rudder_center_seq
-                        _experiment_mode(state)
-                        next_send = now
-                        print('[AUTO_STI] 已观察到进入条件满足，开始发送手柄目标（非执行 ACK）。')
-                    elif now >= deadline:
-                        reason = '准备超时；未观察到所需状态或手柄未回中'
-                        break
-            rudder_angle_cdeg, rudder_force_send = 0, False
-            if state == 'ACTIVE':
-                rudder_angle_cdeg, rudder_force_send = _update_auto_sti_rudder(
-                    rudder, target, sample, config, dt)
-            packet = _build_auto_sti_packet(
-                target if state == 'ACTIVE' else ControlTarget(), config, rudder_angle_cdeg)
-            # 回中和松键的停止不等待下一次常规心跳；普通运动最多按10Hz发送。
-            force_stop = last_packet is not None and any(
-                last_packet[key] != 0 and packet[key] == 0 for key in (
-                    'thrustmotor1se_speed_rpm', 'thrustmotor2se_speed_rpm',
-                    'pitchmotor_enable', 'rollmotor_enable'))
-            if force_stop or rudder_force_send or now >= next_send:
+            if decision.phase != previous_phase:
+                _experiment_mode(decision.phase)
+                if decision.phase == 'PREPARING':
+                    print('[AUTO_STI] 准备接管：发送中立，等待新 PID OFF、校准非运行及保持解除状态。')
+                elif decision.phase == 'ACTIVE':
+                    print('[AUTO_STI] 已观察到进入条件满足，开始发送手柄目标（非执行 ACK）。')
+            packet = decision.packet
+            if packet is not None:
                 if (link_closed.is_set() or
                         time.monotonic() - sample.sample_time > config.input_timeout_s):
                     reason = '发送前连接失效或本轮输入已过期'
+                    session.stop(reason)
                     break
-                # sendall 报错也可能已经发送部分字节，因此发送前就标记需要清理。
-                control_attempted = True
+                session.begin_send()
                 _experiment_context(input=dict(
-                    asdict(sample), rudder_rate_deg_s=rudder['rate_deg_s'],
-                    rudder_wait_release=rudder['wait_release']))
-                if not send_auto_control_packet(conn, packet, label='AUTO_STI'):
-                    reason = '发送失败'
+                    asdict(sample), rudder_rate_deg_s=session.rudder['rate_deg_s'],
+                    rudder_wait_release=session.rudder['wait_release']))
+                success = send_auto_control_packet(conn, packet, label='AUTO_STI')
+                session.complete_send(success, now=now)
+                if not success:
+                    reason = session.reason
                     break
-                last_packet = packet
-                next_send = now + config.send_period_s
                 if now >= next_report:
-                    print(f'[AUTO_STI {state}] 输入前后={sample.forward:+.2f} '
+                    target = session.target
+                    print(f'[AUTO_STI {session.phase}] 输入前后={sample.forward:+.2f} '
                           f'左右={sample.left_x:+.2f}；目标左={target.left_percent:+.0f}% '
                           f'右={target.right_percent:+.0f}% pitch={packet["pitchmotor_speed_rpm"]:+d}RPM '
                           f'roll={packet["rollmotor_speed_rpm"]:+d}RPM；'
                           f'LT/RT={sample.left_trigger:.2f}/{sample.right_trigger:.2f} '
-                          f'尾舵目标={rudder_angle_cdeg / 100:+.2f}° '
-                          f'变化速度={rudder["rate_deg_s"]:+.1f}°/s'
-                          + ('（准备阶段实际发送中立）' if state != 'ACTIVE' else ''))
+                          f'尾舵目标={packet["rudder_angle_cdeg"] / 100:+.2f}° '
+                          f'变化速度={session.rudder["rate_deg_s"]:+.1f}°/s'
+                          + ('（准备阶段实际发送中立）' if session.phase != 'ACTIVE' else ''))
                     next_report = now + 1.0
             time.sleep(config.poll_period_s)
         if link_closed.is_set():
@@ -1443,9 +1320,10 @@ def run_auto_sti_mode(conn, gamepad_service, ctl_store, wrm_store, link_closed,
     except (OSError, ValueError, RuntimeError) as exc:
         reason = f'输入或控制异常：{exc}'
     finally:
+        session.stop(reason)
         print(f'[AUTO_STI] {reason}')
         _experiment_mode('EXIT', reason=reason)
-        if control_attempted:
+        if session.control_attempted:
             if send_neutral_and_release(conn):
                 print('[AUTO_STI] 已发送中立和释放，后续可能由 SBUS 接管；非全局急停。')
             else:
@@ -1740,32 +1618,7 @@ def run_auto_mode(conn):
             print("[AUTO] 回中/释放命令未完整发出；等待板端通信超时保护。")
 
 
-#  EKF 遥测($UGEKF)解析 + CSV 记录 
-# 字段顺序必须与板端 EthernetUartDriver_SendEkfTelemetry() 完全一致。
-EKF_BASE_FIELDS = [
-    "seq", "t_ms", "status", "fl",
-    "roll_deg", "pitch_deg", "yaw_deg",
-    "pN", "pE", "depth",
-    "vN", "vE", "vD",
-    "bgx", "bgy", "bgz",
-    "bax", "bay", "baz",
-    "Ppos", "Pvel", "Patt",
-    "nisD", "accD", "rejD", "dstreak", "dreset",
-    "dmeas", "dt", "imuhz", "tlast",
-]
-EKF_ACK_FIELDS = ["cal_crc", "cal_valid"]
-EKF_FIELDS = EKF_BASE_FIELDS + EKF_ACK_FIELDS
-EKF_INT_FIELDS = {
-    "seq", "t_ms", "status", "fl", "accD", "rejD", "dstreak", "dreset",
-    "cal_crc", "cal_valid",
-}
-EKF_STATUS_NAMES = {0: "UNINIT", 1: "WAIT_BOOT_DELAY", 2: "WAIT_STILL",
-                    3: "ALIGNING", 4: "RUNNING", 5: "FAULT"}
-# CSV 表头：墙钟时间 + fl 展开成 5 个布尔列 + 其余数值字段
-EKF_CSV_HEADER = (["host_iso"]
-                  + ["seq", "t_ms", "status", "status_name",
-                     "healthy", "valid", "still", "finite", "aligned"]
-                  + EKF_FIELDS[4:])
+# EKF 字段与解析在 ekf_telemetry 中共享，旧模块导出名保持可用。
 
 # PID 控制遥测；顺序必须与板端 EthernetUartDriver_SendControlTelemetry 一致。
 UGCTL_FIELDS = [
@@ -1948,30 +1801,6 @@ def ekf_checksum_ok(line):
         return False
 
 
-def ekf_parse(line):
-    """解析旧 31 字段或带磁标定 ACK 的新 33 字段 $UGEKF。"""
-    star = line.rfind("*")
-    parts = line[1:star].split(",")
-    if not parts or parts[0] != "UGEKF":
-        return None
-    values = parts[1:]
-    if len(values) == len(EKF_BASE_FIELDS):
-        frame_fields = EKF_BASE_FIELDS
-    elif len(values) == len(EKF_FIELDS):
-        frame_fields = EKF_FIELDS
-    else:
-        return None
-    row = {}
-    try:
-        for name, raw in zip(frame_fields, values):
-            row[name] = int(raw) if name in EKF_INT_FIELDS else float(raw)
-    except ValueError:
-        return None
-    for name in EKF_ACK_FIELDS:
-        row.setdefault(name, None)
-    return row
-
-
 def ugctl_parse(line):
     """严格解析 schema v2 的 43 字段 $UGCTL。"""
     if not ekf_checksum_ok(line):
@@ -2051,7 +1880,7 @@ def ekf_csv_row(row):
            row["seq"], row["t_ms"], row["status"],
            EKF_STATUS_NAMES.get(row["status"], "?"),
            (fl >> 0) & 1, (fl >> 1) & 1, (fl >> 2) & 1, (fl >> 3) & 1, (fl >> 4) & 1]
-    out.extend(row[name] for name in EKF_FIELDS[4:])
+    out.extend("" if row.get(name) is None else row[name] for name in EKF_FIELDS[4:])
     return out
 
 
@@ -2840,6 +2669,7 @@ def _receive_thread_body(conn, ctl_store=None, wrm_store=None, battery_monitor=N
         topic, row = None, None
         for prefix, name, parser in (
             ('$UGRAW', 'ugraw', ugraw_parse),
+            ('$UGIO', 'ugio', ugio_parse),
             ('$UGPS', 'ugps', ugps_parse),
             ('$UGRDS', 'ugrds', ugrds_parse), ('$UGBAT', 'ugbat', ugbat_parse),
             ('$UGWRM', 'ugwrm', ugwrm_parse), ('$UGCTL', 'ugctl', ugctl_parse),
@@ -2848,7 +2678,7 @@ def _receive_thread_body(conn, ctl_store=None, wrm_store=None, battery_monitor=N
             if line.startswith(prefix):
                 topic = name
                 if name != 'ugekf' or ekf_checksum_ok(line):
-                    row = parser(raw_line if name in ('ugraw', 'ugps', 'ugrds', 'ugbat') else line)
+                    row = parser(raw_line if name in ('ugraw', 'ugio', 'ugps', 'ugrds', 'ugbat') else line)
                 break
         _experiment_record({
             'kind': 'rx', 't_ns': received_ns, 'host_iso': received_iso,
@@ -2856,6 +2686,10 @@ def _receive_thread_body(conn, ctl_store=None, wrm_store=None, battery_monitor=N
             'topic': topic, 'row': row, 'raw': raw_line, 'complete': True,
         })
         if not line:
+            return
+
+        if topic == 'ugio':
+            # 复用唯一接收线程，诊断随实验会话落盘，避免持续刷屏。
             return
 
         if topic == 'ugraw':
@@ -2939,8 +2773,7 @@ def _receive_thread_body(conn, ctl_store=None, wrm_store=None, battery_monitor=N
             ctl_store.publish(row)
             return
 
-        # EKF 遥测行：始终落 CSV；仅在 状态/健康/就绪 变化时打印，平时静默
-        #     （另留 30s 心跳确认链路存活；想完全静默把 HB 设成很大，如 1e9）
+        # EKF 遥测始终落 CSV，状态变化时立即打印，平时每 2 秒刷新。
         if line.startswith("$UGEKF"):
             if not ekf_checksum_ok(line):
                 ekf_stat["bad"] += 1
@@ -2954,18 +2787,23 @@ def _receive_thread_body(conn, ctl_store=None, wrm_store=None, battery_monitor=N
                 ekf_csv.flush()
             ekf_stat["ok"] += 1
             fl = row["fl"]
-            key = (row["status"], (fl >> 0) & 1, (fl >> 1) & 1)  # (status, healthy, valid)
+            key = (row["status"], fl & 3, row["pressure_status"], row["pressure_zero_valid"],
+                   row["pressure_driver_error"])
             now = time.time()
             HB = 2.0  # 心跳间隔(秒)
             if key != ekf_stat["last_key"] or (now - ekf_stat["last_print"] >= HB):
                 ekf_stat["last_key"] = key
                 ekf_stat["last_print"] = now
                 print("\n[EKF] %s hlth=%d vld=%d roll=%.1f pitch=%.1f yaw=%.1f "
-                      "depth=%.3f vD=%.3f ok=%d bad=%d"
+                      "depth=%.3f vD=%.3f ok=%d bad=%d %s %s"
                       % (EKF_STATUS_NAMES.get(row["status"], "?"),
                          (fl >> 0) & 1, (fl >> 1) & 1,
                          row["roll_deg"], row["pitch_deg"], row["yaw_deg"],
-                         row["depth"], row["vD"], ekf_stat["ok"], ekf_stat["bad"]))
+                         row["depth"], row["vD"], ekf_stat["ok"], ekf_stat["bad"],
+                         format_ekf_position(row), format_ekf_baro(row)))
+                pressure_text = format_ekf_pressure(row)
+                if pressure_text:
+                    print(f"[EKF] {pressure_text}")
             return
 
         # 磁标定采集属于 station/tools/mag_logger.py。新固件默认不会发；
@@ -3028,6 +2866,7 @@ def _receive_thread_body(conn, ctl_store=None, wrm_store=None, battery_monitor=N
             if len(line_buffer) > 65536:
                 _experiment_record({'kind': 'rx', 't_ns': received_ns, 'host_iso': received_iso,
                                     'batch_id': batch_id, 'topic': ('ugraw' if line_buffer.startswith('$UGRAW') else
+                                              'ugio' if line_buffer.startswith('$UGIO') else
                                               'ugps' if line_buffer.startswith('$UGPS') else
                                               'ugrds' if line_buffer.startswith('$UGRDS') else None), 'row': None,
                                     'raw': line_buffer, 'complete': False, 'error': 'line_too_long'})
@@ -3047,6 +2886,7 @@ def _receive_thread_body(conn, ctl_store=None, wrm_store=None, battery_monitor=N
     if line_buffer:
         _experiment_record({'kind': 'rx', 't_ns': received_ns, 'host_iso': received_iso,
                             'batch_id': batch_id, 'topic': ('ugraw' if line_buffer.startswith('$UGRAW') else
+                                              'ugio' if line_buffer.startswith('$UGIO') else
                                               'ugps' if line_buffer.startswith('$UGPS') else
                                               'ugrds' if line_buffer.startswith('$UGRDS') else None), 'row': None,
                             'raw': line_buffer, 'complete': False, 'error': 'truncated_on_disconnect'})

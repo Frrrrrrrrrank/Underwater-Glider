@@ -11,6 +11,9 @@ extern osThreadId_t ekfTaskHandle;
 //暴露给OZone调试用，分别为EKF task loop计数器，栈水位，原始mag数据
 volatile uint32_t g_ekf_task_loop_count = 0;
 volatile uint32_t g_ekf_stack_high_water_words = 0;
+volatile uint32_t g_ekf_step_last_ms = 0;
+volatile uint32_t g_ekf_step_max_ms = 0;
+volatile uint32_t g_ekf_yield_count = 0;
 volatile float    g_ekf_mag_raw[3] = {0.0f, 0.0f, 0.0f};
 volatile float    g_ekf_imu_hz = 0.0f;   //实测 IMU 真实新帧率(Hz)，每秒刷新一次
 
@@ -63,13 +66,29 @@ void StartEkfTask(void *argument)
   /* 完整 EKF 初始化会构造较大的矩阵，必须使用本任务的 16KB 栈，
    * 不能放在调度器启动前仅 1KB 的 MSP 上。初始化结束后 bridge 才接受参数提交。 */
   EkfBridge_Init();
+  const uint32_t tick_hz = osKernelGetTickFreq();
+  uint32_t last_stack_check = osKernelGetTickCount() - tick_hz;
 
   for (;;) {
     /* 事件触发，以及心跳包兜底，即使无 IMU 帧也周期性输入压力 / 刷新快照 / 更新栈水位 */
     (void)osThreadFlagsWait(EKF_FLAG_IMU | EKF_FLAG_GNSS, osFlagsWaitAny, EKF_TASK_FALLBACK_MS);
 
     g_ekf_task_loop_count++;
+    const uint32_t step_start = osKernelGetTickCount();
     EkfBridge_Step();
-    g_ekf_stack_high_water_words = (uint32_t)uxTaskGetStackHighWaterMark(NULL);
+    const uint32_t step_end = osKernelGetTickCount();
+    g_ekf_step_last_ms = (uint32_t)((uint64_t)(step_end - step_start) * 1000ULL / tick_hz);
+    if (g_ekf_step_last_ms > g_ekf_step_max_ms) {
+      g_ekf_step_max_ms = g_ekf_step_last_ms;
+    }
+    /* 栈水位是历史最小剩余值，每秒扫描一次即可保留短时的深栈使用证据。 */
+    if ((uint32_t)(step_end - last_stack_check) >= tick_hz) {
+      g_ekf_stack_high_water_words = (uint32_t)uxTaskGetStackHighWaterMark(NULL);
+      last_stack_check = step_end;
+    }
+    /* 计算期间可能已有下一帧事件，FlagsWait 会立即返回。
+     * 每轮显式阻塞，让 UART7 收发、电池等低优先级任务有运行机会。 */
+    (void)osDelay(EKF_TASK_RELEASE_TICKS);
+    g_ekf_yield_count++;
   }
 }

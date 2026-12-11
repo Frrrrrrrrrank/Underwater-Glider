@@ -86,7 +86,8 @@ class MonitorBridgeStateTests(unittest.TestCase):
                "target_latitude_deg_e7": 220000000, "target_longitude_deg_e7": -1140000000}
         self.assertTrue(self.bridge.publish("ugrds", row))
         sample = self.sample("ugrds")
-        self.assertEqual(sample["invalid_fields"]["local_latitude_deg_e7"], "local_fix_unavailable")
+        self.assertEqual(sample["invalid_fields"]["local_latitude_deg_e7"], "rdss_no_cached_fix")
+        self.assertEqual(sample["data"]["local_latitude_deg_e7"], 2147483647)
         self.assertNotIn("target_latitude_deg_e7", sample["invalid_fields"])
         self.clock.now += 1.9
         self.assertTrue(self.sample("ugrds")["fresh"])
@@ -163,12 +164,19 @@ class MonitorBridgeStateTests(unittest.TestCase):
         }
         self.bridge.publish("ugwrm", base)
         invalid = self.sample("ugwrm")["invalid_fields"]
-        self.assertEqual(invalid["stroke_percent"], "worm_reference_unavailable")
+        self.assertEqual(invalid["stroke_percent"], "worm_reference_invalid")
         self.assertNotIn("roll_percent", invalid)
         for reference in (1, 2):
             with self.subTest(reference=reference):
                 self.bridge.publish("ugwrm", dict(base, seq=reference + 1, ref_kind=reference))
-                self.assertNotIn("stroke_percent", self.sample("ugwrm")["invalid_fields"])
+                sample = self.sample("ugwrm")
+                # 观测范围保留原值，但不能作为已校准行程；两轴有效性仍独立。
+                self.assertEqual(sample["data"]["stroke_percent"], 25.0)
+                self.assertNotIn("roll_percent", sample["invalid_fields"])
+                if reference == 1:
+                    self.assertEqual(sample["invalid_fields"]["stroke_percent"], "worm_not_calibrated")
+                else:
+                    self.assertNotIn("stroke_percent", sample["invalid_fields"])
         self.bridge.publish("ugwrm", dict(base, seq=4, ref_kind=2, data_fresh=0))
         invalid = self.sample("ugwrm")["invalid_fields"]
         self.assertIn("stroke_percent", invalid)
@@ -192,7 +200,7 @@ class MonitorBridgeStateTests(unittest.TestCase):
 
     def test_battery_sample_quality_is_separate_from_telemetry_freshness(self):
         base = {"seq": 1, "t_ms": 10, "battery_mv": 26000, "filtered_mv": 25900,
-                "valid": 1, "sample_age_ms": 500}
+                "valid": 1, "state": 1, "sample_age_ms": 500}
         self.bridge.publish("ugbat", base)
         self.assertNotIn("filtered_mv", self.sample("ugbat")["invalid_fields"])
         self.bridge.publish("ugbat", dict(base, seq=2, sample_age_ms=501))
@@ -201,6 +209,10 @@ class MonitorBridgeStateTests(unittest.TestCase):
         self.assertEqual(sample["invalid_fields"]["filtered_mv"], "battery_sample_stale")
         self.bridge.publish("ugbat", dict(base, seq=3, valid=0))
         self.assertEqual(self.sample("ugbat")["invalid_fields"]["filtered_mv"], "battery_invalid")
+        without_state = dict(base, seq=4)
+        without_state.pop("state")
+        self.bridge.publish("ugbat", without_state)
+        self.assertEqual(self.sample("ugbat")["invalid_fields"]["filtered_mv"], "battery_validity_not_reported")
 
     def test_nonfinite_values_are_json_null_with_reason(self):
         self.bridge.publish("ugekf", {

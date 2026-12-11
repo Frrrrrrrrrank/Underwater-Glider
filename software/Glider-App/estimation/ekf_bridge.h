@@ -60,9 +60,25 @@ extern volatile uint32_t g_ekf_imu_drop_count;   /* 输入缓存被覆盖丢弃�
 extern volatile uint32_t g_ekf_pressure_push_count;
 extern volatile uint32_t g_ekf_mag_push_count;   /* 已 push 的校正 mag 帧数 */
 extern volatile float    g_ekf_depth_meas;       /* 零偏修正后的深度测量(m) */
-extern volatile float    g_ekf_pressure_zero_bar;/* 本次上电静态平均零偏(bar) */
+extern volatile float    g_ekf_pressure_zero_bar;/* 水面静态平均参考压力(bar)，绝压含当地大气压 */
 extern volatile uint32_t g_ekf_pressure_zero_sample_count;
 extern volatile uint8_t  g_ekf_pressure_zero_valid;
+/* 在空气/水面静置后写1，显式重采压力零点；EKF任务消费后清0。
+ * 只重置压力参考，不重置姿态、GPS原点或水平状态。 */
+extern volatile uint8_t  g_ekf_pressure_zero_request;
+typedef enum {
+  EKF_PRESSURE_WAIT_SENSOR = 0,
+  EKF_PRESSURE_WAIT_ALIGNMENT = 1,
+  EKF_PRESSURE_COLLECT_ZERO = 2,
+  EKF_PRESSURE_READY = 3,
+  EKF_PRESSURE_STALE = 4,
+  EKF_PRESSURE_WAIT_IMU = 5,
+  EKF_PRESSURE_INVALID = 6,
+  EKF_PRESSURE_ZERO_REQUIRED = 7
+} EkfPressureStatus;
+extern volatile uint8_t  g_ekf_pressure_status;
+extern volatile uint32_t g_ekf_pressure_sample_age_ms;
+extern volatile uint32_t g_ekf_pressure_stale_count;
 extern volatile float    g_ekf_mag_cal[3];       /* 校正后 mag(模块系,uT)；转动时 |·| 应≈常数 */
 extern volatile uint32_t g_ekf_mag_cal_crc;      /* 当前已生效参数表 CRC32，遥测 ACK */
 extern volatile uint8_t  g_ekf_mag_cal_valid;    /* 1=已成功提交；0 时不 push mag */
