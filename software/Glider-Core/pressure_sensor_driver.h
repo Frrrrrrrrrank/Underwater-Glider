@@ -1,8 +1,9 @@
 #ifndef PRESSURE_SENSOR_DRIVER_H
 #define PRESSURE_SENSOR_DRIVER_H
 
-/* Select the sensor here; all I2C variants use the existing hi2c2.
- * Init keeps its UART argument for source compatibility; I2C variants ignore it. */
+/* 在此选择实装型号；两种 I2C 驱动复用 hi2c2。
+ * Init 保留旧 UART 参数以兼容 main.c，I2C 模式不启用 USART1 接收。
+ * 也可通过编译选项 -DPRESSURE_SENSOR_TYPE=... 选择保留的旧驱动。 */
 #define PRESSURE_SENSOR_TYPE_MODBUS_RS485  1U
 #define PRESSURE_SENSOR_TYPE_KELLER_I2C    2U
 #define PRESSURE_SENSOR_TYPE_MS5837_30BA   3U
@@ -16,31 +17,31 @@
 #error "Unsupported PRESSURE_SENSOR_TYPE"
 #endif
 
-/* Retained Keller D-Line configuration from ver1.1. */
+/* 保留原 ver1.1 的 Keller D-Line 配置。 */
 #define PRESSURE_SENSOR_KELLER_I2C_ADDRESS 0x40U
 #define PRESSURE_SENSOR_KELLER_SCAN_ADDRESS 0U
 #define PRESSURE_SENSOR_KELLER_PRESSURE_MIN_BAR 0.0f
 #define PRESSURE_SENSOR_KELLER_PRESSURE_MAX_BAR 3.0f
 
-/* MS5837-30BA only (NOT the 02BA): fixed 7-bit address, shifted in HAL calls.
- * OSR 8192: datasheet maximum conversion time 18.08 ms, rounded up to 20 ms.
- * Poll every 100 ms yields one pressure/temperature pair about every 200 ms.
- * pressure_bar is ABSOLUTE pressure, about 1 bar in air. Depth zeroing is
- * performed by the existing EKF bridge; no atmospheric offset is subtracted here.
- * PB10=SCL, PB11=SDA; sensor power and bus pull-ups must use 3.3 V. */
+/* 仅适用于 MS5837-30BA，不能直接用于 02BA 或 MS5803。
+ * 这里保存 7 位地址，调用 HAL 时左移一位。OSR8192 转换等待取 20ms；
+ * 当前任务每 100ms Poll，一对压力/温度约 200ms，转换期间不忙等。
+ * pressure_bar 为绝对压力，空气中约 1bar；此处不减大气压，水面零点由
+ * EKF 桥处理。PB10=SCL、PB11=SDA；供电与总线上拉均使用 3.3V。 */
 #define PRESSURE_SENSOR_MS5837_I2C_ADDRESS 0x76U
 #define PRESSURE_SENSOR_MS5837_CONVERSION_MS 20U
 #define PRESSURE_SENSOR_MS5837_I2C_TIMEOUT_MS 3U
 #define PRESSURE_SENSOR_MS5837_RETRY_MS 1000U
 #define PRESSURE_SENSOR_MS5837_STALE_MS 1000U
 
-/* MS5837 last_error codes; driver_state uses the states below. */
+/* MS5837 的 last_error 错误码与 driver_state 状态码。 */
 #define PRESSURE_SENSOR_MS5837_ERROR_I2C 30U
 #define PRESSURE_SENSOR_MS5837_ERROR_PROM_CRC 31U
 #define PRESSURE_SENSOR_MS5837_ERROR_PROM_DATA 32U
 #define PRESSURE_SENSOR_MS5837_ERROR_ADC 33U
 #define PRESSURE_SENSOR_MS5837_ERROR_RANGE 34U
 #define PRESSURE_SENSOR_MS5837_ERROR_STALE 35U
+#define PRESSURE_SENSOR_MS5837_ERROR_I2C_REINIT 36U
 #define PRESSURE_SENSOR_MS5837_STATE_RESET 0U
 #define PRESSURE_SENSOR_MS5837_STATE_RESET_WAIT 1U
 #define PRESSURE_SENSOR_MS5837_STATE_PROM 2U
@@ -130,6 +131,7 @@ typedef struct
 {
   PressureSensorDiag diag;
   PressureSensorReadout readout;
+  uint32_t i2c_reinit_count; /* 30BA 外设重初始化尝试次数，供 Ozone 观察。 */
 } PressureSensorState;
 
 extern volatile PressureSensorState g_pressure_sensor_state;

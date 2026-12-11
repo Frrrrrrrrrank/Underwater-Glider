@@ -1006,10 +1006,10 @@ void PressureSensorDriver_ClearRxBuffer(void)
 #include "FreeRTOS.h"
 #include "task.h"
 
-/* TE MS5837-30BA datasheet Rev C6 (02/2025), commands and compensation:
+/* MS5837-30BA 命令与补偿公式来自 TE 数据手册 Rev C6（02/2025）：
  * https://www.mouser.com/datasheet/2/418/10/ENG_DS_MS5837_30BA_C6-1955841.pdf
- * Keep 64-bit signed intermediates: D1*SENS exceeds 32 bits.
- * No HAL_Delay or conversion spin waits; only short bounded I2C transfers. */
+ * D1*SENS 超过 32 位，必须保留有符号 64 位中间量。
+ * 转换等待由状态机处理，不调用 HAL_Delay；I2C 传输超时上限为 3ms。 */
 #define MS5837_RESET 0x1EU
 #define MS5837_PROM_BASE 0xA0U
 #define MS5837_D1_OSR8192 0x4AU
@@ -1035,13 +1035,34 @@ static void PressureSensorDriver_MsState(uint32_t state)
 
 static void PressureSensorDriver_MsFail(uint32_t error)
 {
-  g_pressure_sensor_diag.last_error = error;
   g_pressure_sensor_diag.initialized = 0U;
   g_pressure_sensor_diag.scaling_valid = 0U;
   g_pressure_sensor_diag.response_waiting = 0U;
+  /* 失效标志与错误码一起发布，供高优先级桥接任务读同一版诊断。 */
+  taskENTER_CRITICAL();
+  g_pressure_sensor_diag.last_error = error;
   g_pressure_sensor_readout.pressure_valid = 0U;
   g_pressure_sensor_readout.temperature_valid = 0U;
+  taskEXIT_CRITICAL();
   PressureSensorDriver_MsState(PRESSURE_SENSOR_MS5837_STATE_RETRY);
+}
+
+static HAL_StatusTypeDef PressureSensorDriver_MsReinitI2c(void)
+{
+  /* 仅压力任务使用 I2C2。在事务返回后重置外设，HAL/MSP 恢复引脚与时序。 */
+  g_pressure_sensor_state.i2c_reinit_count++;
+  HAL_StatusTypeDef status = HAL_I2C_DeInit(&hi2c2);
+  if (status != HAL_OK) return status;
+
+  __HAL_RCC_I2C2_FORCE_RESET();
+  __HAL_RCC_I2C2_RELEASE_RESET();
+  status = HAL_I2C_Init(&hi2c2);
+  if (status != HAL_OK) return status;
+
+  /* 与 MX_I2C2_Init 使用相同的滤波设置。 */
+  status = HAL_I2CEx_ConfigAnalogFilter(&hi2c2, I2C_ANALOGFILTER_ENABLE);
+  if (status != HAL_OK) return status;
+  return HAL_I2CEx_ConfigDigitalFilter(&hi2c2, 0U);
 }
 
 static HAL_StatusTypeDef PressureSensorDriver_MsTransfer(uint8_t *data, uint16_t len,
@@ -1050,8 +1071,8 @@ static HAL_StatusTypeDef PressureSensorDriver_MsTransfer(uint8_t *data, uint16_t
   HAL_StatusTypeDef status;
   const uint16_t address = (uint16_t)(PRESSURE_SENSOR_MS5837_I2C_ADDRESS << 1U);
 
-  /* Avoid the H7 HAL's separate 25 ms BUSY wait on a stuck bus. No bus reset
-   * here: a future second I2C2 client must not have its transaction aborted. */
+  /* 先检查总线，避免 H7 HAL 在 BUSY 分支额外等待 25ms。
+   * 失败后的外设恢复统一交给重试状态。 */
   if (HAL_I2C_GetState(&hi2c2) != HAL_I2C_STATE_READY ||
       __HAL_I2C_GET_FLAG(&hi2c2, I2C_FLAG_BUSY) != RESET)
   {
@@ -1171,10 +1192,10 @@ static uint8_t PressureSensorDriver_MsCompensate(uint32_t d1, uint32_t d2,
   }
   temp -= ti;
   p = ((int64_t)d1 * (sens - sensi) / 2097152 - (off - offi)) / 8192;
-  /* Datasheet P is in 0.1 mbar; 10000 such units = 1 bar. */
+  /* 手册 P 的单位是 0.1mbar，除以 10000 后统一为 bar。 */
   *pressure = (float)p / 10000.0f;
   *temperature = (float)temp / 100.0f;
-  /* Reject impossible outputs instead of clamping them into valid samples. */
+  /* 超量程结果必须失效，不能截断成看似正常的有效样本。 */
   return (p >= 0 && p <= 300000 && temp >= -2000 && temp <= 8500) ? 1U : 0U;
 }
 
@@ -1191,7 +1212,7 @@ static uint8_t PressureSensorDriver_MsStartD1(void)
 
 void PressureSensorDriver_Init(UART_HandleTypeDef *huart)
 {
-  (void)huart; /* Preserve main.c call site; do not arm USART1 in I2C mode. */
+  (void)huart; /* 保留 main.c 调用接口，I2C 模式不启动 USART1 接收。 */
   (void)memset((void *)&g_pressure_sensor_state, 0, sizeof(g_pressure_sensor_state));
   (void)memset(s_ms_prom, 0, sizeof(s_ms_prom));
   s_ms_prom_index = 0U;
@@ -1208,8 +1229,8 @@ void PressureSensorDriver_Poll(uint32_t now_ms)
 {
   uint32_t now;
   uint8_t data[2];
-  /* The caller's cached tick may predate this task's last I2C operation.
-   * Use the HAL clock consistently, including wrap-safe elapsed checks. */
+  /* 调用者缓存的 tick 可能早于本任务上次 I2C 操作，统一读取 HAL 时钟；
+   * 用无符号差值判断经过时间，跨 tick 回绕仍可正常等待/超时。 */
   (void)now_ms;
   if (s_ms_started == 0U) return;
   now = HAL_GetTick();
@@ -1224,6 +1245,18 @@ void PressureSensorDriver_Poll(uint32_t now_ms)
   {
     case PRESSURE_SENSOR_MS5837_STATE_RETRY:
       if ((uint32_t)(now - s_ms_state_tick) < PRESSURE_SENSOR_MS5837_RETRY_MS) return;
+      if (g_pressure_sensor_diag.last_error == PRESSURE_SENSOR_MS5837_ERROR_I2C ||
+          g_pressure_sensor_diag.last_error == PRESSURE_SENSOR_MS5837_ERROR_I2C_REINIT)
+      {
+        HAL_StatusTypeDef status = PressureSensorDriver_MsReinitI2c();
+        if (status != HAL_OK)
+        {
+          g_pressure_sensor_diag.last_hal_status = (uint32_t)status;
+          g_pressure_sensor_diag.i2c_error_code = HAL_I2C_GetError(&hi2c2);
+          PressureSensorDriver_MsFail(PRESSURE_SENSOR_MS5837_ERROR_I2C_REINIT);
+          return;
+        }
+      }
       PressureSensorDriver_MsState(PRESSURE_SENSOR_MS5837_STATE_RESET);
       /* fall through */
     case PRESSURE_SENSOR_MS5837_STATE_RESET:
@@ -1307,7 +1340,7 @@ void PressureSensorDriver_Poll(uint32_t now_ms)
         return;
       }
       sample_tick = HAL_GetTick();
-      /* Publish a complete sample atomically to the higher-priority EKF reader. */
+      /* EKF 任务优先级更高，数值/采样时刻/序号/有效位必须一起发布。 */
       taskENTER_CRITICAL();
       g_pressure_sensor_readout.pressure_bar = pressure;
       g_pressure_sensor_readout.temperature_c = temperature;
@@ -1316,12 +1349,12 @@ void PressureSensorDriver_Poll(uint32_t now_ms)
       g_pressure_sensor_readout.last_update_tick = sample_tick;
       g_pressure_sensor_readout.pressure_update_seq++;
       g_pressure_sensor_readout.temperature_update_seq++;
+      g_pressure_sensor_diag.last_error = 0U;
       g_pressure_sensor_readout.pressure_valid = 1U;
       g_pressure_sensor_readout.temperature_valid = 1U;
       taskEXIT_CRITICAL();
       g_pressure_sensor_diag.response_ok_count++;
       g_pressure_sensor_diag.last_response_tick = sample_tick;
-      g_pressure_sensor_diag.last_error = 0U;
       g_pressure_sensor_diag.response_waiting = 0U;
       (void)PressureSensorDriver_MsStartD1();
       break;

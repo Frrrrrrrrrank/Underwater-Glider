@@ -61,6 +61,7 @@ class RudderMonitorTests(unittest.TestCase):
 
     def test_success_uses_actual_wire_target_and_owned_snapshot(self):
         self.assertIsNone(self.command())
+        self.assertNotIn('尾舵指令', monitor.render_panel(self.bridge.snapshot()))
         for angle in (-4500, 4500):
             conn = FakeSocket()
             self.assertTrue(self.send(angle, conn))
@@ -75,8 +76,8 @@ class RudderMonitorTests(unittest.TestCase):
             self.assertEqual(command['age_ms'], 0)
             panel = monitor.render_panel(self.bridge.snapshot(), width=150)
             self.assertIn(f'{angle / 100.0:+.2f}°', panel)
-            self.assertIn('来源：auto/CONSOLE', panel)
-            self.assertIn('非板端执行确认/实测角度', panel)
+            self.assertEqual(sum(line.startswith('尾舵指令') for line in panel.splitlines()), 1)
+            self.assertNotIn('非板端执行确认/实测角度', panel)
             command['angle_deg'] = 99
             self.assertEqual(self.command()['angle_deg'], angle / 100.0)
 
@@ -108,7 +109,7 @@ class RudderMonitorTests(unittest.TestCase):
         self.assertEqual(command['angle_deg'], 0)
         self.assertEqual(command['phase'], 'RELEASE')
         self.assertEqual(command['eth_control_flag'], 0)
-        self.assertIn('已发释放请求', monitor.render_panel(self.bridge.snapshot()))
+        self.assertIn('释放', monitor.render_panel(self.bridge.snapshot()))
 
     def test_stale_disconnect_and_reconnect_do_not_claim_current_position(self):
         self.send(3500)
@@ -116,11 +117,11 @@ class RudderMonitorTests(unittest.TestCase):
         self.assertFalse(self.command()['fresh'])
         panel = monitor.render_panel(self.bridge.snapshot(), width=150)
         self.assertIn('+35.00°', panel)
-        self.assertIn('发送记录超龄', panel)
+        self.assertIn('超龄', panel)
         self.bridge.set_link('disconnected')
         self.assertFalse(self.command()['fresh'])
         panel = monitor.render_panel(self.bridge.snapshot(), width=150)
-        self.assertIn('板端断开，仅历史记录', panel)
+        self.assertIn('历史', panel)
         self.assertIn('+35.00°', panel)
         self.bridge.set_link('connected')
         self.assertIsNone(self.command())

@@ -80,6 +80,18 @@ SECTIONS
     . = ALIGN(4);
   } >FLASH
 
+  /* 保护版将闭环控制指令放在向量表后的独立区间。开发版该节为空。 */
+  .pcrop_control (DEFINED(__use_control_pcrop) ? 0x08000400 : .) :
+  {
+    __pcrop_control_start = .;
+    *zigzag_control.pcrop.o(.text .text.*)
+    . = DEFINED(__use_control_pcrop) ? ALIGN(256) : .;
+    __pcrop_control_end = .;
+  } >FLASH
+  ASSERT(!DEFINED(__use_control_pcrop) || SIZEOF(.pcrop_control) >= 512,
+         "PCROP control code missing or too small")
+  ASSERT(__pcrop_control_end <= 0x08100000, "PCROP must fit in flash bank 1")
+
   /* The program code and other data goes into FLASH */
   .text :
   {

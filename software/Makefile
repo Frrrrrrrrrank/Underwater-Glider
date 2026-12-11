@@ -30,6 +30,15 @@ OPT = -Og
 #######################################
 # Build path
 BUILD_DIR = build
+ifeq ($(PCROP),1)
+# 保护版使用独立对象和镜像名称，避免与开发版混用。
+BUILD_DIR = build/pcrop
+TARGET = software_pcrop
+PCROP_LINK_FLAG = -Wl,--defsym=__use_control_pcrop=1
+PCROP_CHECK = Script/verify_control_pcrop.py
+PYTHON ?= python
+.DELETE_ON_ERROR:
+endif
 
 ######################################
 # source
@@ -41,6 +50,7 @@ Core/Src/stm32h7xx_it.c \
 Core/Src/stm32h7xx_hal_msp.c \
 Glider-Core/glider_core.c \
 Glider-Core/glider_rdss_codec.c \
+Glider-Core/raw_capture.c \
 Glider-Core/imu_core.c \
 Glider-Core/rudder_driver.c \
 Glider-Core/battery_monitor.c \
@@ -53,6 +63,7 @@ Glider-Core/pressure_sensor_driver.c \
 Glider-Core/sbus_driver.c \
 Glider-Core/buzzer_driver.c \
 Glider-App/estimation/ekf_bridge.c \
+Glider-App/estimation/gnss_navigation.c \
 Glider-App/estimation/control/zigzag_control.c \
 Glider-App/estimation/control/pid_control_service.c \
 Glider-App/tasks/ekf_task.c \
@@ -244,7 +255,7 @@ LDSCRIPT = stm32h743vitx_flash.ld
 # libraries
 LIBS = -lc -lm -lnosys 
 LIBDIR = 
-LDFLAGS = $(MCU) -specs=nano.specs -T$(LDSCRIPT) $(LIBDIR) $(LIBS) -Wl,-Map=$(BUILD_DIR)/$(TARGET).map,--cref -Wl,--gc-sections
+LDFLAGS = $(MCU) -specs=nano.specs $(PCROP_LINK_FLAG) -T$(LDSCRIPT) $(LIBDIR) $(LIBS) -Wl,-Map=$(BUILD_DIR)/$(TARGET).map,--cref -Wl,--gc-sections
 
 # default action: build all
 all: $(BUILD_DIR)/$(TARGET).elf $(BUILD_DIR)/$(TARGET).hex $(BUILD_DIR)/$(TARGET).bin
@@ -255,6 +266,12 @@ all: $(BUILD_DIR)/$(TARGET).elf $(BUILD_DIR)/$(TARGET).hex $(BUILD_DIR)/$(TARGET
 #######################################
 # list of objects
 OBJECTS = $(addprefix $(BUILD_DIR)/,$(notdir $(C_SOURCES:.c=.o)))
+ifeq ($(PCROP),1)
+OBJECTS := $(subst /zigzag_control.o,/zigzag_control.pcrop.o,$(OBJECTS))
+# 浮点常量、跳转表等数据不能混入只允许指令取指的 Flash 区。
+$(BUILD_DIR)/zigzag_control.pcrop.o: Glider-App/estimation/control/zigzag_control.c Makefile | $(BUILD_DIR)
+	$(CC) -c $(CFLAGS) -mpure-code -fno-jump-tables $< -o $@
+endif
 vpath %.c $(sort $(dir $(C_SOURCES)))
 # C++ 目标文件
 OBJECTS += $(addprefix $(BUILD_DIR)/,$(notdir $(CPP_SOURCES:.cpp=.o)))
@@ -276,8 +293,11 @@ $(BUILD_DIR)/%.o: %.s Makefile | $(BUILD_DIR)
 $(BUILD_DIR)/%.o: %.S Makefile | $(BUILD_DIR)
 	$(AS) -c $(CFLAGS) $< -o $@
 
-$(BUILD_DIR)/$(TARGET).elf: $(OBJECTS) Makefile
+$(BUILD_DIR)/$(TARGET).elf: $(OBJECTS) Makefile $(LDSCRIPT) $(PCROP_CHECK)
 	$(CXX) $(OBJECTS) $(LDFLAGS) -o $@
+ifeq ($(PCROP),1)
+	$(PYTHON) $(PCROP_CHECK) $@ "$(CC:gcc=objdump)"
+endif
 	$(SZ) $@
 
 $(BUILD_DIR)/%.hex: $(BUILD_DIR)/%.elf | $(BUILD_DIR)
@@ -287,7 +307,7 @@ $(BUILD_DIR)/%.bin: $(BUILD_DIR)/%.elf | $(BUILD_DIR)
 	$(BIN) $< $@	
 	
 $(BUILD_DIR):
-	mkdir $@		
+	mkdir -p $@
 
 #######################################
 # clean up

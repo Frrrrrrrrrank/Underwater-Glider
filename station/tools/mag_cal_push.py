@@ -4,7 +4,7 @@
 python station\tools\mag_cal_push.py station\logs\mag\mag_时间戳_calib.json --bind 192.168.57.100 --port 8800
 
 PC 是 TCP 服务端，网口模块作为客户端接入。每次尝试严格执行：关闭遥测、
-发送四个参数块、提交、重新打开遥测，再从新格式 $UGEKF 尾部等待 CRC/valid ACK。
+发送四个参数块、提交、重新打开遥测，再从 $UGEKF 固定字段读取 CRC/valid ACK。
 """
 
 import argparse
@@ -21,6 +21,7 @@ REPO_ROOT = os.path.abspath(os.path.join(STATION_DIR, os.pardir))
 if STATION_DIR not in sys.path:
     sys.path.insert(0, STATION_DIR)
 
+from ekf_telemetry import EKF_FIELD_COUNTS  # noqa: E402
 from ugcp_protocol import (  # noqa: E402
     MSG_PARAM_BLOCK,
     MSG_PARAM_COMMIT,
@@ -39,7 +40,6 @@ from ugcp_protocol import (  # noqa: E402
 MAG_CAL_BLOCK_COUNT = 4
 MAG_CAL_BLOCK_BYTES = 16
 MAG_CAL_TABLE_BYTES = MAG_CAL_BLOCK_COUNT * MAG_CAL_BLOCK_BYTES
-UGEKF_ACK_FIELD_COUNT = 33
 
 
 def load_calibration_json(path, allow_failed_quality=False):
@@ -181,11 +181,12 @@ def _parse_ugekf_ack(line):
     fields = line[1:star].split(",")
     if not fields or fields[0] != "UGEKF":
         return None
-    if len(fields) - 1 != UGEKF_ACK_FIELD_COUNT:
+    if len(fields) - 1 not in EKF_FIELD_COUNTS[1:]:
         return None
     try:
-        cal_crc = _parse_uint(fields[-2]) & 0xFFFFFFFF
-        cal_valid = int(fields[-1])
+        # 各遥测扩展均追加在 ACK 后，保留原索引。
+        cal_crc = _parse_uint(fields[32]) & 0xFFFFFFFF
+        cal_valid = int(fields[33])
     except ValueError:
         return None
     if cal_valid not in (0, 1):

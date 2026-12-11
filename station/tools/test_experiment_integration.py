@@ -17,6 +17,7 @@ if str(STATION_DIR) not in sys.path:
     sys.path.insert(0, str(STATION_DIR))
 
 import battery_telemetry
+import gps_telemetry as gps
 import contcp_t
 from experiment_recorder import ExperimentRecorder
 import ugcp_protocol as ugcp
@@ -27,6 +28,7 @@ def telemetry(topic, seq=1, **changes):
     fields = {
         "ugwrm": contcp_t.UGWRM_FIELDS_V3,
         "ugrds": contcp_t.UGRDS_FIELDS,
+        "ugps": gps.UGPS_FIELDS_BY_SCHEMA[changes.get("schema", 1)],
         "ugctl": contcp_t.UGCTL_FIELDS,
         "ugekf": contcp_t.EKF_FIELDS,
         "ugbat": battery_telemetry.UGBAT_FIELDS,
@@ -38,6 +40,7 @@ def telemetry(topic, seq=1, **changes):
                       stroke_percent=25.0, ref_kind=2, home_state=3,
                       roll_valid=1, roll_percent=50.0, roll_home_state=6, calib_state=2),
         "ugrds": dict(schema=2, signal_good=1, ready_to_send=1),
+        "ugps": dict(schema=1, flags=247, state=2, sample_seq=7, pne_cm2=-5000),
         "ugctl": dict(schema=2),
         "ugekf": dict(status=4, fl=3, depth=1.5),
         "ugbat": dict(schema=1, battery_mv=25000, filtered_mv=25000, valid=1, state=1),
@@ -156,6 +159,57 @@ class ExperimentIntegrationTests(unittest.TestCase):
         self.assertTrue(closed.is_set())
         self.assertTrue(conn.closed)
         return ctl, wrm, bridge
+
+    def test_gps_receiver_records_raw_bad_frames_partial_tail_and_all_integer_columns(self):
+        import csv
+        recorder, directory = self.start_recorder()
+        good = telemetry("ugps", lat_e7=220000001, lon_e7=1145000001)
+        bad = telemetry("ugps", seq=2).replace(b"UGPS,", b"UGPS,\xff")
+        tail = b"$UGPS,1,3"
+        wire = good + bad + tail
+        conn = FakeSocket([wire[offset:offset + 11] for offset in range(0, len(wire), 11)])
+        _ctl, _wrm, bridge = self.run_receiver(conn)
+        recorder.stop()
+        self.assertEqual(conn.frames, [])
+        self.assertEqual([row["seq"] for topic, row in bridge.rows if topic == "ugps"], [1])
+        with (directory / "telemetry_ugps.csv").open(encoding="utf-8-sig", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0]["lat_e7"], "220000001")
+        self.assertEqual(rows[0]["pne_cm2"], "-5000")
+        self.assertEqual(rows[1]["lat_e7"], "")
+        self.assertEqual(rows[2]["raw"], tail.decode("ascii"))
+        events = [event for event in self.events(directory) if event.get("topic") == "ugps"]
+        self.assertEqual(len(events), 3)
+        self.assertFalse(events[-1]["complete"])
+
+    def test_mixed_gps_schemas_keep_old_columns_and_append_velocity_recovery(self):
+        import csv
+        recorder, directory = self.start_recorder()
+        old = telemetry("ugps")
+        new = telemetry("ugps", seq=2, schema=2, flags=8191, velocity_source=1,
+                        meas_vn_mmps=1500, est_ve_mmps=-700, recovery_reason=2,
+                        reset_before_n_mm=500000, reset_after_n_mm=1200,
+                        reset_age_ms=300, reset_valid_mask=255)
+        wire = old + new
+        conn = FakeSocket([wire[offset:offset + 17] for offset in range(0, len(wire), 17)])
+        _ctl, _wrm, bridge = self.run_receiver(conn)
+        recorder.stop()
+        self.assertEqual(conn.frames, [])
+        self.assertEqual([row["schema"] for topic, row in bridge.rows if topic == "ugps"], [1, 2])
+        with (directory / "telemetry_ugps.csv").open(encoding="utf-8-sig", newline="") as handle:
+            reader = csv.DictReader(handle)
+            columns = reader.fieldnames
+            rows = list(reader)
+        self.assertEqual(len(rows), 2)
+        self.assertGreater(columns.index("velocity_source"), columns.index("input_reject_count"))
+        self.assertEqual(rows[0]["velocity_source"], "")
+        self.assertEqual(rows[0]["reset_before_n_mm"], "")
+        self.assertEqual(rows[1]["meas_vn_mmps"], "1500")
+        self.assertEqual(rows[1]["est_ve_mmps"], "-700")
+        self.assertEqual(rows[1]["reset_before_n_mm"], "500000")
+        self.assertEqual(rows[1]["reset_valid_mask"], "255")
+        self.assertEqual(json.loads(rows[1]["row_json"])["reset_after_n_mm"], 1200)
 
     def test_actual_control_payload_sequence_and_transport_times_are_recorded(self):
         recorder, directory = self.start_recorder()

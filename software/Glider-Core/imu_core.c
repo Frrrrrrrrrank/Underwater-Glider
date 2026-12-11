@@ -1,5 +1,7 @@
 #include "imu_core.h"
 #include "cmsis_os.h"
+#include "FreeRTOS.h"
+#include "task.h"
 #include <string.h>
 
 /* ============================================================
@@ -67,6 +69,9 @@ typedef struct
     float pressure;
     float pressure_contrast;
     uint32_t baro_updated;
+    uint32_t baro_seq;
+    uint32_t baro_tick_ms;
+    uint32_t baro_received;
 
     /* Version */
     uint8_t version_high;
@@ -246,11 +251,17 @@ static void parse_baro_frame(const uint8_t *frame_data, uint16_t data_length)
     if (data_length < 17)  /* 16 data bytes + 1 checksum */
         return;
 
+    /* 与遥测只读快照配对，保证四个值、帧序号和时刻来自同一气压帧。 */
+    taskENTER_CRITICAL();
     imu_cache.height = to_float(&frame_data[0]);
     imu_cache.temperature = to_float(&frame_data[4]);
     imu_cache.pressure = to_float(&frame_data[8]);
     imu_cache.pressure_contrast = to_float(&frame_data[12]);
     imu_cache.baro_updated = 1U;
+    imu_cache.baro_seq++;
+    imu_cache.baro_tick_ms = HAL_GetTick();
+    imu_cache.baro_received = 1U;
+    taskEXIT_CRITICAL();
 }
 
 /**
@@ -753,6 +764,23 @@ uint32_t IMU_Core_GetBaroData(IMU_BaroData *baro)
     imu_cache.baro_updated = 0;
 
     return (imu_cache.frame_count > 0) ? 1 : 0;
+}
+
+uint32_t IMU_Core_CopyBaroSnapshot(IMU_BaroSnapshot *snapshot)
+{
+    if (snapshot == NULL)
+        return 0U;
+
+    taskENTER_CRITICAL();
+    snapshot->height = imu_cache.height;
+    snapshot->temperature = imu_cache.temperature;
+    snapshot->pressure = imu_cache.pressure;
+    snapshot->pressure_contrast = imu_cache.pressure_contrast;
+    snapshot->update_seq = imu_cache.baro_seq;
+    snapshot->update_tick_ms = imu_cache.baro_tick_ms;
+    snapshot->received = imu_cache.baro_received;
+    taskEXIT_CRITICAL();
+    return snapshot->received;
 }
 
 uint32_t IMU_Core_GetVersion(IMU_Version *version)

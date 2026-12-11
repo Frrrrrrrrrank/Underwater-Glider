@@ -1,9 +1,13 @@
 #include "glider_core.h"
+#include "raw_capture.h"
 
 #include "cmsis_os.h"
+#include "FreeRTOS.h"
+#include "task.h"
 #include "displacement_sensor.h"
 #include "ethernet_uart_driver.h"
 #include "glider_rdss_codec.h"
+#include "glider_time.h"
 #include "imu_core.h"
 #include "pressure_sensor_driver.h"
 #include "sbus_driver.h"
@@ -12,6 +16,7 @@
 #include <string.h>
 
 #define GLIDER_RX_RING_SIZE 512U
+#define GLIDER_RX_LINE_GAP 0x100U
 #define GLIDER_RX_LINE_SIZE 512U
 #define GLIDER_RD_MODE_CMD "AT+TESTRD\r\n"
 #define GLIDER_POSITION_TEST_CMD "AT+TESTRN\r\n"
@@ -30,6 +35,7 @@
 #define GLIDER_MODE_SWITCH_COOLDOWN_LINES 3U
 #define GLIDER_CARD_QUERY_COOLDOWN_LOOPS 6U
 #define GLIDER_RN_REFRESH_INTERVAL_MS 3000U
+#define GLIDER_RN_WINDOW_MS 5000U
 #define GLIDER_RELOCATE_INTERVAL_MS 180000U
 #define GLIDER_SHORTMSG_SEND_INTERVAL_MS 30000U
 #define GLIDER_TC_REQUEST_RETRY_MS 3000U
@@ -39,13 +45,19 @@
 #define GLIDER_SHORTMSG_SETUP_TIMEOUT_MS 10000U
 
 static UART_HandleTypeDef *s_uart = NULL;
-static volatile uint8_t s_rx_ring[GLIDER_RX_RING_SIZE];
+/* 低8位保留原始字节。仅在行尾借用第9位，标明此前自上一入环行尾以来丢过字节。 */
+static volatile uint16_t s_rx_ring[GLIDER_RX_RING_SIZE];
+static volatile uint32_t s_rx_lf_tick_ms[GLIDER_RX_RING_SIZE];
+static bool s_rx_gap_pending = false; /* 初始化后仅 UART7 接收中断写。 */
 static volatile uint16_t s_rx_head = 0;
 static volatile uint16_t s_rx_tail = 0;
 static volatile uint8_t s_rx_byte = 0;
 
 static volatile uint32_t s_rx_overflow_count = 0;
 static volatile uint32_t s_rx_line_count = 0;
+static volatile uint32_t s_rx_line_drop_count = 0;
+static volatile uint32_t s_gnss_rejected_count = 0U;
+static uint32_t s_gnss_sample_seq = 0U;
 static volatile uint32_t s_tx_attempt_count = 0;
 static volatile uint32_t s_tx_ok_count = 0;
 static volatile uint32_t s_tx_fail_count = 0;
@@ -67,6 +79,7 @@ static char s_last_shortmsg_payload[96] = {0};
 volatile GliderTargetCoordinate g_target_coordinate = {0};
 volatile uint32_t g_rdss_fix_update_count = 0U;
 volatile uint32_t g_rdss_rn_request_count = 0U;
+volatile GliderIoDiagnostics g_uart7_io_diag = {0};
 
 typedef struct
 {
@@ -146,6 +159,10 @@ static GliderLastState s_last = {
 
 static volatile uint32_t s_last_valid_fix_tick = 0U;
 static volatile uint32_t s_last_rn_request_tick = 0U;
+/* 短信结束后先实际发出 RN，再留出有界定位窗口。 */
+static volatile bool s_return_to_rn = false;
+static volatile bool s_rn_window_started = false;
+static uint32_t s_rn_window_start_ms = 0U;
 static volatile uint32_t s_last_shortmsg_try_tick = 0U;
 static uint32_t s_last_send_cycle_tick = 0U;
 static bool s_send_cycle_started = false;
@@ -155,6 +172,10 @@ static volatile uint32_t s_last_rd_request_tick = 0U;
 static char s_line_buffer[GLIDER_RX_LINE_SIZE];
 static size_t s_line_len = 0;
 static bool s_line_overflowed = false;
+/* 原始行独立组装，不改变既有decoder去CR/字符串/超长丢行行为。 */
+static uint8_t s_raw_line[RAW_CAPTURE_KEEP_MAX];
+static uint32_t s_raw_src_len;
+static uint16_t s_raw_kept_len;
 static GliderRdssDecodedFrame s_decoded_frame;
 
 static const char *s_boot_test_cmds[] = {
@@ -418,13 +439,7 @@ static void update_signal_state(uint32_t new_signal_good)
       s_tx_mode = GLIDER_TX_MODE_POSITION_TEST;
       s_mode_switch_cooldown = GLIDER_MODE_SWITCH_COOLDOWN_LINES;
     }
-    else if (s_signal_bad_streak >= GLIDER_SIGNAL_STABLE_COUNT &&
-             s_rn_mode_active == 0U && s_has_cached_fix == 0U &&
-             s_tx_mode != GLIDER_TX_MODE_SIGNAL_POLL)
-    {
-      s_tx_mode = GLIDER_TX_MODE_SIGNAL_POLL;
-      s_mode_switch_cooldown = GLIDER_MODE_SWITCH_COOLDOWN_LINES;
-    }
+    /* RD 短报文信号弱时仍继续 RN 定位，短信发送窗口独立检查 RD 信号。 */
   }
 }
 
@@ -569,6 +584,7 @@ static bool cached_fix_expired(uint32_t now)
 
 static void finish_shortmsg_and_request_rn(void)
 {
+  taskENTER_CRITICAL();
   s_pending_shortmsg_payload[0] = '\0';
   s_shortmsg_pending = 0U;
   s_shortmsg_waiting_ack = 0U;
@@ -579,6 +595,33 @@ static void finish_shortmsg_and_request_rn(void)
   s_target_card_query_attempted = 0U;
   s_tx_mode = GLIDER_TX_MODE_POSITION_TEST;
   s_last_rn_request_tick = 0U;
+  s_return_to_rn = true;
+  s_rn_window_started = false;
+  taskEXIT_CRITICAL();
+}
+
+static void request_rn_mode(uint32_t now)
+{
+  if (s_last_rn_request_tick != 0U &&
+      (now - s_last_rn_request_tick) < GLIDER_RN_REFRESH_INTERVAL_MS)
+  {
+    return;
+  }
+  if (GliderCore_SendText(GLIDER_POSITION_TEST_CMD) == HAL_OK)
+  {
+    const uint32_t sent_ms = HAL_GetTick();
+    taskENTER_CRITICAL();
+    s_last_rn_request_tick = sent_ms;
+    if (s_return_to_rn && !s_rn_window_started)
+    {
+      s_rn_window_start_ms = sent_ms;
+      s_rn_window_started = true;
+    }
+    g_rdss_rn_request_count++;
+    g_uart7_io_diag.rn_request_count = g_rdss_rn_request_count;
+    g_uart7_io_diag.last_rn_request_ms = sent_ms;
+    taskEXIT_CRITICAL();
+  }
 }
 
 static void invalidate_cached_fix_and_request_relocate(void)
@@ -611,11 +654,6 @@ static void try_queue_cached_shortmsg(void)
     return;
   }
 
-  if (s_local_card_id_known == 0U || s_local_card_mismatch != 0U)
-  {
-    return;
-  }
-
   /* Gate both successful sends and failed setup cycles; subtraction handles wrap. */
   if (s_send_cycle_started &&
       ((now - s_last_send_cycle_tick) < GLIDER_SHORTMSG_SEND_INTERVAL_MS ||
@@ -625,12 +663,20 @@ static void try_queue_cached_shortmsg(void)
     return;
   }
 
+  /* RX 可以在上述检查之后要求返回 RN；提交短信前再次检查并原子复制缓存。 */
+  taskENTER_CRITICAL();
+  if (s_return_to_rn || s_shortmsg_pending != 0U || s_has_cached_fix == 0U)
+  {
+    taskEXIT_CRITICAL();
+    return;
+  }
   s_last_send_cycle_tick = now;
   s_send_cycle_started = true;
   strncpy(s_pending_shortmsg_payload, s_cached_shortmsg_payload, sizeof(s_pending_shortmsg_payload) - 1U);
   s_pending_shortmsg_payload[sizeof(s_pending_shortmsg_payload) - 1U] = '\0';
   s_shortmsg_pending = 1U;
   s_shortmsg_last_result = GLIDER_SHORTMSG_RESULT_PENDING;
+  taskEXIT_CRITICAL();
 }
 
 static bool try_send_pending_shortmsg(void)
@@ -673,7 +719,7 @@ static bool try_send_pending_shortmsg(void)
       (void)GliderCore_SendText(GLIDER_QUERY_SIGNAL_CMD);
       s_last_rd_request_tick = now;
     }
-    if (s_local_card_id_known == 0U)
+    if (s_local_card_id_known == 0U || s_local_card_mismatch != 0U)
     {
       if (s_card_query_cooldown == 0U)
       {
@@ -744,21 +790,45 @@ static bool try_send_pending_shortmsg(void)
     return false;
   }
 
-  s_last_shortmsg_try_tick = now;
-  s_payload_attempted = true;
-  if (GliderCore_SendText(s_pending_shortmsg_payload) != HAL_OK)
+  /* RX 优先级更高，可能在 HAL 发送返回前已经收到确认。
+   * 先发布等待状态，并复制本次载荷，防止 RX 收尾清空 HAL 正在读的缓冲。 */
+  char payload[sizeof(s_pending_shortmsg_payload)];
+  uint32_t send_cycle_tick;
+  taskENTER_CRITICAL();
+  if (s_shortmsg_pending == 0U || s_return_to_rn ||
+      s_tc_mode_active == 0U || s_transparent_mode_ready == 0U)
   {
-    s_shortmsg_uart_fail_count++;
-    s_shortmsg_last_result = GLIDER_SHORTMSG_RESULT_UART_ERROR;
-    finish_shortmsg_and_request_rn();
+    taskEXIT_CRITICAL();
     return false;
   }
-
+  memcpy(payload, s_pending_shortmsg_payload, sizeof(payload));
+  send_cycle_tick = s_last_send_cycle_tick;
   s_last_shortmsg_try_tick = HAL_GetTick();
+  s_payload_attempted = true;
   s_shortmsg_waiting_ack = 1U;
   s_shortmsg_attempt_count++;
   s_shortmsg_last_result = GLIDER_SHORTMSG_RESULT_WAITING_ACK;
-  return true;
+  taskEXIT_CRITICAL();
+
+  const HAL_StatusTypeDef send_status = GliderCore_SendText(payload);
+  taskENTER_CRITICAL();
+  if (send_status != HAL_OK) s_shortmsg_uart_fail_count++;
+  /* 只更新仍等待本轮应答的状态，RX 已结束的成功或拒绝结果直接保留。 */
+  if (s_last_send_cycle_tick == send_cycle_tick &&
+      s_shortmsg_pending != 0U && s_shortmsg_waiting_ack != 0U)
+  {
+    if (send_status == HAL_OK)
+    {
+      s_last_shortmsg_try_tick = HAL_GetTick();
+    }
+    else
+    {
+      s_shortmsg_last_result = GLIDER_SHORTMSG_RESULT_UART_ERROR;
+      finish_shortmsg_and_request_rn();
+    }
+  }
+  taskEXIT_CRITICAL();
+  return send_status == HAL_OK;
 }
 
 static bool is_valid_gnrmc_fix(const GliderRdssDecodedFrame *frame)
@@ -786,11 +856,11 @@ static bool is_valid_gnrmc_fix(const GliderRdssDecodedFrame *frame)
   return !(lat == 0 && lon == 0);
 }
 
-static bool ring_pop(uint8_t *out)
+static bool ring_pop(uint16_t *out, uint32_t *lf_tick_ms)
 {
   uint16_t tail = 0;
 
-  if (out == NULL)
+  if (out == NULL || lf_tick_ms == NULL)
   {
     return false;
   }
@@ -802,6 +872,8 @@ static bool ring_pop(uint8_t *out)
 
   tail = s_rx_tail;
   *out = s_rx_ring[tail];
+  /* 先复制行尾同槽时间，再释放 tail；中断复用此槽也不会覆盖本行时间。 */
+  if ((uint8_t)*out == '\n') *lf_tick_ms = s_rx_lf_tick_ms[tail];
   s_rx_tail = (uint16_t)((tail + 1U) % GLIDER_RX_RING_SIZE);
   return true;
 }
@@ -809,20 +881,30 @@ static bool ring_pop(uint8_t *out)
 static void ring_push(const uint8_t data)
 {
   uint16_t next = (uint16_t)((s_rx_head + 1U) % GLIDER_RX_RING_SIZE);
+  uint16_t entry = data;
 
   if (next == s_rx_tail)
   {
     s_rx_overflow_count++;
+    s_rx_gap_pending = true;
     return;
   }
 
-  s_rx_ring[s_rx_head] = data;
+  if (data == '\n')
+  {
+    /* ISR 只读 HAL 的32位毫秒 tick，不调用任务时钟。元数据写完才发布 head。 */
+    s_rx_lf_tick_ms[s_rx_head] = HAL_GetTick();
+    if (s_rx_gap_pending) entry |= GLIDER_RX_LINE_GAP;
+    s_rx_gap_pending = false;
+  }
+  s_rx_ring[s_rx_head] = entry;
   s_rx_head = next;
 }
 
-static void process_line(const char *line)
+static void process_line(const char *line, uint64_t gnss_rx_us, bool gnss_line_ok)
 {
   uint32_t new_signal_good = 0U;
+  GnssSample gnss_sample;
 
   if (line == NULL)
   {
@@ -835,6 +917,23 @@ static void process_line(const char *line)
   }
 
   s_rx_line_count++;
+  /* 发布本次定位或显式无定位事件，不能把 180 秒短信缓存重新当成新观测。
+   * 前缀也覆盖因校验文本畸形而退化成普通文本的 RMC。 */
+  if (strncmp(s_decoded_frame.text, "$GNRMC", 6U) == 0 &&
+      (s_decoded_frame.text[6] == ',' || s_decoded_frame.text[6] == '*' ||
+       s_decoded_frame.text[6] == '\0'))
+  {
+    if (gnss_line_ok && GliderRdssCodec_TryMakeGnssSample(&s_decoded_frame, gnss_rx_us,
+                                                          s_gnss_sample_seq + 1U, &gnss_sample))
+    {
+      s_gnss_sample_seq = gnss_sample.seq;
+      GliderCore_OnGnssSample(&gnss_sample);
+    }
+    else
+    {
+      s_gnss_rejected_count++;
+    }
+  }
   cache_target_coordinate(&s_decoded_frame);
   if (s_mode_switch_cooldown > 0U)
   {
@@ -850,8 +949,13 @@ static void process_line(const char *line)
     s_transparent_mode_ready = 0U;
   }
 
-  if (text_contains_token(s_decoded_frame.text, "TC MODE") || text_contains_token(s_decoded_frame.text, "TCMODE"))
+  if (text_contains_token(s_decoded_frame.text, "TC MODE") ||
+      text_contains_token(s_decoded_frame.text, "TCMODE") ||
+      text_contains_token(s_decoded_frame.text, "TOU CHUANG MODE"))
   {
+    taskENTER_CRITICAL();
+    g_uart7_io_diag.tc_reply_count++;
+    taskEXIT_CRITICAL();
     s_tc_mode_active = 1U;
     s_tc_mode_requested = 0U;
     s_rn_mode_active = 0U;
@@ -960,6 +1064,13 @@ static void process_line(const char *line)
 
   if (s_decoded_frame.is_rn_mode || s_decoded_frame.is_gnrmc)
   {
+    if (s_decoded_frame.is_rn_mode)
+    {
+      taskENTER_CRITICAL();
+      g_uart7_io_diag.rn_reply_count++;
+      g_uart7_io_diag.last_rn_reply_ms = g_uart7_io_diag.last_lf_rx_ms;
+      taskEXIT_CRITICAL();
+    }
     /* Cache fixes even while switching modes, but do not let queued RN
      * output cancel an active send window or its ACK timeout. */
     s_rn_mode_active = 1U;
@@ -1000,8 +1111,48 @@ static void process_line(const char *line)
   GliderCore_OnTextFrame(s_decoded_frame.text);
 }
 
-static void process_rx_byte(const uint8_t byte)
+static void process_rx_byte(uint16_t entry, uint32_t lf_tick_ms)
 {
+  const uint8_t byte = (uint8_t)entry;
+  uint64_t gnss_rx_us = 0U;
+  bool gnss_line_ok = false;
+  if (byte == '\n')
+  {
+    const uint64_t assembled_us = GliderTime_NowUs();
+    const uint64_t assembled_ms = assembled_us / 1000ULL;
+    const uint32_t wait_ms = (uint32_t)assembled_ms - lf_tick_ms;
+    taskENTER_CRITICAL();
+    g_uart7_io_diag.rx_lines++;
+    g_uart7_io_diag.last_lf_rx_ms = lf_tick_ms;
+    g_uart7_io_diag.last_lf_task_ms = (uint32_t)assembled_ms;
+    g_uart7_io_diag.last_lf_wait_ms = wait_ms;
+    if (wait_ms > g_uart7_io_diag.max_lf_wait_ms) g_uart7_io_diag.max_lf_wait_ms = wait_ms;
+    /* 包含跨环满缺口的可识别 RMC 行，便于把输入丢失与导航拒绝关联。 */
+    if (s_raw_kept_len >= 7U && memcmp(s_raw_line, "$GNRMC,", 7U) == 0)
+    {
+      g_uart7_io_diag.gnss_lines++;
+      g_uart7_io_diag.last_gnss_rx_ms = lf_tick_ms;
+      g_uart7_io_diag.last_gnss_wait_ms = wait_ms;
+      if (wait_ms > g_uart7_io_diag.max_gnss_wait_ms) g_uart7_io_diag.max_gnss_wait_ms = wait_ms;
+    }
+    taskEXIT_CRITICAL();
+    /* 两个时刻用同一 HAL 毫秒时基；无符号差可跨一次32位回绕。
+     * 若等待不能落在本次启动时间内，或行跨过丢字节区间，不作为 GNSS 输入。 */
+    if ((entry & GLIDER_RX_LINE_GAP) == 0U && assembled_ms >= wait_ms)
+    {
+      gnss_rx_us = (assembled_ms - wait_ms) * 1000ULL;
+      gnss_line_ok = true;
+    }
+    /* UGRAW v1 保留原来的组行时刻与原始字节，用于重放历史采集。 */
+    GliderCore_OnRawLine(s_raw_line, s_raw_src_len, s_raw_kept_len, assembled_us);
+    s_raw_src_len = 0U;
+    s_raw_kept_len = 0U;
+  }
+  else
+  {
+    if (s_raw_kept_len < RAW_CAPTURE_KEEP_MAX) s_raw_line[s_raw_kept_len++] = byte;
+    if (s_raw_src_len != UINT32_MAX) ++s_raw_src_len;
+  }
   if (s_line_overflowed)
   {
     if (byte == '\n')
@@ -1022,7 +1173,7 @@ static void process_rx_byte(const uint8_t byte)
     if (s_line_len > 0)
     {
       s_line_buffer[s_line_len] = '\0';
-      process_line(s_line_buffer);
+      process_line(s_line_buffer, gnss_rx_us, gnss_line_ok);
       s_line_len = 0;
     }
     return;
@@ -1032,6 +1183,7 @@ static void process_rx_byte(const uint8_t byte)
   {
     s_line_len = 0U;
     s_line_overflowed = true;
+    ++s_rx_line_drop_count;
     return;
   }
 
@@ -1043,10 +1195,16 @@ void GliderCore_Init(UART_HandleTypeDef *uart_handle)
   s_uart = uart_handle;
   s_rx_head = 0;
   s_rx_tail = 0;
+  s_rx_gap_pending = false;
   s_line_len = 0;
   s_line_overflowed = false;
+  s_raw_src_len = 0U;
+  s_raw_kept_len = 0U;
+  s_rx_line_drop_count = 0U;
   s_rx_overflow_count = 0;
   s_rx_line_count = 0;
+  s_gnss_rejected_count = 0U;
+  s_gnss_sample_seq = 0U;
   s_tx_attempt_count = 0;
   s_tx_ok_count = 0;
   s_tx_fail_count = 0;
@@ -1054,7 +1212,8 @@ void GliderCore_Init(UART_HandleTypeDef *uart_handle)
   s_tx_last_uart_error = 0;
   s_bdpwi_signal_available = 0U;
   s_signal_good = 0U;
-  s_tx_mode = GLIDER_TX_MODE_SIGNAL_POLL;
+  /* 开机 RD 查询之后进入定位，卡号及短信信号不会阻止首次 GPS 输入。 */
+  s_tx_mode = GLIDER_TX_MODE_POSITION_TEST;
   s_shortmsg_sent_count = 0U;
   s_shortmsg_attempt_count = 0U;
   s_shortmsg_reject_count = 0U;
@@ -1083,12 +1242,16 @@ void GliderCore_Init(UART_HandleTypeDef *uart_handle)
   s_card_query_cooldown = 0U;
   s_last_valid_fix_tick = 0U;
   s_last_rn_request_tick = 0U;
+  s_return_to_rn = true;
+  s_rn_window_started = false;
+  s_rn_window_start_ms = 0U;
   s_last_shortmsg_try_tick = 0U;
   s_last_send_cycle_tick = 0U;
   s_send_cycle_started = false;
   s_payload_attempted = false;
   g_rdss_fix_update_count = 0U;
   g_rdss_rn_request_count = 0U;
+  memset((void *)&g_uart7_io_diag, 0, sizeof(g_uart7_io_diag));
   s_last_tc_request_tick = 0U;
   s_last_rd_request_tick = 0U;
   s_last_tx_text[0] = '\0';
@@ -1107,13 +1270,22 @@ void GliderCore_Init(UART_HandleTypeDef *uart_handle)
 
 void GliderCore_RunRxTask(void)
 {
-  uint8_t byte = 0;
+  uint16_t entry = 0U;
+  uint32_t lf_tick_ms = 0U;
 
   for (;;)
   {
-    while (ring_pop(&byte))
+    const uint32_t now = HAL_GetTick();
+    taskENTER_CRITICAL();
+    const uint32_t gap_ms = now - g_uart7_io_diag.last_rx_task_ms;
+    if (g_uart7_io_diag.rx_loops != 0U && gap_ms > g_uart7_io_diag.max_rx_task_gap_ms)
+      g_uart7_io_diag.max_rx_task_gap_ms = gap_ms;
+    g_uart7_io_diag.rx_loops++;
+    g_uart7_io_diag.last_rx_task_ms = now;
+    taskEXIT_CRITICAL();
+    while (ring_pop(&entry, &lf_tick_ms))
     {
-      process_rx_byte(byte);
+      process_rx_byte(entry, lf_tick_ms);
     }
 
     osDelay(2U);
@@ -1132,30 +1304,49 @@ void GliderCore_RunTxTask(void)
   }
 
   (void)GliderCore_SendText(GLIDER_RD_MODE_CMD);
+  (void)GliderCore_SendText(GLIDER_QUERY_LOCAL_CARD_CMD);
   s_last_rd_request_tick = HAL_GetTick();
   osDelay(500U);
 
   for (;;)
   {
     now = HAL_GetTick();
+    taskENTER_CRITICAL();
+    const uint32_t gap_ms = now - g_uart7_io_diag.last_tx_task_ms;
+    if (g_uart7_io_diag.tx_loops != 0U && gap_ms > g_uart7_io_diag.max_tx_task_gap_ms)
+      g_uart7_io_diag.max_tx_task_gap_ms = gap_ms;
+    g_uart7_io_diag.tx_loops++;
+    g_uart7_io_diag.last_tx_task_ms = now;
+    taskEXIT_CRITICAL();
+
+    /* 迟到的透传回执可以出现在超时之后。此时先回 RN，避免空短信分支持续空转。 */
+    if (s_shortmsg_pending == 0U && (s_tc_mode_requested != 0U || s_tc_mode_active != 0U))
+    {
+      finish_shortmsg_and_request_rn();
+    }
+    taskENTER_CRITICAL();
+    if (s_return_to_rn && s_rn_window_started &&
+        (now - s_rn_window_start_ms) >= GLIDER_RN_WINDOW_MS)
+    {
+      s_return_to_rn = false;
+    }
+    const bool returning_to_rn = s_return_to_rn;
+    taskEXIT_CRITICAL();
+    if (returning_to_rn)
+    {
+      request_rn_mode(now);
+      osDelay(500U);
+      continue;
+    }
 
     if (s_card_query_cooldown > 0U)
     {
       s_card_query_cooldown--;
     }
 
-    if ((s_local_card_id_known == 0U || s_local_card_mismatch != 0U) && s_card_query_cooldown == 0U)
-    {
-      request_rd_mode_soft(now);
-      (void)GliderCore_SendText(GLIDER_QUERY_LOCAL_CARD_CMD);
-      s_card_query_cooldown = GLIDER_CARD_QUERY_COOLDOWN_LOOPS;
-      osDelay(500U);
-      continue;
-    }
-
     try_queue_cached_shortmsg();
 
-    if (s_shortmsg_pending != 0U || s_tc_mode_requested != 0U || s_tc_mode_active != 0U)
+    if (s_shortmsg_pending != 0U)
     {
       (void)try_send_pending_shortmsg();
       osDelay(500U);
@@ -1170,14 +1361,7 @@ void GliderCore_RunTxTask(void)
 
     if (s_tx_mode == GLIDER_TX_MODE_POSITION_TEST)
     {
-      if (s_last_rn_request_tick == 0U || (now - s_last_rn_request_tick) >= GLIDER_RN_REFRESH_INTERVAL_MS)
-      {
-        if (GliderCore_SendText(GLIDER_POSITION_TEST_CMD) == HAL_OK)
-        {
-          s_last_rn_request_tick = now;
-          g_rdss_rn_request_count++;
-        }
-      }
+      request_rn_mode(now);
       osDelay(500U);
       continue;
     }
@@ -1243,9 +1427,23 @@ uint32_t GliderCore_GetRxLineCount(void)
   return s_rx_line_count;
 }
 
+void GliderCore_CopyIoDiagnostics(GliderIoDiagnostics *out)
+{
+  if (out == NULL) return;
+  taskENTER_CRITICAL();
+  *out = g_uart7_io_diag;
+  out->uart_drop = s_rx_overflow_count;
+  taskEXIT_CRITICAL();
+}
+
 uint32_t GliderCore_GetRxOverflowCount(void)
 {
   return s_rx_overflow_count;
+}
+
+uint32_t GliderCore_GetRxLineDropCount(void)
+{
+  return s_rx_line_drop_count;
 }
 
 uint32_t GliderCore_GetTxAttemptCount(void)
@@ -1379,6 +1577,25 @@ __weak void GliderCore_OnBinaryFrame(const uint8_t *payload, size_t payload_len)
 __weak void GliderCore_OnDecodedFrame(const GliderRdssDecodedFrame *frame)
 {
   (void)frame;
+}
+
+uint32_t GliderCore_GetGnssRejectedCount(void)
+{
+  return s_gnss_rejected_count;
+}
+
+__weak void GliderCore_OnGnssSample(const GnssSample *sample)
+{
+  (void)sample;
+}
+
+__weak void GliderCore_OnRawLine(const uint8_t *data, uint32_t src_len,
+                                uint16_t kept_len, uint64_t t_rx_us)
+{
+  (void)data;
+  (void)src_len;
+  (void)kept_len;
+  (void)t_rx_us;
 }
 
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)

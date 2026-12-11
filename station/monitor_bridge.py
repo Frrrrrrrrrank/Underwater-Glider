@@ -13,9 +13,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Mapping, Optional, Tuple
 
 try:
+    from .gps_telemetry import UGPS_STALE_MS
     from .groundstation.models import LinkStatus
     from .groundstation.state_store import StateStore
 except ImportError:
+    from gps_telemetry import UGPS_STALE_MS
     from groundstation.models import LinkStatus
     from groundstation.state_store import StateStore
 
@@ -26,6 +28,7 @@ TOPIC_STALE_MS = {
     "ugwrm": 500,
     "ugbat": 3000,
     "ugrds": 2000,
+    "ugps": UGPS_STALE_MS,
 }
 CLIENT_TIMEOUT_S = 2.0
 MAX_HTTP_CLIENTS = 4
@@ -146,7 +149,9 @@ class MonitorBridge:
         self._clock = clock
         self._rudder_command = None
         self._lifecycle_lock = threading.Lock()
-        self._store = StateStore(clock=clock, required_topics=tuple(TOPIC_STALE_MS))
+        # UGPS 是可选诊断；旧固件未上报不能降低既有主题的整体新鲜度。
+        self._store = StateStore(clock=clock, required_topics=tuple(
+            topic for topic in TOPIC_STALE_MS if topic != "ugps"))
         self._status = LinkStatus.STOPPED
         self._session_id: Optional[str] = None
         self._last_keys = {}
@@ -215,14 +220,16 @@ class MonitorBridge:
         key = (row.get("seq"), row.get("t_ms"))
         if any(type(value) is not int or not 0 <= value <= 0xFFFFFFFF for value in key):
             return False
+        # 协议升级后的同序号快照仍须发布，不能把 schema1 缺项当作 schema2 数据。
+        identity = (row.get("schema"),) + key if topic == "ugps" else key
         with self._lock:
-            if self._status is not LinkStatus.CONNECTED or self._last_keys.get(topic) == key:
+            if self._status is not LinkStatus.CONNECTED or self._last_keys.get(topic) == identity:
                 return False
             self._store.publish_telemetry(
                 topic, row, source="cli_ethernet_tcp", device_tick_ms=key[1],
                 session_id=self._session_id, stale_after_ms=TOPIC_STALE_MS[topic],
             )
-            self._last_keys[topic] = key
+            self._last_keys[topic] = identity
             return True
 
     def set_experiment_provider(

@@ -21,13 +21,14 @@ if str(STATION_DIR) not in sys.path:
     sys.path.insert(0, str(STATION_DIR))
 
 import battery_telemetry as battery
+import gps_telemetry as gps
 import contcp_t
 import monitor
 from monitor_bridge import MonitorBridge
 import ugcp_protocol as ugcp
 
 
-def telemetry(topic, seq=1, **changes):
+def telemetry(topic, seq=1, *, field_count=None, **changes):
     """按实际字段表制作离线板端输入，仍由生产解析器校验和转换。"""
     fields = {
         "ugekf": contcp_t.EKF_FIELDS,
@@ -36,7 +37,11 @@ def telemetry(topic, seq=1, **changes):
                   else contcp_t.UGWRM_FIELDS_V3),
         "ugbat": battery.UGBAT_FIELDS,
         "ugrds": contcp_t.UGRDS_FIELDS,
+        "ugps": gps.UGPS_FIELDS_BY_SCHEMA[changes.get("schema", 1)],
     }[topic]
+    if field_count is not None:
+        assert topic == "ugekf"
+        fields = fields[:field_count]
     defaults = {
         "ugekf": dict(status=4, fl=3, roll_deg=3.5, pitch_deg=-2.25,
                        yaw_deg=42.0, depth=1.875),
@@ -49,6 +54,9 @@ def telemetry(topic, seq=1, **changes):
                        roll_valid=1, roll_home_state=6, calib_state=2),
         "ugbat": dict(schema=1, adc_raw=21000, battery_mv=23500,
                        filtered_mv=23490, valid=1, state=1, sample_age_ms=10),
+        "ugps": dict(schema=1, state=2, flags=247, sample_seq=7, rx_age_ms=120,
+                       fuse_age_ms=50, lat_e7=220000001, lon_e7=1145000001,
+                       origin_id=1, origin_lat_e7=220000000, origin_lon_e7=1145000000),
         "ugrds": dict(schema=2, has_cached_fix=1, signal_good=1,
                        local_latitude_deg_e7=220000001, local_longitude_deg_e7=1145000001),
     }[topic]
@@ -60,6 +68,27 @@ def telemetry(topic, seq=1, **changes):
     for character in body:
         checksum ^= ord(character)
     return f"${body}*{checksum:02X}\r\n".encode("ascii")
+
+
+def ekf_sensor_telemetry(seq=1, field_count=52, **changes):
+    """制作同一帧里的 GPS、EKF 与独立 IMU 气压输入。"""
+    values = dict(
+        pN=12.125, pE=-4.25,
+        gps_lat_e7=227962528, gps_lon_e7=1140353867,
+        gps_n=12.375, gps_e=-4.625, gps_origin_id=1,
+        gps_origin_lat_e7=227960000, gps_origin_lon_e7=1140350000,
+        gps_state=2, gps_flags=167, gps_sample_seq=42,
+        gps_rx_age_ms=120, gps_fuse_age_ms=80,
+        imu_baro_height=-1.125, imu_baro_temperature=26.75,
+        imu_baro_pressure=101962.727, imu_baro_pressure_contrast=101903.172,
+        imu_baro_seq=127, imu_baro_age_ms=36, imu_baro_valid=1,
+    )
+    values.update(changes)
+    return telemetry("ugekf", seq, field_count=field_count, **values)
+
+
+def panel_row(panel, prefix):
+    return next(line for line in panel.splitlines() if line.startswith(prefix))
 
 
 class ManualClock:
@@ -74,7 +103,10 @@ class MonitorIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
-        directory = self.stack.enter_context(tempfile.TemporaryDirectory())
+        tmp_root = STATION_DIR.parent / ".buildtmp"
+        tmp_root.mkdir(exist_ok=True)
+        directory = self.stack.enter_context(
+            tempfile.TemporaryDirectory(prefix="monitor_integration_", dir=tmp_root))
         for setting in ("EKF_LOG_DIR", "CONTROL_LOG_DIR", "BATTERY_LOG_DIR", "EXPERIMENT_LOG_DIR", "RDSS_LOG_DIR"):
             self.stack.enter_context(mock.patch.object(contcp_t, setting, directory))
         self.stack.enter_context(mock.patch.object(contcp_t, "running", True))
@@ -147,19 +179,163 @@ class MonitorIntegrationTests(unittest.TestCase):
         self.assertTrue(all(item["fresh"] for item in snapshot["telemetry"].values()))
         panel = monitor.render_panel(snapshot)
         for text in ("25.00%", "62.50%", "+3.50°", "-2.25°", "+42.00°",
-                     "1.875 m", "23.490 V", "2.500 m", "-4.00°", "0x12345678",
-                     "PB3 roll 0%：触发", "PB4 pitch头：释放",
-                     "PB5 roll100%：触发", "PD7 pitch尾：释放",
-                     "PID 整套参数：当前固件未上报", "左右实际 PWM：当前固件未上报",
-                     "缓存定位（非实时）", "+22.0000001°", "+114.5000001°"):
+                     "1.875 m", "23.490 V", "2.500m", "-4.00°"):
             self.assertIn(text, panel)
         battery_lines = "\n".join(line for line in panel.splitlines()
                                   if "电池 " in line or "有效：" in line and "PID" not in line)
         self.assertNotIn("状态：", battery_lines)
         self.assertNotIn("SOC", panel)
         self.assertNotIn("61.00%", panel)
+        for hidden in ("整套参数", "实际 PWM", "缓存定位", "+22.0000001°", "0x12345678"):
+            self.assertNotIn(hidden, panel)
         self.assertEqual(self.ctl_store.snapshot()[1]["seq"], 1)
         self.assertEqual(self.wrm_store.snapshot()[1]["seq"], 1)
+        self.assert_no_board_commands()
+
+    def test_gps_fragmented_receive_http_and_panel_without_device_writes(self):
+        self.start_receiver()
+        wire = telemetry("ugps")
+        for offset in range(0, len(wire), 7):
+            self.board_socket.sendall(wire[offset:offset + 7])
+        self.wait_seq("ugps", 1)
+        snapshot = monitor.fetch_snapshot(self.url)
+        panel = monitor.render_panel(snapshot, width=160)
+        self.assertIn("+22.0000001°", panel)
+        self.assertIn("120ms", panel_row(panel, "GPS"))
+        self.assertIn("50ms", panel_row(panel, "GPS"))
+        self.assertNotIn("安装杆臂/真北未实测确认", panel)
+        bad = telemetry("ugps", seq=2).replace(b"UGPS,", b"UGPS,\xff")
+        self.board_socket.sendall(bad + telemetry("ugctl", seq=20))
+        self.wait_seq("ugctl", 20)
+        self.assertEqual(monitor.fetch_snapshot(self.url)["telemetry"]["ugps"]["data"]["seq"], 1)
+        self.assert_no_board_commands()
+
+    def test_52_field_sensor_frame_reaches_http_and_panel_at_normal_width(self):
+        self.start_receiver()
+        wire = ekf_sensor_telemetry()
+        for offset in range(0, len(wire), 11):
+            self.board_socket.sendall(wire[offset:offset + 11])
+        self.wait_seq("ugekf", 1)
+        snapshot = monitor.fetch_snapshot(self.url)
+        row = snapshot["telemetry"]["ugekf"]["data"]
+        self.assertEqual(row["gps_lat_e7"], 227962528)
+        self.assertIs(type(row["gps_lat_e7"]), int)
+        self.assertEqual(row["gps_e"], -4.625)
+        self.assertEqual(row["imu_baro_pressure"], 101962.727)
+        self.assertEqual(row["imu_baro_pressure_contrast"], 101903.172)
+        for width in (80, 100, 120):
+            with self.subTest(width=width):
+                panel = monitor.render_panel(snapshot, width=width)
+                for prefix, values in (
+                    ("EKF XY", ("12.125", "-4.250")),
+                    ("GPS经纬度", ("22.7962528", "114.0353867")),
+                    ("GPS XY", ("12.375", "-4.625")),
+                    ("IMU气压", ("101962.727", "101903.172")),
+                    ("IMU温度", ("26.750", "-1.125")),
+                ):
+                    line = panel_row(panel, prefix)
+                    for value in values:
+                        self.assertIn(value, line)
+                self.assertIn("36ms", panel)
+                self.assertNotIn("22.7960000", panel)
+                self.assertLessEqual(len(panel.splitlines()), 23)
+        self.assert_no_board_commands()
+
+    def test_old_and_missing_sensor_fields_do_not_become_zero_measurements(self):
+        self.start_receiver()
+        for seq, count in enumerate((31, 45), 1):
+            self.board_socket.sendall(ekf_sensor_telemetry(seq, field_count=count))
+            self.wait_seq("ugekf", seq)
+            snapshot = monitor.fetch_snapshot(self.url)
+            self.assertIsNone(snapshot["telemetry"]["ugekf"]["data"]["imu_baro_pressure"])
+            panel = monitor.render_panel(snapshot, width=120)
+            line = panel_row(panel, "IMU气压")
+            self.assertIn("未上报", line)
+            self.assertNotIn("0.000", line)
+            self.assertFalse(any(line.startswith("IMU温度") for line in panel.splitlines()))
+            if count == 31:
+                self.assertNotIn("GPS经纬度", panel)
+                self.assertIn("原点未知", panel_row(panel, "EKF XY"))
+            else:
+                self.assertIn("22.7962528", panel_row(panel, "GPS经纬度"))
+        self.board_socket.sendall(ekf_sensor_telemetry(
+            3, gps_flags=0, gps_state=0, gps_origin_id=0,
+            gps_lat_e7=0, gps_lon_e7=0, gps_rx_age_ms=0xFFFFFFFF,
+            gps_fuse_age_ms=0xFFFFFFFF, imu_baro_pressure=0,
+            imu_baro_pressure_contrast=0, imu_baro_valid=0, imu_baro_age_ms=0xFFFFFFFF))
+        self.wait_seq("ugekf", 3)
+        panel = monitor.render_panel(monitor.fetch_snapshot(self.url), width=120)
+        for prefix in ("GPS", "IMU气压"):
+            line = panel_row(panel, prefix)
+            self.assertNotIn("0.000", line)
+        self.assertIn("等待定位", panel_row(panel, "GPS"))
+        self.assertFalse(any(line.startswith("GPS经纬度") for line in panel.splitlines()))
+        self.assertFalse(any(line.startswith("GPS XY") for line in panel.splitlines()))
+        self.assert_no_board_commands()
+
+    def test_invalid_ekf_keeps_independent_gps_and_barometer_visible(self):
+        self.start_receiver()
+        self.board_socket.sendall(ekf_sensor_telemetry(fl=0))
+        self.wait_seq("ugekf", 1)
+        panel = monitor.render_panel(monitor.fetch_snapshot(self.url), width=120)
+        self.assertIn("EKF无效", panel_row(panel, "EKF XY"))
+        self.assertNotIn("12.125", panel_row(panel, "EKF XY"))
+        self.assertIn("22.7962528", panel_row(panel, "GPS经纬度"))
+        self.assertIn("12.375", panel_row(panel, "GPS XY"))
+        self.assertIn("101962.727", panel_row(panel, "IMU气压"))
+        self.assert_no_board_commands()
+
+    def test_sensor_history_is_explicit_and_link_failure_hides_old_readings(self):
+        self.start_receiver()
+        self.board_socket.sendall(ekf_sensor_telemetry(
+            gps_flags=163, gps_state=3, gps_rx_age_ms=61000,
+            gps_fuse_age_ms=62000, imu_baro_age_ms=5000))
+        self.wait_seq("ugekf", 1)
+        snapshot = monitor.fetch_snapshot(self.url)
+        self.assertTrue(snapshot["telemetry"]["ugekf"]["fresh"])
+        panel = monitor.render_panel(snapshot, width=120)
+        self.assertIn("22.7962528", panel_row(panel, "GPS经纬度"))
+        self.assertIn("历史", panel_row(panel, "GPS经纬度"))
+        self.assertIn("101962.727", panel_row(panel, "IMU气压"))
+        self.assertIn("历史", panel_row(panel, "IMU气压"))
+        self.assertIn("推算", panel_row(panel, "EKF XY"))
+        self.clock.now += 0.6
+        stale = monitor.fetch_snapshot(self.url)
+        self.assertFalse(stale["telemetry"]["ugekf"]["fresh"])
+        for hidden in (
+            monitor.render_panel(stale, width=120),
+            monitor.render_panel(snapshot, width=120, error="离线接口故障"),
+        ):
+            for previous in ("22.7962528", "101962.727", "12.125"):
+                self.assertNotIn(previous, hidden)
+        self.board_socket.shutdown(socket.SHUT_WR)
+        self.assertTrue(self.closed.wait(timeout=2))
+        self.wait_for(lambda: self.bridge.snapshot()["device_link"]["status"] == "disconnected")
+        disconnected = monitor.render_panel(monitor.fetch_snapshot(self.url), width=120)
+        self.assertIn("板端未连接", disconnected)
+        for previous in ("22.7962528", "101962.727", "12.125"):
+            self.assertNotIn(previous, disconnected)
+
+    def test_schema2_fragmented_receive_exposes_velocity_and_recovery_without_commands(self):
+        self.start_receiver()
+        wire = telemetry("ugps", schema=2, flags=8191, velocity_source=1,
+                         est_vn_mmps=1250, est_ve_mmps=-500, vel_fuse_age_ms=75,
+                         recovery_reason=2, reset_before_n_mm=500000,
+                         reset_after_n_mm=1000, reset_age_ms=250, reset_valid_mask=255)
+        for offset in range(0, len(wire), 13):
+            self.board_socket.sendall(wire[offset:offset + 13])
+        self.wait_seq("ugps", 1)
+        snapshot = monitor.fetch_snapshot(self.url)
+        row = snapshot["telemetry"]["ugps"]["data"]
+        self.assertEqual((row["schema"], row["reset_before_n_mm"]), (2, 500000))
+        panel = monitor.render_panel(snapshot, width=220)
+        self.assertIn("连续跟踪", panel_row(panel, "GPS"))
+        # 默认页删去诊断细节，HTTP 快照仍完整保留，供离线分析读取。
+        self.assertEqual((row["velocity_source"], row["est_vn_mmps"], row["est_ve_mmps"]),
+                         (1, 1250, -500))
+        self.assertEqual(row["reset_after_n_mm"], 1000)
+        for hidden in ("速度来源", "NE速度估计", "恢复前", "恢复后锚点"):
+            self.assertNotIn(hidden, panel)
         self.assert_no_board_commands()
 
     def test_each_bad_checksum_is_dropped_before_snapshot_publication(self):
@@ -185,7 +361,8 @@ class MonitorIntegrationTests(unittest.TestCase):
         snapshot = monitor.fetch_snapshot(self.url)
         self.assertIsNone(snapshot["telemetry"]["ugwrm"]["data"]["roll_percent"])
         panel = monitor.render_panel(snapshot)
-        self.assertIn("Roll ：--（旧协议未上报）", panel)
+        self.assertIn("Roll --", panel_row(panel, "轴位"))
+        self.assertIn("未上报", panel_row(panel, "轴位"))
         self.assertIn("25.00%", panel)
         self.board_socket.sendall(telemetry("ugwrm", seq=2))
         self.wait_seq("ugwrm", 2)

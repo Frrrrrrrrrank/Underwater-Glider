@@ -6,7 +6,14 @@ EKF 状态估计遥测记录器（上位机 / 电脑端）
 配合板端 EthernetUartDriver_SendEkfTelemetry() 推送的 NMEA 风格行：
     $UGEKF,seq,t_ms,status,fl,roll,pitch,yaw,pN,pE,depth,vN,vE,vD,
            bgx,bgy,bgz,bax,bay,baz,Ppos,Pvel,Patt,
-           nisD,accD,rejD,dstreak,dreset,dmeas,dt,imuhz,tlast,cal_crc,cal_valid*HH
+           nisD,accD,rejD,dstreak,dreset,dmeas,dt,imuhz,tlast,cal_crc,cal_valid,
+           gps_lat_e7,gps_lon_e7,gps_n,gps_e,gps_origin_id,gps_origin_lat_e7,
+           gps_origin_lon_e7,gps_state,gps_flags,gps_sample_seq,gps_rx_age_ms,gps_fuse_age_ms,
+           imu_baro_height,imu_baro_temperature,imu_baro_pressure,imu_baro_pressure_contrast,
+           imu_baro_seq,imu_baro_age_ms,imu_baro_valid,
+           pressure_sensor_type,pressure_driver_error,pressure_bar,pressure_sample_seq,
+           pressure_sample_age_ms,pressure_valid,pressure_zero_bar,pressure_zero_samples,
+           pressure_zero_valid,pressure_status,pressure_push_count*HH
 
 设计要点（面向真机下水）：
   - 本脚本在 PC 上作 TCP server（默认端口 8800），板上的 UART 转以太网模块作 client 连入。
@@ -49,31 +56,12 @@ from ugcp_protocol import (  # noqa: E402
 
 DEFAULT_OUTDIR = os.path.join(STATION_DIR, "logs", "ekf")
 
-# 板端 $UGEKF 之后的字段顺序，必须与 ethernet_uart_driver.c 的构帧完全一致
-BASE_FIELDS = [
-    "seq", "t_ms", "status", "fl",
-    "roll_deg", "pitch_deg", "yaw_deg",
-    "pN", "pE", "depth",
-    "vN", "vE", "vD",
-    "bgx", "bgy", "bgz",
-    "bax", "bay", "baz",
-    "Ppos", "Pvel", "Patt",
-    "nisD", "accD", "rejD", "dstreak", "dreset",
-    "dmeas", "dt", "imuhz", "tlast",
-]
-ACK_FIELDS = ["cal_crc", "cal_valid"]
-FIELDS = BASE_FIELDS + ACK_FIELDS
-
-# 整数字段（其余按 float 解析，'nan' 也能被 float() 接受）
-INT_FIELDS = {"seq", "t_ms", "status", "fl",
-              "accD", "rejD", "dstreak", "dreset",
-              "cal_crc", "cal_valid"}
-
-# out.status 枚举（与 UgEkfStatus 对应）
-STATUS_NAMES = {
-    0: "UNINIT", 1: "WAIT_BOOT_DELAY", 2: "WAIT_STILL",
-    3: "ALIGNING", 4: "RUNNING", 5: "FAULT",
-}
+# 与 contcp 共用解析，保留本工具的旧导出名给离线脚本使用。
+from ekf_telemetry import (  # noqa: E402
+    EKF_BASE_FIELDS as BASE_FIELDS, EKF_ACK_FIELDS as ACK_FIELDS,
+    EKF_FIELDS as FIELDS, EKF_INT_FIELDS as INT_FIELDS,
+    EKF_STATUS_NAMES as STATUS_NAMES, ekf_parse as parse_ugekf,
+)
 STREAM_RETRY_SECONDS = 2.0
 
 # CSV 表头：墙钟时间 + fl 展开成 5 个布尔列 + 其余字段
@@ -100,33 +88,6 @@ def nmea_checksum_ok(line):
         return False
 
 
-def parse_ugekf(line):
-    """解析旧 31 字段或带 cal_crc/cal_valid 的新 33 字段 $UGEKF。"""
-    star = line.rfind("*")
-    parts = line[1:star].split(",")  # 去掉 '$'，去掉 '*HH'
-    if not parts or parts[0] != "UGEKF":
-        return None
-    vals = parts[1:]
-    if len(vals) == len(BASE_FIELDS):
-        frame_fields = BASE_FIELDS
-    elif len(vals) == len(FIELDS):
-        frame_fields = FIELDS
-    else:
-        return None  # 字段数对不上，可能截断帧
-    row = {}
-    try:
-        for name, raw in zip(frame_fields, vals):
-            if name in INT_FIELDS:
-                row[name] = int(raw)
-            else:
-                row[name] = float(raw)  # 'nan' 也可被解析
-    except ValueError:
-        return None
-    for name in ACK_FIELDS:
-        row.setdefault(name, None)
-    return row
-
-
 def make_csv_row(host_iso, host_epoch, row):
     """把解析结果 + fl 位展开成与 CSV_HEADER 对齐的列表。"""
     fl = row["fl"]
@@ -137,7 +98,7 @@ def make_csv_row(host_iso, host_epoch, row):
         (fl >> 0) & 1, (fl >> 1) & 1, (fl >> 2) & 1,
         (fl >> 3) & 1, (fl >> 4) & 1,
     ]
-    out.extend(row[name] for name in FIELDS[4:])
+    out.extend("" if row.get(name) is None else row[name] for name in FIELDS[4:])
     return out
 
 

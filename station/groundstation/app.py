@@ -1,14 +1,19 @@
-"""URGC FastAPI 只读入口。"""
+"""URGC FastAPI 状态、历史记录与显式启用的手动控制入口。"""
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
+import json
+import uuid
+from urllib.parse import urlsplit
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, Response, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Response, WebSocket, WebSocketDisconnect, HTTPException, Query
+from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
@@ -17,6 +22,11 @@ from .gamepad_preview import GamepadPreview
 from .models import SCHEMA_VERSION, utc_now_iso
 from .state_store import StateStore
 from .session_recorder import SessionRecorder, disabled_recording_snapshot
+from .session_catalog import SessionCatalog
+from .control_service import ManualControlService, ControlError
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 def _environment_flag(name: str, default: bool) -> bool:
@@ -32,6 +42,8 @@ def create_app(
     link_manager: Optional[EthernetRealtimeLink] = None,
     device_link_enabled: Optional[bool] = None,
     gamepad_preview: Optional[GamepadPreview] = None,
+    control_enabled: Optional[bool] = None,
+    session_catalog: Optional[SessionCatalog] = None,
 ) -> FastAPI:
     """创建可注入 StateStore 的应用，便于后续测试与核心集成。"""
 
@@ -46,6 +58,7 @@ def create_app(
             station_store,
             host=os.getenv("URGC_DEVICE_HOST", "192.168.57.100"),
             port=int(os.getenv("URGC_DEVICE_PORT", "8800")),
+            raw_capture_enabled=_environment_flag("URGC_RAW_CAPTURE_ENABLED", False),
             recorder=(
                 SessionRecorder(Path(os.getenv(
                     "URGC_LOG_DIR", str(Path(__file__).resolve().parents[1] / "logs" / "sessions")
@@ -53,29 +66,97 @@ def create_app(
             ),
         )
 
+    if control_enabled is None:
+        control_enabled = _environment_flag("URGC_CONTROL_ENABLED", False)
+    manual_control = ManualControlService(station_store, link_manager, input_preview,
+                                          enabled=control_enabled)
+    station_dir = Path(__file__).resolve().parents[1]
+    catalog = session_catalog or SessionCatalog({
+        "web": Path(os.getenv("URGC_LOG_DIR", str(station_dir / "logs" / "sessions"))),
+        "cli": station_dir / "logs" / "control" / "experiments",
+    }, active=getattr(link_manager, "recording_snapshot", None))
+
+    async def public_state(snapshot):
+        snapshot["gamepad"] = input_preview.snapshot()
+        snapshot["control"] = await asyncio.to_thread(manual_control.snapshot)
+        if manual_control.enabled:
+            snapshot["backend"]["mode"] = "manual_control"
+            snapshot["state"]["command_capability"] = "manual"
+            snapshot["state"]["capabilities"]["realtime_control"] = True
+        return snapshot
+
     @asynccontextmanager
     async def lifespan(_application: FastAPI):
-        input_preview.start()
+        _application.state.shutdown_errors = []
         try:
+            input_preview.start()
             if link_manager is not None:
                 link_manager.start()
+            manual_control.start()
             yield
         finally:
+            errors = _application.state.shutdown_errors
+
+            def remember_error(message: str) -> None:
+                if message not in errors:
+                    errors.append(message)
+                    LOGGER.error("%s", message)
+
+            # 一个组件停止失败时仍要停止另一个组件，且保留错误供启动窗口展示。
+            # 先在设备连接仍可用时停止控制，再关闭唯一接收者与记录器。
+            components = (("手动控制", manual_control), ("设备链路", link_manager), ("手柄采样", input_preview))
+            for label, component in components:
+                if component is None:
+                    continue
+                try:
+                    component.stop()
+                except Exception as exc:
+                    remember_error("{}停止失败：{}".format(label, str(exc) or type(exc).__name__))
+
+            # stop 的有界 join 返回不代表 daemon 已结束；持有生命周期直到实际退出。
+            while True:
+                pending = False
+                for label, component in components:
+                    if component is None:
+                        continue
+                    try:
+                        pending = bool(getattr(component, "shutdown_pending", False)) or pending
+                    except Exception as exc:
+                        remember_error("{}收尾状态读取失败：{}".format(label, str(exc) or type(exc).__name__))
+                if not pending:
+                    break
+                await asyncio.sleep(0.1)
+
+            if link_manager is not None:
+                try:
+                    read_recording = getattr(link_manager, "recording_snapshot", None)
+                    recording = read_recording() if read_recording is not None else {}
+                    if recording.get("status") == "error":
+                        remember_error("会话记录未完整收尾：{}".format(
+                            recording.get("last_error") or "请检查记录文件"))
+                except Exception as exc:
+                    remember_error("记录收尾状态读取失败：{}".format(str(exc) or type(exc).__name__))
             try:
-                if link_manager is not None:
-                    link_manager.stop()
-            finally:
-                input_preview.stop()
+                input_error = getattr(input_preview, "shutdown_error", None)
+                if input_error:
+                    remember_error(str(input_error))
+                if manual_control.shutdown_error:
+                    remember_error(manual_control.shutdown_error)
+            except Exception as exc:
+                remember_error("手柄收尾错误读取失败：{}".format(str(exc) or type(exc).__name__))
 
     app = FastAPI(
         title="UnderwaterRobotGroundControl",
         version="0.1.0",
-        description="URGC 只读遥测核心；拥有唯一设备 socket，但不接受控制命令。",
+        description="URGC 遥测与手动控制核心；常驻服务拥有唯一设备连接。",
         lifespan=lifespan,
     )
     app.state.station_store = station_store
     app.state.device_link = link_manager
     app.state.gamepad_preview = input_preview
+    app.state.shutdown_errors = []
+    app.state.manual_control = manual_control
+    app.state.session_catalog = catalog
 
     # 仅允许本机 Vite 开发服务器跨域访问；正式构建由同一 FastAPI 进程托管。
     app.add_middleware(
@@ -94,7 +175,7 @@ def create_app(
             "schema_version": SCHEMA_VERSION,
             "generated_at": utc_now_iso(),
             "service": "UnderwaterRobotGroundControl",
-            "mode": snapshot["backend"]["mode"],
+            "mode": "manual_control" if manual_control.enabled else snapshot["backend"]["mode"],
             "generation": generation,
             "device_link_status": snapshot["device_link"]["status"],
             "device_link_enabled": link_manager is not None,
@@ -104,8 +185,7 @@ def create_app(
     async def state(response: Response) -> dict:
         response.headers["Cache-Control"] = "no-store"
         _generation, snapshot = station_store.read()
-        snapshot["gamepad"] = input_preview.snapshot()
-        return snapshot
+        return await public_state(snapshot)
 
     @app.get("/api/v1/input/gamepad")
     async def gamepad(response: Response) -> dict:
@@ -116,11 +196,71 @@ def create_app(
     async def recording() -> dict:
         return link_manager.recording_snapshot() if link_manager else disabled_recording_snapshot()
 
+    @app.get("/api/v1/sessions")
+    async def sessions(offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100)) -> dict:
+        return await asyncio.to_thread(catalog.list, offset=offset, limit=limit)
+
+    @app.get("/api/v1/sessions/{source}/{name}")
+    async def session_detail(source: str, name: str) -> dict:
+        try:
+            return await asyncio.to_thread(catalog.detail, source, name)
+        except FileNotFoundError:
+            raise HTTPException(404, "未找到会话") from None
+
+    @app.get("/api/v1/sessions/{source}/{name}/files/{filename}")
+    async def session_file(source: str, name: str, filename: str):
+        try:
+            path = await asyncio.to_thread(catalog.file, source, name, filename)
+        except FileNotFoundError:
+            raise HTTPException(404, "未找到记录文件") from None
+        return FileResponse(path, filename=path.name, media_type="application/octet-stream",
+                            headers={"Cache-Control": "no-store"})
+
+    @app.websocket("/api/v1/ws/control")
+    async def websocket_control(websocket: WebSocket) -> None:
+        # 浏览器必须来自本机工作台；任意网站不能借本机端口发控制消息。
+        try:
+            origin = urlsplit(websocket.headers.get("origin", ""))
+            origin_allowed = (origin.scheme in {"http", "https"}
+                and origin.hostname in {"127.0.0.1", "localhost", "::1"}
+                and not origin.path and not origin.query and not origin.fragment
+                and origin.username is None
+                and origin.port in {websocket.url.port or 80, 5173})
+        except ValueError:
+            origin_allowed = False
+        if not origin_allowed:
+            await websocket.close(code=1008)
+            return
+        owner = uuid.uuid4().hex
+        await websocket.accept()
+        try:
+            await websocket.send_json({"type": "control.hello", "data": await asyncio.to_thread(manual_control.snapshot, owner)})
+            while True:
+                error = None
+                try:
+                    text = await asyncio.wait_for(websocket.receive_text(), timeout=0.2)
+                    if len(text) > 8192:
+                        await websocket.close(code=1009)
+                        return
+                    message = json.loads(text)
+                    await asyncio.to_thread(manual_control.handle, owner, message)
+                except asyncio.TimeoutError:
+                    pass
+                except (ValueError, ControlError) as exc:
+                    error = str(exc) or "控制消息格式错误"
+                    await asyncio.to_thread(manual_control.release, owner, error)
+                await websocket.send_json({"type": "control.state",
+                    "data": await asyncio.to_thread(manual_control.snapshot, owner), "error": error})
+        except WebSocketDisconnect:
+            return
+        finally:
+            await asyncio.to_thread(manual_control.release, owner, "控制连接已关闭")
+
     @app.websocket("/api/v1/ws/state")
     async def websocket_state(websocket: WebSocket) -> None:
         await websocket.accept()
         generation, snapshot = station_store.read()
-        snapshot["gamepad"] = input_preview.snapshot()
+        await public_state(snapshot)
         await websocket.send_json({"type": "state.snapshot", "data": snapshot})
 
         try:
@@ -135,7 +275,7 @@ def create_app(
                 await asyncio.sleep(max(0.0, 0.1 - (asyncio.get_running_loop().time() - cycle_started)))
                 next_generation, next_snapshot = station_store.read()
                 changed = next_generation != generation
-                next_snapshot["gamepad"] = input_preview.snapshot()
+                await public_state(next_snapshot)
                 if changed:
                     generation = next_generation
                     await websocket.send_json(

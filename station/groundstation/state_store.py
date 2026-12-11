@@ -21,6 +21,25 @@ from .models import (
 
 SnapshotResult = Tuple[int, Dict[str, Any]]
 WaitResult = Tuple[int, Dict[str, Any], bool]
+TelemetryIdentity = Tuple[str, Optional[int], int, int]
+
+
+def telemetry_identity(topic: str, data: Mapping[str, Any]) -> Optional[TelemetryIdentity]:
+    """给状态与记录共用的帧身份；缺少合法序号/板时的旧数据不去重。
+
+    协议解析后的这三个字段为整数，bool 不能冒充 0/1。身份不比较大小，
+    因而板端重启、计数回绕或不同 schema 的首帧仍可正常接收。
+    会话和来源由调用方隔离，避免跨连接把同号新帧当作重传。
+    """
+
+    sequence, tick_ms = data.get("seq"), data.get("t_ms")
+    schema = data.get("schema")
+    if any(type(value) is not int or not 0 <= value <= 0xFFFFFFFF
+           for value in (sequence, tick_ms)):
+        return None
+    if "schema" in data and (type(schema) is not int or not 0 <= schema <= 0xFFFFFFFF):
+        return None
+    return topic, schema, sequence, tick_ms
 
 
 class StateStore:
@@ -49,6 +68,7 @@ class StateStore:
         self._backend = BackendInfo()
         self._device_link = DeviceLinkState()
         self._telemetry: Dict[str, TelemetrySample] = {}
+        self._topic_generations: Dict[str, int] = {}
 
     def _snapshot_locked(self) -> GroundStationSnapshot:
         return GroundStationSnapshot(
@@ -70,6 +90,17 @@ class StateStore:
 
         with self._condition:
             return self._generation, self._public_snapshot_locked()
+
+    def control_observation(self) -> tuple:
+        """控制服务一次读取连接身份和两类反馈，保留原接收时刻及各主题代数。"""
+        with self._condition:
+            states = []
+            for topic in ("ugctl", "ugwrm"):
+                sample = self._telemetry.get(topic)
+                states.append((self._topic_generations.get(topic, 0),
+                               deepcopy(dict(sample.data)) if sample else None,
+                               sample.received_monotonic_s if sample else None))
+            return self._device_link.to_public_dict(), states[0], states[1]
 
     def wait_for_change(self, after_generation: int, timeout_s: float) -> WaitResult:
         """等待 generation 前进；超时用于让 WebSocket 发送心跳。"""
@@ -136,6 +167,14 @@ class StateStore:
 
         received_at = utc_now_iso()
         with self._condition:
+            previous = self._telemetry.get(topic)
+            identity = telemetry_identity(topic, data)
+            if (identity is not None and previous is not None and
+                    previous.session_id == session_id and
+                    previous.source == source and
+                    telemetry_identity(topic, previous.data) == identity):
+                # 同一主题连续重传旧帧，不刷新值、接收年龄或变更序号。
+                return self._generation
             self._telemetry[topic] = TelemetrySample(
                 topic=topic,
                 source=source,
@@ -149,7 +188,23 @@ class StateStore:
             )
             self._device_link = replace(self._device_link, last_rx_at=received_at)
             self._publish_locked()
+            self._topic_generations[topic] = self._generation
             return self._generation
+
+    def publish_and_snapshot(
+        self, topic: str, data: Mapping[str, Any], **kwargs: Any,
+    ) -> Tuple[int, Dict[str, Any], bool]:
+        """原子发布并取得本次公开样本，供记录和 API 使用相同质量结论。
+
+        第三项表示连续重传被忽略；此时返回仍在老化的上一份样本。
+        嵌套调用使用同一 RLock，不让其它写入夹在发布与读回之间。
+        """
+
+        with self._condition:
+            previous_generation = self._generation
+            generation = self.publish_telemetry(topic, data, **kwargs)
+            sample = self._telemetry[topic.strip()].to_public_dict(self._clock())
+            return generation, sample, generation == previous_generation
 
     def mark_tx(self) -> int:
         """记录最近一次 socket 写入时刻；它不等同于板端 ACK。"""
@@ -164,5 +219,6 @@ class StateStore:
 
         with self._condition:
             self._telemetry.clear()
+            self._topic_generations.clear()
             self._publish_locked()
             return self._generation
