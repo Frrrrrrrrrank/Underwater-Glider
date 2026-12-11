@@ -228,3 +228,34 @@ h1, h2, p, dl, dd, ol, pre { margin: 0; }
   .monitor-grid { overflow: auto; grid-template-columns: minmax(0, 1fr); grid-template-rows: repeat(6, minmax(190px, auto)); }
   .search-field { display: none; }
 }
+/* 外部艇（Hippo / 八桨）视图：左列身份与任务，右列样本；数值随上游字段动态增减。 */
+.origin-label { font-weight: 600; letter-spacing: .03em; }
+.origin-label.tone-bad { border-color: #6b3a38; }
+.origin-label.tone-warn { border-color: #4b4030; }
+.origin-label.tone-ok { border-color: #294441; }
+.rov-view { min-width: 0; min-height: 0; overflow: auto; display: grid; grid-template-columns: minmax(260px, .9fr) minmax(0, 1.6fr); grid-auto-rows: min-content; gap: 10px; align-content: start; }
+.rov-condition-panel { grid-column: 1 / -1; }
+.rov-conditions { list-style: none; margin: 0; padding: 8px 13px; display: flex; flex-wrap: wrap; gap: 8px 28px; }
+.rov-conditions li { display: flex; gap: 10px; align-items: baseline; font-size: 12px; min-width: 0; }
+.rov-conditions li span { color: var(--muted); overflow-wrap: anywhere; }
+.rov-identity-panel { grid-column: 1; }
+.rov-samples-panel { grid-column: 2; grid-row: 2 / span 2; }
+.mission-panel { grid-column: 1; }
+.rov-sample-list { display: grid; gap: 10px; padding: 10px 13px; }
+.rov-sample { border: 1px solid var(--line); border-radius: 4px; }
+.rov-sample > header { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 7px 10px; border-bottom: 1px solid var(--line); }
+.rov-sample > header small { color: var(--muted); font-weight: 400; font-size: 10px; margin-left: 6px; }
+.rov-sample[data-status="stale"], .rov-sample[data-status="missing"] { border-style: dashed; }
+.rov-sample-meta { display: flex; flex-wrap: wrap; gap: 4px 18px; padding: 6px 10px; font-size: 11px; color: var(--muted); }
+.mission-body { padding: 10px 13px; display: grid; gap: 10px; align-content: start; }
+.mission-body .recording-note { margin: 0; }
+.mission-body .inline-alert { margin-top: 0; }
+.mission-ownership, .mission-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; font-size: 12px; }
+.mission-goal { display: flex; flex-wrap: wrap; gap: 8px 14px; font-size: 11px; color: var(--muted); }
+.mission-goal input, .mission-query { width: 90px; padding: 6px 8px; color: var(--text); border: 1px solid #473952; border-radius: 3px; background: var(--bg); font-size: 11px; font-family: "Cascadia Mono", Consolas, monospace; }
+.mission-query { width: 260px; max-width: 100%; }
+.mission-result { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; font-size: 11px; color: var(--muted); padding-top: 6px; border-top: 1px solid var(--line); }
+@media (max-width: 1000px) {
+  .rov-view { grid-template-columns: minmax(0, 1fr); }
+  .rov-identity-panel, .rov-samples-panel, .mission-panel { grid-column: 1; grid-row: auto; }
+}

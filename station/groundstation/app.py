@@ -24,6 +24,8 @@ from .state_store import StateStore
 from .session_recorder import SessionRecorder, disabled_recording_snapshot
 from .session_catalog import SessionCatalog
 from .control_service import ManualControlService, ControlError
+from .external_source import ExternalSource
+from .mission_client import MissionClient
 
 
 LOGGER = logging.getLogger(__name__)
@@ -48,12 +50,21 @@ def create_app(
     """创建可注入 StateStore 的应用，便于后续测试与核心集成。"""
 
     station_store = store or StateStore()
+    source = os.getenv("URGC_SOURCE", "direct")
+    if source not in {"direct", "contcp", "rov"}:
+        raise ValueError("URGC_SOURCE 应为 direct、contcp 或 rov")
     input_preview = gamepad_preview if gamepad_preview is not None else GamepadPreview(
-        enabled=_environment_flag("URGC_GAMEPAD_ENABLED", True)
+        enabled=source == "direct" and _environment_flag("URGC_GAMEPAD_ENABLED", True)
     )
     if device_link_enabled is None:
         device_link_enabled = _environment_flag("URGC_DEVICE_LINK_ENABLED", True)
-    if link_manager is None and device_link_enabled:
+    if source != "direct" and link_manager is None and device_link_enabled:
+        recorder = None
+        if source == "rov" and _environment_flag("URGC_RECORDING_ENABLED", True):
+            recorder = SessionRecorder(Path(os.getenv("URGC_LOG_DIR",
+                str(Path(__file__).resolve().parents[1] / "logs" / "sessions"))))
+        link_manager = ExternalSource(station_store, source, recorder)
+    elif link_manager is None and device_link_enabled:
         link_manager = EthernetRealtimeLink(
             station_store,
             host=os.getenv("URGC_DEVICE_HOST", "192.168.57.100"),
@@ -69,7 +80,12 @@ def create_app(
     if control_enabled is None:
         control_enabled = _environment_flag("URGC_CONTROL_ENABLED", False)
     manual_control = ManualControlService(station_store, link_manager, input_preview,
-                                          enabled=control_enabled)
+                                          enabled=control_enabled and source == "direct")
+    mission_client = None
+    if (source == "rov" and getattr(link_manager, "kind", None) == "auv8"
+            and link_manager.origin in {"live", "fixture"}
+            and os.getenv("URGC_MISSION_ENABLED", "").strip() == "1"):
+        mission_client = MissionClient(link_manager.vehicle, link_manager.origin)
     station_dir = Path(__file__).resolve().parents[1]
     catalog = session_catalog or SessionCatalog({
         "web": Path(os.getenv("URGC_LOG_DIR", str(station_dir / "logs" / "sessions"))),
@@ -79,6 +95,10 @@ def create_app(
     async def public_state(snapshot):
         snapshot["gamepad"] = input_preview.snapshot()
         snapshot["control"] = await asyncio.to_thread(manual_control.snapshot)
+        if mission_client is not None:
+            snapshot["mission_link"] = mission_client.snapshot()
+            snapshot["state"]["capabilities"]["autonomous_mission"] = (
+                mission_client.origin == "fixture" and snapshot["mission_link"]["connected"])
         if manual_control.enabled:
             snapshot["backend"]["mode"] = "manual_control"
             snapshot["state"]["command_capability"] = "manual"
@@ -93,6 +113,8 @@ def create_app(
             if link_manager is not None:
                 link_manager.start()
             manual_control.start()
+            if mission_client is not None:
+                mission_client.start()
             yield
         finally:
             errors = _application.state.shutdown_errors
@@ -104,7 +126,8 @@ def create_app(
 
             # 一个组件停止失败时仍要停止另一个组件，且保留错误供启动窗口展示。
             # 先在设备连接仍可用时停止控制，再关闭唯一接收者与记录器。
-            components = (("手动控制", manual_control), ("设备链路", link_manager), ("手柄采样", input_preview))
+            components = (("任务会话", mission_client), ("手动控制", manual_control),
+                          ("设备链路", link_manager), ("手柄采样", input_preview))
             for label, component in components:
                 if component is None:
                     continue
@@ -156,6 +179,7 @@ def create_app(
     app.state.gamepad_preview = input_preview
     app.state.shutdown_errors = []
     app.state.manual_control = manual_control
+    app.state.mission_client = mission_client
     app.state.session_catalog = catalog
 
     # 仅允许本机 Vite 开发服务器跨域访问；正式构建由同一 FastAPI 进程托管。
@@ -216,19 +240,47 @@ def create_app(
         return FileResponse(path, filename=path.name, media_type="application/octet-stream",
                             headers={"Cache-Control": "no-store"})
 
-    @app.websocket("/api/v1/ws/control")
-    async def websocket_control(websocket: WebSocket) -> None:
+    def local_origin(websocket: WebSocket) -> bool:
         # 浏览器必须来自本机工作台；任意网站不能借本机端口发控制消息。
         try:
             origin = urlsplit(websocket.headers.get("origin", ""))
-            origin_allowed = (origin.scheme in {"http", "https"}
+            return (origin.scheme in {"http", "https"}
                 and origin.hostname in {"127.0.0.1", "localhost", "::1"}
                 and not origin.path and not origin.query and not origin.fragment
                 and origin.username is None
                 and origin.port in {websocket.url.port or 80, 5173})
         except ValueError:
-            origin_allowed = False
-        if not origin_allowed:
+            return False
+
+    mission_operator = asyncio.Lock()
+
+    @app.websocket("/api/v1/ws/mission")
+    async def websocket_mission(websocket: WebSocket) -> None:
+        if mission_client is None or not local_origin(websocket) or mission_operator.locked():
+            await websocket.close(code=1008)
+            return
+        async with mission_operator:
+            await websocket.accept()
+            session_id = mission_client.session_id() or "offline"
+            try:
+                await websocket.send_json({"type": "mission.hello", "ok": True})
+                while True:
+                    data = await websocket.receive_text()
+                    if len(data) > 4096:
+                        await websocket.close(code=1009)
+                        return
+                    try:
+                        message = json.loads(data)
+                        reply = await asyncio.to_thread(mission_client.command, message, expected_session=session_id)
+                    except ValueError:
+                        reply = {"ok": False, "reason": "invalid_message"}
+                    await websocket.send_json(reply)
+            except WebSocketDisconnect:
+                return
+
+    @app.websocket("/api/v1/ws/control")
+    async def websocket_control(websocket: WebSocket) -> None:
+        if not local_origin(websocket):
             await websocket.close(code=1008)
             return
         owner = uuid.uuid4().hex
