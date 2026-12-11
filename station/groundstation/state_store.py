@@ -69,6 +69,31 @@ class StateStore:
         self._device_link = DeviceLinkState()
         self._telemetry: Dict[str, TelemetrySample] = {}
         self._topic_generations: Dict[str, int] = {}
+        self._external = None
+
+    def replace_external(self, vehicle, link, samples, required):
+        """在同一次发布中替换上游给出的整帧，保留上游质量和采样年龄。
+
+        样本的 age_ms 是上游给出的年龄；读取时再加上本机单调时钟自接收起的经过时间。
+        """
+        with self._condition:
+            self._external = [deepcopy(vehicle), deepcopy(link), deepcopy(samples),
+                              list(required), self._clock()]
+            self._publish_locked()
+
+    def update_external_link(self, link):
+        """只合并链路字段；样本、清单及其接收时刻不变，旧值年龄继续增长。
+
+        上游断开时使用：页面仍能看到最后的值和 last_rx_at，但 status 非 connected
+        会把全部样本判为不新鲜，且之后不会因为这次调用被“续命”。
+        """
+        with self._condition:
+            if self._external is None:
+                self._external = [{}, {}, {}, [], self._clock()]
+            merged = dict(self._external[1])
+            merged.update(deepcopy(link))
+            self._external[1] = merged
+            self._publish_locked()
 
     def _snapshot_locked(self) -> GroundStationSnapshot:
         return GroundStationSnapshot(
@@ -79,7 +104,36 @@ class StateStore:
         )
 
     def _public_snapshot_locked(self) -> Dict[str, Any]:
-        return self._snapshot_locked().to_public_dict(self._generation, self._clock())
+        now = self._clock()
+        result = self._snapshot_locked().to_public_dict(self._generation, now)
+        if self._external is None:
+            return result
+        vehicle, link, samples, required, received = self._external
+        result["vehicle"] = dict(vehicle)
+        result["device_link"].update(link)
+        telemetry = deepcopy(samples)
+        result["telemetry"] = telemetry
+        status = result["device_link"].get("status")
+        connected = status == "connected"
+        for item in telemetry.values():
+            item["age_ms"] += max(0, int((now - received) * 1000))
+            item["fresh"] = connected and item["fresh"] and item["age_ms"] <= item["stale_after_ms"]
+        missing = [name for name in required if name not in telemetry]
+        stale = [name for name, item in telemetry.items() if not item["fresh"]]
+        # 与 GroundStationSnapshot 的判定顺序和原因保持一致；无清单时全部样本参与判定。
+        freshness = required or list(telemetry)
+        reason = None
+        if not connected:
+            reason = "device_link_{}".format(status)
+        elif not telemetry:
+            reason = "no_telemetry"
+        elif missing:
+            reason = "missing_telemetry"
+        elif any(name in stale for name in freshness):
+            reason = "stale_telemetry"
+        result["state"].update(required_topics=list(required), missing_topics=missing,
+                               stale_topics=stale, stale_reason=reason, overall_fresh=reason is None)
+        return result
 
     def _publish_locked(self) -> None:
         self._generation += 1

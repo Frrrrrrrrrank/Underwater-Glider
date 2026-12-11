@@ -10,8 +10,8 @@
 启用RAW时再发 `0x7D`，续订只发最终掩码。旧固件拒绝扩展位时仍保留已接受的基础遥测。
 电池、北斗、IO接收时效分别为3秒、2秒、2秒；电池还检查板端样本年龄500ms与有效性。
 主页“定位/北斗”页签提供GPS与EKF位置、模块信号和短信结果。PID、参数写入及校准启动仍未开放。
-URGC 是设备 socket 的唯一所有者，因此运行它时不要同时启动 `contcp_t.py`，否则两个程序会
-竞争同一个 8800 端口。旧脚本仍保留，可在不启动 URGC 时单独使用。
+默认直连模式下 URGC 是设备 socket 的唯一所有者，因此不要同时启动 `contcp_t.py`，否则两个程序会
+竞争同一个 8800 端口。需要 CLI 控制、网页观察时改用 `URGC_SOURCE=contcp`，见“数据入口”一节。
 
 UGWRM 兼容 schema2 的原 30 字段和 schema3 的 41 字段。schema3 在原字段后追加
 roll 脉冲、两端位置、跨度、百分比、有效位、阶段/失败原因，以及整次校准状态/失败原因/保持位。
@@ -395,7 +395,86 @@ pitch/roll沿用当前100/300 RPM配置，推进上限不改变这两个轴的�
 - GET /api/v1/sessions：分页历史会话；`/{source}/{name}`读取文件列表，`/files/{filename}`下载原文件；
 - WS /api/v1/ws/state：遥测与手柄共享推送，按 100ms 周期合并变更/发送新鲜度心跳；
 - WS /api/v1/ws/control：本机页面的单操作者控制连接，`acquire/heartbeat/release`，默认关闭；
+- WS /api/v1/ws/mission：八桨有线任务命令，仅 `URGC_SOURCE=rov`、艇型 `auv8` 且显式设置
+  `URGC_MISSION_ENABLED=1` 时可用；仅本机 Origin，同时一个操作者；
 - /docs：FastAPI 自动接口文档。
+
+## 数据入口：H7 直连、CLI 快照、ROV 网关（2026-12-11，实测待补）
+
+`URGC_SOURCE` 一次只选一个入口，换入口前先在管理窗口“退出核心”，再在新的 PowerShell 窗口设置变量。
+以下命令均在 `station` 目录执行。
+
+| `URGC_SOURCE` | 数据从哪来 | 设备端口 | 手柄/网页手控 | 站端会话记录 |
+|---|---|---|---|---|
+| `direct`（默认） | URGC 自己监听板端 TCP | 独占 8800 | 按原规则，`URGC-Control.cmd` 开启 | 原 raw/CSV/质量记录 |
+| `contcp` | `contcp_t.py` 的本机 `127.0.0.1:8801/snapshot` | CLI 独占 8800，URGC 不监听 | 关闭 | 不重复记录，显示 CLI 实验记录状态 |
+| `rov` | 艇端 `rov_groundstation_bridge` 的 TCP 逐行 JSON | 默认 `127.0.0.1:8810` | 关闭 | `raw.log` 存艇端原帧，`events.jsonl` 存会话起止 |
+
+**滑翔机：CLI 控制、网页观察。**
+
+    # 窗口一（仓库根目录）：CLI 独占 8800
+    python -B station/contcp_t.py
+
+    # 窗口二（station 目录）
+    $env:URGC_SOURCE = "contcp"
+    .\URGC.cmd
+
+CLI 改用其他快照端口时，两个窗口都设 `$env:UG_MONITOR_PORT`。CLI 未运行时网页显示断开；
+CLI 在而板端未连时，显示 CLI 报告的板端状态。
+
+**Hippo（四桨）只读遥测。** 艇端先启动 `ros2 launch rov_bringup wired_telemetry.launch`
+（命令与话题见控制仓 `ROV_Control/README.md` §18）。网关默认只监听艇端回环，笔记本另开窗口做 SSH 转发：
+
+    ssh -N -o ServerAliveInterval=2 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes `
+      -L 8810:127.0.0.1:8810 -L 8811:127.0.0.1:8811 pi@192.168.50.2
+
+用户名和有线 IP 按实际替换。然后：
+
+    $env:URGC_SOURCE = "rov"
+    .\URGC.cmd
+    Invoke-RestMethod http://127.0.0.1:8000/api/v1/state | ConvertTo-Json -Depth 8
+
+录包回放时艇端 launch 加 `origin:=bag use_odometry:=true`，站端加 `$env:URGC_ORIGIN = "bag"`。
+
+| 变量 | 默认 | 含义 |
+|---|---|---|
+| `URGC_ROV_HOST` / `URGC_ROV_PORT` | `127.0.0.1` / `8810` | 网关地址；网关直接监听有线 IP 时改为该 IP |
+| `URGC_VEHICLE_ID` / `URGC_VEHICLE_TYPE` | `hippo` / `hippo4` | 须与艇端 `vehicle_id`/`vehicle_type` 一致，否则拒收并在 `device_link.last_error` 说明 |
+| `URGC_ORIGIN` | `live` | `live/sim/bag/fixture`；`fixture` 只允许连本机回环 |
+| `URGC_MISSION_ENABLED` / `URGC_MISSION_PORT` | `0` / `8811` | 八桨任务会话，只连本机 `127.0.0.1` 上的端口（经 SSH 转发到艇端） |
+| `URGC_STATION_ID` | 主机名哈希 | 艇端区分台站；字母、数字、`-`、`_`，最长 96 |
+
+站端判定：1 s 内没有新的有效帧即为断开，所有样本不再标实时；连接在、某一路停更时只有那一路过期。
+艇端 `boot_id` 改变或重新连接时开新会话目录。
+
+**八桨夹具。** 夹具遥测 `tools/fixture_auv8.py` 无参启动即监听 `127.0.0.1:8810`、5 Hz，
+`vehicle_id=auv8-test`、`origin=fixture`，只能绑回环。启动后打印台站变量并进入交互命令（`help`）：
+`stall/resume <传感器>` 单路停更，`drop <秒>` 整链断开，`hold <秒>` 连接保持但不发帧，
+`dvl unlock` 失锁，`restart` 换 `boot_id`。任务服务在 WSL 运行，艇 ID 须与夹具一致：
+`ros2 launch rov_bringup wired_mission.launch vehicle_id:=auv8-test origin:=fixture`。
+
+    .\.venv\Scripts\python.exe -B tools\fixture_auv8.py          # 窗口一
+
+    $env:URGC_SOURCE = "rov"; $env:URGC_VEHICLE_ID = "auv8-test"; $env:URGC_VEHICLE_TYPE = "auv8"
+    $env:URGC_ORIGIN = "fixture"; $env:URGC_MISSION_ENABLED = "1"
+    .\URGC.cmd                                                     # 窗口二
+
+ROV 来源时网页侧栏为“艇况总览 / 会话记录”。八桨且任务会话在线时，“艇况总览”内出现任务面板；
+页面持有 `/api/v1/ws/mission` 连接即持有操作权，同一时刻只允许一个。`/api/v1/state` 的 `mission_link`
+显示会话、最后确认时间和艇端任务记录；`state.capabilities.autonomous_mission` 只在夹具且会话在线时为 true。
+命令消息格式：
+
+| `op` | 字段（不得多也不得少） |
+|---|---|
+| `start` | `request_id`、`mission_id`、`goal={"frame_id":"home","x_m":…,"y_m":…,"z_m":…}` |
+| `stop` | `request_id`、`mission_id` |
+| `stop_active` | `request_id` |
+| `query` | `mission_id` |
+
+脚本示例见控制仓 README §18.9。写出后掉线时应答为 `result_unconfirmed_query_by_id`，用同一任务号查询，
+不要换请求号重发。操作连接打开后任务链路若重连过，`start` 返回 `mission_session_changed`，需重新打开连接。艇端 `origin=live` 时 `start` 一律返回 `executor_unavailable`。
+艇端失联规则：120 s 内恢复有效心跳则任务继续；满 120 s 艇端先请求停止，停止确认后请求上浮，
+“已请求上浮”和“已上浮”分开记录。夹具回报不代表推进器动作。
 
 frontend/dist 存在时会由核心托管；开发阶段可单独运行 Vite。不要使用多 worker：设备 TCP
 socket 必须只有一个所有者，多 worker 会产生多个互相竞争的核心实例。

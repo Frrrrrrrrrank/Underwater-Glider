@@ -34,6 +34,9 @@ export interface TelemetrySample {
   fresh: boolean
   invalid_fields?: Record<string, string>
   quality?: { status: 'valid' | 'invalid' | 'unknown'; reasons: string[] }
+  // ROS 网关样本：源时刻为十进制纳秒字符串，clock_domain 指明时基（如 ros / sim）。
+  source_stamp_ns?: string
+  clock_domain?: string
   data: Record<string, unknown>
 }
 
@@ -66,6 +69,9 @@ export interface GroundStationSnapshot {
   // 独立输入源，不受板端连接状态约束；旧核心允许没有此字段。
   gamepad?: GamepadPreview | null
   control?: import('./domain/control').ControlSnapshot | null
+  // 外部数据源（contcp/ROS 网关）才有；H7 直连旧快照缺省。逐项在 domain 中再验证。
+  vehicle?: unknown
+  mission_link?: unknown
 }
 
 export interface GamepadConfig {

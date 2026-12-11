@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useStationState } from './composables/useStationState'
 import { definition, estimateReady, fieldIssue, formatField, topics, type Topic } from './domain/fields'
 import DataValue from './components/DataValue.vue'
@@ -10,21 +10,49 @@ import HomeView from './components/HomeView.vue'
 import GamepadView from './components/GamepadView.vue'
 import { parseControl } from './domain/control'
 import { batterySummary } from './domain/monitoring'
+import RovView from './components/RovView.vue'
+import MissionPanel from './components/MissionPanel.vue'
+import { originLabels, originTone, parseVehicle, viewKind } from './domain/vehicle'
+import { parseMissionLink } from './domain/mission'
+import { useMissionControl } from './composables/useMissionControl'
 
 const { snapshot, coreConnection, coreLive, deviceStatus, lastEventAt, errorMessage, telemetry, events, now, gamepad, gamepadIssue } = useStationState()
-type Page = 'home' | 'gamepad' | 'monitor' | 'diagnostic' | 'recording'
+type Page = 'home' | 'gamepad' | 'monitor' | 'diagnostic' | 'recording' | 'rov'
 const page = ref<Page>('home')
+// 视图由快照决定：无 vehicle 为 H7 直连原页面；contcp 仍用滑翔机页面但控制归 CLI；rov 换为外部艇视图。
+const vehicle = computed(() => parseVehicle(snapshot.value?.vehicle))
+const kind = computed(() => viewKind(vehicle.value))
+// 任务面板只在八桨且台站给出 mission_link 时出现。
+const missionLink = computed(() => kind.value === 'rov' && vehicle.value?.type === 'auv8' ? parseMissionLink(snapshot.value?.mission_link) : null)
+const missionControl = useMissionControl()
+watch(kind, value => { page.value = value === 'rov' ? 'rov' : 'home' })
+// 台站不再提供任务链路（换艇/换模式）时释放本页操作权；这不会停止艇端任务。
+watch(missionLink, value => { if (!value && missionControl.phase.value !== 'idle') missionControl.release() })
 const homeManual = ref(false)
 const control = computed(() => parseControl(snapshot.value?.control))
 // 仅保存本浏览器的预览选择，不请求接管，也不因插拔自动选其它槽位。
 const selectedGamepadSlot = ref(0)
-const pages: { key: Page; label: string }[] = [
+const gliderPages: { key: Page; label: string }[] = [
   { key: 'home', label: '主页' },
   { key: 'gamepad', label: '手柄输入' },
   { key: 'monitor', label: '运行监控' },
   { key: 'diagnostic', label: '遥测诊断' },
   { key: 'recording', label: '会话记录' },
 ]
+const rovPages: { key: Page; label: string }[] = [
+  { key: 'rov', label: '艇况总览' },
+  { key: 'recording', label: '会话记录' },
+]
+const pages = computed(() => kind.value === 'rov' ? rovPages : gliderPages)
+const sourceLabel = computed(() => ({ 'glider-direct': 'H7 直连', 'glider-contcp': 'contcp 快照', rov: 'ROS 网关' }[kind.value]))
+const originText = computed(() => vehicle.value ? originLabels[vehicle.value.origin] : 'LIVE 实艇')
+const originClass = computed(() => 'tone-' + originTone(vehicle.value?.origin ?? 'live'))
+const navigationReady = computed(() => telemetry.value.navigation?.fresh === true && telemetry.value.navigation.data.ready === true)
+const accessLabel = computed(() => {
+  if (kind.value === 'glider-contcp') return 'CLI 控制 · 本页只读'
+  if (kind.value === 'rov') return missionControl.phase.value === 'owned' ? '持有任务操作权' : '只读观测'
+  return control.value?.enabled ? control.value.occupied ? '手动控制' : '待接管' : '只读观测'
+})
 const coreLabel = computed(() => coreLive.value ? '核心在线' : { connecting: '核心连接中', live: '核心推送超时', reconnecting: '核心重连中', offline: '核心离线' }[coreConnection.value])
 const deviceLabel = computed(() => ({ unknown: '设备状态未知', stopped: '设备未监听', waiting: '等待设备', connected: '设备已连接', disconnected: '设备已断开', error: '设备连接异常' }[deviceStatus.value]))
 const deviceTone = computed(() => deviceStatus.value === 'connected' ? 'ok' : ['disconnected', 'error'].includes(deviceStatus.value) ? 'warn' : 'muted')
@@ -33,7 +61,8 @@ const battery = computed(() => batterySummary(telemetry.value.ugbat))
 // 普通等待只留在顶栏；异常横幅按当前链路与已接收的数据流生成。
 const notice = computed(() => {
   if (errorMessage.value) return errorMessage.value
-  if (!coreLive.value) return null
+  // ROV 视图自带分层艇况判定，不复用滑翔机主题告警。
+  if (!coreLive.value || kind.value === 'rov') return null
   if (deviceStatus.value === 'error') return snapshot.value?.device_link.last_error || '设备连接异常'
   if (deviceStatus.value === 'disconnected') return '设备连接中断'
   if (deviceStatus.value !== 'connected') return null
@@ -71,16 +100,23 @@ function timeLabel(value: string | null | undefined) {
       <div class="topbar-status">
         <span class="status-label" :class="coreLive ? 'tone-ok' : 'tone-warn'" data-testid="core-status"><i></i>{{ coreLabel }}</span>
         <span class="status-label" :class="'tone-' + deviceTone" data-testid="device-status" :data-status="deviceStatus"><i></i>{{ deviceLabel }}</span>
-        <span class="status-label" :class="estimationReady ? 'tone-ok' : 'tone-muted'" data-testid="freshness-status" :data-ready="estimationReady"><i></i>{{ estimationReady ? '估计就绪' : '估计未就绪' }}</span>
-        <span class="status-label" :class="'tone-' + battery.tone" data-testid="battery-status" :title="'电池：' + battery.label">电池 {{ battery.voltage }}</span>
-        <span class="readonly-label">{{ control?.enabled ? control.occupied ? '手动控制' : '待接管' : '只读观测' }}</span>
+        <span class="readonly-label origin-label" :class="originClass" data-testid="origin-status" :data-origin="vehicle?.origin ?? 'live'" :data-source="kind">{{ originText }} · {{ sourceLabel }}</span>
+        <template v-if="kind !== 'rov'">
+          <span class="status-label" :class="estimationReady ? 'tone-ok' : 'tone-muted'" data-testid="freshness-status" :data-ready="estimationReady"><i></i>{{ estimationReady ? '估计就绪' : '估计未就绪' }}</span>
+          <span class="status-label" :class="'tone-' + battery.tone" data-testid="battery-status" :title="'电池：' + battery.label">电池 {{ battery.voltage }}</span>
+        </template>
+        <span v-else class="status-label" :class="navigationReady ? 'tone-ok' : 'tone-muted'" data-testid="navigation-status" :data-ready="navigationReady"><i></i>{{ navigationReady ? '导航 READY' : '导航未 READY' }}</span>
+        <span class="readonly-label" data-testid="access-status" :title="kind === 'glider-contcp' ? '设备连接与控制由 contcp_t.py 持有，URGC 只读其本机快照' : undefined">{{ accessLabel }}</span>
       </div>
     </header>
     <div class="workspace">
-      <aside class="navigation"><div class="workspace-label">工作台侧栏</div><nav aria-label="任务视图"><button v-for="item in pages" :key="item.key" :class="{ active: page === item.key }" :aria-current="page === item.key ? 'page' : undefined" @click="page = item.key">{{ item.label }}</button></nav><div class="nav-footer"><span>ETHERNET</span><strong>本机核心</strong><small>v{{ snapshot?.backend.version ?? '—' }}</small></div></aside>
+      <aside class="navigation"><div class="workspace-label">工作台侧栏</div><nav aria-label="任务视图"><button v-for="item in pages" :key="item.key" :class="{ active: page === item.key }" :aria-current="page === item.key ? 'page' : undefined" @click="page = item.key">{{ item.label }}</button></nav><div class="nav-footer"><span>{{ sourceLabel }}</span><strong>本机核心</strong><small>v{{ snapshot?.backend.version ?? '—' }}</small></div></aside>
       <main class="main-workspace" :class="{ 'has-notice': !!notice }">
         <div class="workspace-heading"><h2>{{ pages.find(item => item.key === page)?.label }}</h2><span class="time-label">更新 {{ timeLabel(lastEventAt) }}</span></div>
-        <div v-if="notice" class="notice-bar notice-warning" role="status" data-testid="station-notice"><span class="notice-dot"></span><span :title="notice">{{ notice }}</span><button class="notice-link" @click="page = 'diagnostic'">查看诊断 ↗</button></div>
+        <div v-if="notice" class="notice-bar notice-warning" role="status" data-testid="station-notice"><span class="notice-dot"></span><span :title="notice">{{ notice }}</span><button v-if="kind !== 'rov'" class="notice-link" @click="page = 'diagnostic'">查看诊断 ↗</button></div>
+        <RovView v-if="kind === 'rov' && vehicle && page === 'rov'" :snapshot="snapshot" :telemetry="telemetry" :core-live="coreLive" :vehicle="vehicle">
+          <template #mission><MissionPanel v-if="missionLink" :link="missionLink" :vehicle-origin="vehicle.origin" :core-live="coreLive" :autonomous="snapshot?.state.capabilities.autonomous_mission === true" :control="missionControl" /></template>
+        </RovView>
         <HomeView v-if="page === 'home'" :telemetry="telemetry" :core-live="coreLive" :device-status="deviceStatus" :gamepad="gamepad" :gamepad-issue="gamepadIssue" :gamepad-slot="selectedGamepadSlot" :control="control" :device-session="snapshot?.device_link.session_id ?? null" :initial-control="homeManual" @navigate="page = $event" />
         <GamepadView v-if="page === 'gamepad'" :gamepad="gamepad" :issue="gamepadIssue" :selected-slot="selectedGamepadSlot" @select-slot="selectedGamepadSlot = $event" @control="homeManual = true; page = 'home'" />
         <div v-show="page === 'monitor'" class="monitor-grid">
