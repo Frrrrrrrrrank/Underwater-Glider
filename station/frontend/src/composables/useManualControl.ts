@@ -16,6 +16,7 @@ export function useManualControl(coreLive: Ref<boolean>, deviceSession: Ref<stri
   let boundSession: string | null = null
   let disposed = false
   const state = computed(() => local.value ?? advertised.value)
+  const sentAt = ref<number | null>(null)
   // 先读取响应式状态；socket为普通对象，不能在空连接时短路掉全部依赖。
   const owned = computed(() => local.value?.owned === true && coreLive.value && socket !== null)
   const active = computed(() => owned.value && local.value?.phase === 'ACTIVE')
@@ -41,8 +42,9 @@ export function useManualControl(coreLive: Ref<boolean>, deviceSession: Ref<stri
     socket = null
     connecting.value = false
     current?.close()
-    if (local.value) local.value = { ...local.value, owned: false, occupied: false, phase: 'FINISHED', reason: reason ?? null }
-    if (reason) issue.value = reason
+    local.value = null
+    sentAt.value = null
+    issue.value = reason?.replaceAll('核心', '后台') ?? null
   }
   function acquire() {
     if (!coreLive.value || !deviceSession.value || !advertised.value?.enabled || connecting.value || owned.value) return
@@ -74,7 +76,18 @@ export function useManualControl(coreLive: Ref<boolean>, deviceSession: Ref<stri
         lastResponse = performance.now()
         // 初始快照可能仍展示上一会话的FINISHED；只把接管后的响应用于本次退出。
         if (message.type === 'control.hello') return
+        const finishedHere = local.value?.owned && next.phase === 'FINISHED' &&
+          next.control_id === local.value.control_id && next.device_session_id === boundSession
+        const sent = next.sent_summary
+        if (sent) {
+          const written = performance.now() - sent.age_ms
+          const previous = local.value?.sent_summary
+          sentAt.value = previous?.sent_id === sent.sent_id && previous.control_id === sent.control_id && sentAt.value !== null
+            ? Math.min(sentAt.value, written) : written
+        } else sentAt.value = null
         local.value = next
+        // 手柄拔出后，下一拍心跳可能同时得到「请重新接管」和本次退出原因。
+        if (finishedHere && next.reason) { release(next.reason); return }
         if (typeof message.error === 'string' && message.error) { release(message.error); return }
         if (next.owned) connecting.value = false
         else if (next.phase === 'FINISHED' || (!connecting.value && next.occupied)) release(next.reason ?? '控制已退出')
@@ -94,9 +107,9 @@ export function useManualControl(coreLive: Ref<boolean>, deviceSession: Ref<stri
   }
   function loseFocus() { if (socket) release('窗口失焦，操控已退出') }
   function visibility() { if (document.hidden) loseFocus() }
-  watch(coreLive, value => { if (!value && socket) release('核心离线') })
+  watch(coreLive, value => { if (!value && socket) release('后台离线，已退出接管') })
   watch(deviceSession, value => { if (socket && value !== boundSession) release('设备连接已变化') })
-  watch([source, slot, maximum], () => { if (socket) release('控制配置已变化') })
+  watch([source, slot, maximum], () => { if (socket) release('控制配置已变化') }, { flush: 'sync' })
   onMounted(() => {
     window.addEventListener('blur', loseFocus)
     window.addEventListener('pagehide', loseFocus)
@@ -109,5 +122,5 @@ export function useManualControl(coreLive: Ref<boolean>, deviceSession: Ref<stri
     window.removeEventListener('pagehide', loseFocus)
     document.removeEventListener('visibilitychange', visibility)
   })
-  return { state, issue, connecting, source, slot, maximum, owned, active, acquire, release, setInput, stopInput }
+  return { state, issue, sentAt, connecting, source, slot, maximum, owned, active, acquire, release, setInput, stopInput }
 }

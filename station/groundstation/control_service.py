@@ -81,6 +81,46 @@ class ManualControlService:
         else:
             self.release(None, "核心退出")
 
+    def _sent_summary(self):
+        """只解读当前会话确实写出的连续包。显示的是指令，不推断艇端动作。"""
+        event = self._last_command
+        if (self._phase != "ACTIVE" or self._session is None or not event or
+                event.get("success") is not True or event.get("session_id") != self._device_session):
+            return None
+        context = event.get("context") or {}
+        end_ns = event.get("send_end_ns")
+        packet = event.get("packet") or {}
+        if (context.get("control_id") != self._control_id or context.get("phase") != "ACTIVE"
+                or type(end_ns) is not int or end_ns <= 0 or packet.get("eth_control_flag") != 1):
+            return None
+        config = self._session.config
+        # 协议保留了 speed_rpm 这个历史名字，两路推进实际写入的是百分比。
+        speeds = []
+        for key, direction, forward in (
+                ("thrustmotor1se_speed_rpm", "thrustmotor_direction", config.motor1_forward_dir),
+                ("thrustmotor2se_speed_rpm", "thrustmotor_direction2", config.motor2_forward_dir)):
+            value, bit = packet.get(key), packet.get(direction)
+            if type(value) is not int or not 0 <= value <= config.max_percent or bit not in (0, 1):
+                return None
+            speeds.append(value if bit == forward else -value)
+        if not config.motor1_is_left:
+            speeds.reverse()
+        axes = []
+        for name, rpm in (("pitch", config.pitch_rpm), ("roll", config.roll_rpm)):
+            value = packet.get(name + "motor_speed_rpm")
+            if (type(value) is not int or value not in (-rpm, 0, rpm)
+                    or packet.get(name + "motor_enable") != int(value != 0)):
+                return None
+            axes.append(value)
+        rudder = packet.get("rudder_angle_cdeg")
+        age_ms = (self.clock() - end_ns / 1e9) * 1000
+        if type(rudder) is not int or abs(rudder) > 4500 or age_ms < 0:
+            return None
+        return {"control_id": self._control_id, "session_id": self._device_session,
+                "sent_id": str(end_ns), "age_ms": int(age_ms),
+                "left_pct": speeds[0], "right_pct": speeds[1],
+                "pitch_rpm": axes[0], "roll_rpm": axes[1], "rudder_deg": rudder / 100}
+
     def snapshot(self, owner=None):
         with self._lock:
             return {"enabled": self.enabled, "phase": self._phase, "reason": self._reason,
@@ -91,6 +131,7 @@ class ManualControlService:
                     "lease_remaining_ms": max(0, int((self._deadline - self.clock()) * 1000))
                                           if self._owner else 0,
                     "last_command": deepcopy(self._last_command),
+                    "sent_summary": self._sent_summary(),
                     "recording_error": self._recording_error}
 
     def _event(self, kind, **data):

@@ -163,6 +163,36 @@ class ControlServiceTests(unittest.TestCase):
         releases = [item['packet']['eth_control_flag'] for item in self.link.commands if item['latched']]
         self.assertEqual(releases[-2:], [1, 0])
 
+    def test_sent_summary_decodes_only_matching_written_packets(self):
+        self.gamepad.config = replace(self.gamepad.config, motor1_is_left=False,
+                                      motor1_forward_dir=1, motor2_forward_dir=0)
+        self.active()
+        self.heartbeat(forward=1, button_y=True, dpad_left=True)
+        self.service.tick()
+        # 刚更新的输入还没写出，界面应仍显示上一拍的中立指令。
+        self.assertEqual(self.service._last_command['packet']['pitchmotor_enable'], 0)
+        self.clock.now += .1
+        self.publish()
+        self.service.tick()
+        event = self.service._last_command
+        event['send_end_ns'] = int(self.clock() * 1e9)
+        event['packet'].update(thrustmotor1se_speed_rpm=8, thrustmotor_direction=0,
+                               thrustmotor2se_speed_rpm=16, thrustmotor_direction2=0,
+                               rudder_angle_cdeg=-350)
+        summary = self.service.snapshot()['sent_summary']
+        self.assertEqual((summary['left_pct'], summary['right_pct']), (16, -8))
+        self.assertEqual((summary['pitch_rpm'], summary['roll_rpm']), (-100, 300))
+        self.assertEqual(summary['rudder_deg'], -3.5)
+        self.clock.now += .36
+        self.assertAlmostEqual(self.service.snapshot()['sent_summary']['age_ms'], 360, delta=1)
+        for change in ({'success': False}, {'session_id': 'other'}, {'context': {}},
+                       {'send_end_ns': None}, {'packet': {}},
+                       {'packet': {**event['packet'], 'rollmotor_enable': 0}}):
+            with self.subTest(change=change), patch.dict(event, change):
+                self.assertIsNone(self.service.snapshot()['sent_summary'])
+        self.service.release('page-one')
+        self.assertIsNone(self.service.snapshot()['sent_summary'])
+
     def test_disabled_and_wrong_device_cannot_acquire(self):
         self.service.enabled = False
         with self.assertRaises(ControlError):

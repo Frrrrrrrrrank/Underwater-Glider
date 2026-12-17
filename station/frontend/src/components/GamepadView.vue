@@ -44,7 +44,7 @@ const mappings = [
   ['泵 / 校准', '未映射'],
 ]
 function format(value: number | null | undefined, digits = 1) { return typeof value === 'number' ? value.toFixed(digits) : '—' }
-// 页面只展示核心提供的基础映射，不重复混控、不积分舵角、不发控制请求。
+// 页面只展示后台提供的基础映射，不重复混控、不积分舵角、不发控制请求。
 </script>
 
 <template>
@@ -73,7 +73,7 @@ function format(value: number | null | undefined, digits = 1) { return typeof va
           </tbody></table>
           <div class="gamepad-buttons"><div v-for="button in buttons" :key="button.key" :data-testid="'gamepad-button-' + button.key" :data-value="sample?.[button.key] ?? ''" :data-available="!!sample" :class="{ pressed: sample?.[button.key] }"><strong>{{ button.label }}</strong><span>{{ !sample ? '—' : sample[button.key] ? '按住' : '松开' }}</span></div></div>
         </div>
-        <p v-if="slot?.status === 'disconnected'" class="gamepad-panel-note">将手柄连接到运行核心的电脑。</p>
+        <p v-if="slot?.status === 'disconnected'" class="gamepad-panel-note">将手柄连接到运行 URGC 的电脑。</p>
       </section>
       <section class="panel gamepad-intent-panel" data-testid="gamepad-intent-panel">
         <header class="panel-heading"><h2>映射目标</h2></header>

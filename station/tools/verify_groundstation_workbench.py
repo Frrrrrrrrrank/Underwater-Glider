@@ -202,6 +202,46 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
             if state['ready'] != str(expected).lower() or state['text'] != ('估计就绪' if expected else '估计未就绪'):
                 raise AssertionError({'estimator_expected': expected, 'actual': state})
 
+        async def panel_geometry():
+            await asyncio.sleep(.22)  # 侧栏入场后读终值，避免把过渡帧当成画面缩放
+            return await cdp.evaluate("""(() => {
+                const rect = selector => document.querySelector(selector).getBoundingClientRect();
+                const view = rect('.situation-view'), hud = rect('.attitude');
+                const panel = rect('.operation-panel'), compass = rect('.heading-instrument');
+                const strip = rect('.home-telemetry');
+                return {x: view.x, width: view.width,
+                    centered: Math.abs(hud.x+hud.width/2-view.x-view.width/2)<1,
+                    clear: (!panel.width || compass.right <= panel.left) &&
+                           compass.bottom <= strip.top + 1 && strip.bottom <= innerHeight + 1,
+                    metrics: document.querySelectorAll('.home-metric').length};
+            })()""")
+
+        async def check_panels(width):
+            async def press(test):
+                await cdp.evaluate("document.querySelector('[data-testid=" + test + "]').click()")
+                return await panel_geometry()
+
+            pinned = await panel_geometry()
+            for edge in ('right', 'left'):
+                hidden = await press(edge + '-pin')
+                floating = await press(edge + '-open')
+                if hidden != floating or hidden['width'] <= pinned['width']:
+                    raise AssertionError({'edge': edge, 'hidden': hidden, 'floating': floating, 'pinned': pinned})
+                for geometry in (floating, pinned):
+                    if not geometry['centered'] or not geometry['clear'] or geometry['metrics'] != 8:
+                        raise AssertionError({'instrument_layout': geometry, 'edge': edge})
+                # 真实指针进出临时面板；没有按键或点击时必须收起。
+                await cdp.call('Input.dispatchMouseEvent', type='mouseMoved', x=width//2, y=254)
+                await cdp.call('Input.dispatchMouseEvent', type='mouseMoved', x=width-42 if edge == 'right' else 40, y=250)
+                await cdp.call('Input.dispatchMouseEvent', type='mouseMoved', x=width//2, y=266)
+                await asyncio.sleep(.35)
+                if not await cdp.evaluate("!!document.querySelector('[data-testid=" + edge + "-open]')"):
+                    raise AssertionError('离开后侧栏没有收起 ' + edge)
+                await press(edge + '-open')
+                if await press(edge + '-pin') != pinned:
+                    raise AssertionError('固定侧栏后没有恢复画幅 ' + edge)
+            results.append({'both_panels_overlay_or_reserve': True, 'width': width})
+
         for width, height in ((1366, 768), (1920, 1080), (1280, 720)):
             await cdp.call("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=1, mobile=False)
             for tab in tabs:
@@ -236,6 +276,7 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
                         raise AssertionError('主页姿态仪未使用有效估计')
                     screenshot = await cdp.call('Page.captureScreenshot', format='png')
                     (output / ('home-%dx%d-test-fixture.png' % (width, height))).write_bytes(base64.b64decode(screenshot['data']))
+                    await check_panels(width)
                     if await cdp.evaluate("!!document.querySelector('[data-home-action]')"):
                         raise AssertionError('主页仍保留未实现的操作方案入口')
                     readouts = await cdp.evaluate("""['attitude', 'heading'].map(name => {
@@ -420,12 +461,52 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
 
         # 监测页使用独立样本有效位，旧协议回退与停流恢复可在浏览器中复验。
         await cdp.evaluate("[...document.querySelectorAll('.navigation nav button')].find(b => b.textContent.trim() === '主页').click()")
+        fixture_mode['monitor_case'] = 'track'
+        await cdp.evaluate("document.querySelector('[data-view-mode=map]').click()")
+        await asyncio.sleep(2.8)
+        plotted = await cdp.evaluate("""(() => {
+            const root = document.querySelector('.relative-track');
+            return !!root?.querySelector('[data-testid=track-position]') &&
+                root.innerText.includes('相对轨迹 · 无底图') &&
+                [...root.querySelectorAll('path')].some(p => p.getAttribute('d').split('L').length>10) &&
+                document.querySelector('.position-pair').dataset.aided === 'true';
+        })()""")
+        if not plotted or not (await panel_geometry())['clear']:
+            raise AssertionError('本次 EKF 轨迹缺失或仪表未避让侧栏')
+        screenshot = await cdp.call('Page.captureScreenshot', format='png')
+        (output / 'map-1280-test-fixture.png').write_bytes(base64.b64decode(screenshot['data']))
+        fixture_mode['monitor_case'] = 'gps_history'
+        await asyncio.sleep(.45)
+        if not await cdp.evaluate("document.querySelector('.position-pair.subdued')?.innerText.includes('11.80')"):
+            raise AssertionError('失去 GPS 辅助时未保留灰色惯性位置')
+        fixture_mode['monitor_case'] = 'gps_no_fix'
+        await asyncio.sleep(.45)
+        if await cdp.evaluate("!!document.querySelector('[data-testid=track-position]') || !document.querySelector('.position-pair').innerText.includes('—')"):
+            raise AssertionError('原点无效时仍将历史轨迹当作当前位置')
+        await cdp.evaluate("document.querySelector('[data-view-mode=video]').click()")
+        fixture_mode['monitor_case'] = 'travel_outside'
+        await asyncio.sleep(.45)
+        if not await cdp.evaluate("""document.querySelector('[data-testid=home-metric-roll_percent] .tone-warn')?.innerText.includes('-52.96')
+                && document.querySelector('[data-testid=home-metric-stroke_percent] .tone-warn')?.innerText.includes('103.00')"""):
+            raise AssertionError('超行程的原始位置未保留或未警示')
+        screenshot = await cdp.call('Page.captureScreenshot', format='png')
+        (output / 'travel-warning-1280-test-fixture.png').write_bytes(base64.b64decode(screenshot['data']))
         for mode, expected in (('low_battery', '电池低压预警'), ('critical_battery', '电池严重低压'), ('battery_invalid', '电池采样无效')):
             fixture_mode['monitor_case'] = mode
-            await asyncio.sleep(.4)
+            await asyncio.sleep(4.4 if mode == 'low_battery' else .4)
             notice = await cdp.evaluate("document.querySelector('[data-testid=station-notice]')?.textContent ?? ''")
             if expected not in notice:
                 raise AssertionError({'battery_case': mode, 'notice': notice})
+            if mode == 'low_battery':
+                await cdp.evaluate("document.querySelector('.notice-close').click()")
+                await asyncio.sleep(.35)
+                if await cdp.evaluate("!!document.querySelector('.notice-bar') || !document.querySelector('.notice-restore')"):
+                    raise AssertionError('收起的同一条告警被重复推送')
+                await cdp.evaluate("document.querySelector('.notice-restore').click()")
+                await asyncio.sleep(.15)
+                if not await cdp.evaluate("!!document.querySelector('.notice-bar') && document.querySelector('.home-view').clientWidth>0"):
+                    raise AssertionError('查看告警时丢失现场画面')
+        results.append({'relative_track_and_axes': True, 'sticky_hide_and_restore': True})
         fixture_mode['monitor_case'] = 'valid'
         await asyncio.sleep(.4)
         if not await cdp.evaluate("document.querySelector('[data-testid=battery-status]').textContent.includes('24.50 V') && !document.querySelector('[data-testid=station-notice]')"):
@@ -688,7 +769,12 @@ def main():
                        est_e_mm=8500, origin_id=1, rx_age_ms=80, fuse_age_ms=100)
             io = dict(schema=1, seq=1, t_ms=ekf['t_ms'], uart_drop=0, max_gnss_wait_ms=25)
             monitor_case = fixture_mode.get('monitor_case', 'valid')
-            if monitor_case == 'low_battery':
+            if monitor_case == 'track':
+                t = min(1, (time.monotonic() - fixture_mode.setdefault('path_start', time.monotonic()))/2.4)
+                ekf.update(gps_origin_id=4, pN=21*t, pE=10*math.sin(2*math.pi*t)*math.sin(math.pi*t)+8*t)
+            elif monitor_case == 'travel_outside':
+                wrm.update(roll_percent=-52.96, stroke_percent=103)
+            elif monitor_case == 'low_battery':
                 bat.update(state=2, filtered_mv=21900)
             elif monitor_case == 'critical_battery':
                 bat.update(state=3, filtered_mv=20900)

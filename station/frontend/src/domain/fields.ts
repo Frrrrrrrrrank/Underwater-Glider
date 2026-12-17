@@ -42,8 +42,8 @@ export const fields: Record<Topic, FieldDefinition[]> = {
     field('schema', '协议版本'), field('seq', '帧序号'), field('t_ms', '板端时间', 'ms'),
     field('mode', 'PID 模式', '', 0, { 0: '关闭', 1: '定俯仰', 2: '深度串级' }), field('phase', '航行相位', '', 0, { 0: '下潜', 1: '上浮' }),
     field('armed', '控制器使能', '', 0, binary), field('output_valid', '控制输出有效', '', 0, binary),
-    field('fault', 'PID 服务状态', '', 0, { 0: '正常', 1: '未使能', 2: '指令超时', 3: 'PID 无效', 4: '参数 CRC 不匹配', 5: '估计无效', 6: '深度过期', 7: '指令无效', 8: '控制核心拒绝', 9: '位移无效' }),
-    field('core_fault', '控制核心状态', '', 0, { 0: '正常', 1: '未使能', 2: '估计无效', 3: '配置无效', 4: '指令无效', 5: '步长无效', 6: '深度无效', 7: '位移无效' }),
+    field('fault', 'PID 服务状态', '', 0, { 0: '正常', 1: '未使能', 2: '指令超时', 3: 'PID 无效', 4: '参数 CRC 不匹配', 5: '估计无效', 6: '深度过期', 7: '指令无效', 8: '艇端控制器拒绝', 9: '位移无效' }),
+    field('core_fault', '艇端控制器状态', '', 0, { 0: '正常', 1: '未使能', 2: '估计无效', 3: '配置无效', 4: '指令无效', 5: '步长无效', 6: '深度无效', 7: '位移无效' }),
     field('config_reject', '参数拒绝码'), field('command_id', '指令序号'), field('age_ms', '板端指令年龄', 'ms'),
     field('pid_valid', 'PID 参数有效', '', 0, binary), field('required_crc', '期望参数 CRC'), field('active_crc', '当前参数 CRC'), field('depth_seq', '深度采样序号'),
     field('target_depth', '目标深度', 'm', 3), field('depth', '控制器深度', 'm', 3), field('depth_error', '深度误差', 'm', 3),
@@ -198,6 +198,12 @@ export function numeric(sample: TelemetrySample | undefined, topic: Topic, key: 
   if (fieldIssue(sample, topic, key)) return null
   const value = sample?.data[key]
   return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+// 保留越过参考区间的原值。将指针夹在端点会让操作者误以为轴恰好在限位处。
+export function travelDisplay(sample: TelemetrySample | undefined, key: 'stroke_percent' | 'roll_percent') {
+  const value = numeric(sample, 'ugwrm', key)
+  const outside = value !== null && (value < 0 || value > 100)
+  return { value, outside, pointer: outside ? null : value, label: value === null ? '—' : value.toFixed(2) }
 }
 export function formatField(topic: Topic, key: string, value: unknown): string {
   if (value === null || value === undefined) return '—'

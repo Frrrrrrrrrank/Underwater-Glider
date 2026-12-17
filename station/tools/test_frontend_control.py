@@ -83,6 +83,23 @@ for (const packet of [null, [], {value: NaN}, {value: Infinity}, {value: true}, 
 assert.equal(api.parseControl({...fixture, last_command: {...command, error: 3}}), null);
 """)
 
+    def test_written_summary_rejects_stale_failure_and_other_session(self):
+        self.run_frontend("""
+const sent={control_id:'test',session_id:'device-test',sent_id:'123',age_ms:42,
+  left_pct:10,right_pct:-8,pitch_rpm:-100,roll_rpm:300,rudder_deg:3.75};
+const state={...fixture,sent_summary:sent,last_command:{success:true,packet:{},error:null}};
+const view=(s,ms=10) => api.commandReadout(api.parseControl(s),'device-test',ms);
+assert.deepEqual(view(state).values,['+10%','-8%','向前','正向','+3.8°']);
+assert.equal(view(state,500).stale,true);
+assert.equal(view({...state,sent_summary:{...sent,age_ms:501}}).values.length,0);
+for(const change of [{phase:'PREPARING'},{source:'browser',owned:false},{device_session_id:'other'},
+  {control_id:'old'},{last_command:{...state.last_command,success:false}}, {sent_summary:null},
+  {sent_summary:{...sent,session_id:'old'}},{sent_summary:{...sent,left_pct:101}},
+  {sent_summary:{...sent,age_ms:-1}},{sent_summary:{...sent,rudder_deg:46}}]) {
+  assert.equal(view({...state,...change}),null);
+}
+""")
+
     def test_owned_reacts_after_socket_opens_and_releases(self):
         script = r"""
 global.window = {setInterval: () => 1, clearInterval: () => {}};

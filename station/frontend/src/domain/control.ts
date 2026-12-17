@@ -3,11 +3,16 @@ export interface ManualInput {
   left_x: number; forward: number; left_trigger: number; right_trigger: number
   button_y: boolean; button_a: boolean; dpad_left: boolean; dpad_right: boolean; button_b: boolean
 }
+export interface SentSummary {
+  control_id: string; session_id: string; sent_id: string; age_ms: number
+  left_pct: number; right_pct: number; pitch_rpm: number; roll_rpm: number; rudder_deg: number
+}
 export interface ControlSnapshot {
   enabled: boolean; phase: string; reason: string | null; source: string | null
   slot: number; occupied: boolean; owned: boolean; control_id: string | null
   device_session_id: string | null; lease_remaining_ms: number
   recording_error?: string | null
+  sent_summary?: SentSummary | null
   last_command: { success: boolean; error: string | null; packet: Record<string, number>; host_iso?: string } | null
 }
 export const neutralInput = (): ManualInput => ({ left_x: 0, forward: 0, left_trigger: 0, right_trigger: 0,
@@ -28,5 +33,34 @@ export function parseControl(value: unknown): ControlSnapshot | null {
       || !Object.values(command.packet).every(value => typeof value === 'number' && Number.isFinite(value))
       || (command.error !== null && typeof command.error !== 'string')) return null
   }
+  // 旧后台没有摘要。可选只读字段异常时丢弃该字段，不能借此推断已发送。
+  const sent = item.sent_summary as Partial<SentSummary> | null | undefined
+  if (sent != null && (typeof sent !== 'object' || typeof sent.sent_id !== 'string' || !sent.sent_id
+      || typeof sent.control_id !== 'string' || typeof sent.session_id !== 'string'
+      || !Number.isFinite(sent.age_ms) || sent.age_ms! < 0
+      || ![sent.left_pct, sent.right_pct].every(n => Number.isInteger(n) && Math.abs(n!) <= 100)
+      || !Number.isInteger(sent.pitch_rpm) || !Number.isInteger(sent.roll_rpm)
+      || !Number.isFinite(sent.rudder_deg) || Math.abs(sent.rudder_deg!) > 45)) {
+    return { ...value as ControlSnapshot, sent_summary: null }
+  }
   return value as ControlSnapshot
+}
+
+// 同一控制包再次出现在快照里也不能让年龄归零。只在本机拥有本次接管时读出。
+export function commandReadout(state: ControlSnapshot | null, session: string | null, elapsedMs: number) {
+  const sent = state?.sent_summary
+  if (!state?.owned || !state.occupied || state.phase !== 'ACTIVE' || !session
+      || session !== state.device_session_id || state.last_command?.success !== true
+      || !sent || sent.control_id !== state.control_id || sent.session_id !== session
+      || !Number.isFinite(elapsedMs)) return null
+  const age = Math.max(sent.age_ms, elapsedMs)
+  if (age >= 500) return { stale: true, age, values: [] }
+  const signed = (value: number, decimals = 0) => (value > 0 ? '+' : '') + value.toFixed(decimals)
+  const values = [
+    signed(sent.left_pct) + '%', signed(sent.right_pct) + '%',
+    sent.pitch_rpm === 0 ? '停止' : sent.pitch_rpm < 0 ? '向前' : '向后',
+    sent.roll_rpm === 0 ? '停止' : sent.roll_rpm > 0 ? '正向' : '负向',
+    signed(sent.rudder_deg, 1) + '°',
+  ]
+  return { stale: false, age, values }
 }

@@ -1,0 +1,66 @@
+import { computed, ref, watch, type Ref } from 'vue'
+import type { TelemetrySample } from '../types'
+import { estimateReady, topics, travelDisplay } from '../domain/fields'
+import { batterySummary } from '../domain/monitoring'
+
+interface NoticeState {
+  session: string | null; coreLive: boolean; error: string | null; device: string
+  telemetry: Record<string, TelemetrySample>; controlIssue: string | null; gamepadLost: boolean
+  recording: string | null
+}
+interface Notice { key: string; text: string; important: boolean; since: number; hidden: boolean }
+
+export function collectNotices(state: NoticeState) {
+  const notices: Pick<Notice, 'key' | 'text' | 'important'>[] = []
+  function add(id: string, text: string, important = true) {
+    notices.push({ key: (state.session ?? 'offline') + '/' + id, text, important })
+  }
+  if (state.error) add('backend', state.error)
+  if (state.coreLive && ['disconnected', 'error'].includes(state.device)) {
+    add('link', state.device === 'error' ? '设备连接异常' : '设备连接中断')
+  }
+  if (state.controlIssue) {
+    const lost = /手柄断开|采集失败|手柄输入样本过期/.test(state.controlIssue)
+    if (lost && state.gamepadLost) add('gamepad', '手柄信号中断，已退出接管')
+    if (!lost) add('manual/' + state.controlIssue, state.controlIssue, /发送失败|释放失败/.test(state.controlIssue))
+  }
+  if (state.recording) add('record', '记录异常 · ' + state.recording)
+  if (state.coreLive && state.device === 'connected') {
+    const samples = state.telemetry
+    const battery = batterySummary(samples.ugbat)
+    if (battery.notice) add('battery/' + battery.label, battery.notice)
+    const stale = topics.filter(t => t.key !== 'ugbat' && samples[t.key] && !samples[t.key].fresh)
+    if (stale.length) add('stale/' + stale.map(t => t.key).join('.'), '遥测超时 · ' + stale.map(t => t.label).join('、'))
+    const invalid = topics.filter(t => Object.values(samples[t.key]?.invalid_fields ?? {}).includes('non_finite'))
+    if (invalid.length) add('invalid/' + invalid.map(t => t.key).join('.'), '遥测数值异常 · ' + invalid.map(t => t.label).join('、'))
+    if (samples.ugekf?.fresh && !estimateReady(samples.ugekf)) add('estimate', '姿态估计未就绪')
+    for (const key of ['stroke_percent', 'roll_percent'] as const) {
+      const axis = travelDisplay(samples.ugwrm, key)
+      if (axis.outside) add(key, (key === 'roll_percent' ? '横滚轴' : '俯仰轴') + '位置 ' + axis.label + '%，超出标定范围')
+    }
+  }
+  return notices
+}
+
+export function useNotices(input: Ref<NoticeState>, now: Ref<number>) {
+  const notices = ref<Notice[]>([])
+  // 数值更新不重置计时，也不弹出同一条已收起的告警。条件消失后才允许重新提醒。
+  watch(() => collectNotices(input.value), changes => {
+    const previous = new Map(notices.value.map(n => [n.key, n]))
+    notices.value = changes.map(item => {
+      const old = previous.get(item.key)
+      return { ...item, since: old?.since ?? now.value, hidden: old?.hidden ?? false }
+    })
+  }, { immediate: true })
+  const active = computed(() => notices.value.filter(n => n.important || now.value - n.since < 4000))
+  const visible = computed(() => active.value.filter(n => !n.hidden).sort((a, b) =>
+    Number(b.important) - Number(a.important) || b.since - a.since))
+  function dismiss(key: string) {
+    const item = notices.value.find(n => n.key === key)
+    if (item) item.hidden = true
+  }
+  function restore() {
+    for (const item of notices.value) item.hidden = false
+  }
+  return { active, visible, dismiss, restore }
+}
