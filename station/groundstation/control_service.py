@@ -6,6 +6,7 @@ import math
 import threading
 import time
 import uuid
+from collections import deque
 from copy import deepcopy
 from dataclasses import asdict, replace
 from typing import Callable
@@ -21,6 +22,11 @@ from .models import utc_now_iso
 
 
 LEASE_S = 0.5
+# UGWRM 不回显请求号。给 5 Hz 的设备报告留出约五拍，超时只表示尚未确认。
+CALIBRATION_WAIT_S = 1.0
+_CALIBRATION_FIELDS = ("calib_state", "calib_fail", "home_state", "home_fail",
+                       "roll_home_state", "roll_home_fail", "calib_hold", "roll_valid")
+_CALIBRATION_LIMITS = (4, 4, 4, 7, 7, 8, 1, 1)
 _AXES = ("left_x", "forward", "left_trigger", "right_trigger")
 _BUTTONS = ("button_y", "button_a", "dpad_left", "dpad_right", "button_b")
 
@@ -56,6 +62,14 @@ class ManualControlService:
         self._reason = None
         self._shutdown_error = None
         self._recording_error = None
+        # 只保存本次设备连接的一次性请求。没有续租、重发队列或跨重连恢复。
+        self._calibration_session = None
+        self._calibration_revision = uuid.uuid4().hex
+        self._calibration_ids = deque(maxlen=256)
+        self._calibration_report = None
+        self._calibration_pending = None
+        self._calibration_phase = "idle"
+        self._calibration_request = None
 
     def start(self):
         if not self.enabled or self._thread is not None:
@@ -81,6 +95,46 @@ class ManualControlService:
         else:
             self.release(None, "核心退出")
 
+    def _sent_summary(self):
+        """只解读当前会话确实写出的连续包。显示的是指令，不推断艇端动作。"""
+        event = self._last_command
+        if (self._phase != "ACTIVE" or self._session is None or not event or
+                event.get("success") is not True or event.get("session_id") != self._device_session):
+            return None
+        context = event.get("context") or {}
+        end_ns = event.get("send_end_ns")
+        packet = event.get("packet") or {}
+        if (context.get("control_id") != self._control_id or context.get("phase") != "ACTIVE"
+                or type(end_ns) is not int or end_ns <= 0 or packet.get("eth_control_flag") != 1):
+            return None
+        config = self._session.config
+        # 协议保留了 speed_rpm 这个历史名字，两路推进实际写入的是百分比。
+        speeds = []
+        for key, direction, forward in (
+                ("thrustmotor1se_speed_rpm", "thrustmotor_direction", config.motor1_forward_dir),
+                ("thrustmotor2se_speed_rpm", "thrustmotor_direction2", config.motor2_forward_dir)):
+            value, bit = packet.get(key), packet.get(direction)
+            if type(value) is not int or not 0 <= value <= config.max_percent or bit not in (0, 1):
+                return None
+            speeds.append(value if bit == forward else -value)
+        if not config.motor1_is_left:
+            speeds.reverse()
+        axes = []
+        for name, rpm in (("pitch", config.pitch_rpm), ("roll", config.roll_rpm)):
+            value = packet.get(name + "motor_speed_rpm")
+            if (type(value) is not int or value not in (-rpm, 0, rpm)
+                    or packet.get(name + "motor_enable") != int(value != 0)):
+                return None
+            axes.append(value)
+        rudder = packet.get("rudder_angle_cdeg")
+        age_ms = (self.clock() - end_ns / 1e9) * 1000
+        if type(rudder) is not int or abs(rudder) > 4500 or age_ms < 0:
+            return None
+        return {"control_id": self._control_id, "session_id": self._device_session,
+                "sent_id": str(end_ns), "age_ms": int(age_ms),
+                "left_pct": speeds[0], "right_pct": speeds[1],
+                "pitch_rpm": axes[0], "roll_rpm": axes[1], "rudder_deg": rudder / 100}
+
     def snapshot(self, owner=None):
         with self._lock:
             return {"enabled": self.enabled, "phase": self._phase, "reason": self._reason,
@@ -91,7 +145,159 @@ class ManualControlService:
                     "lease_remaining_ms": max(0, int((self._deadline - self.clock()) * 1000))
                                           if self._owner else 0,
                     "last_command": deepcopy(self._last_command),
+                    "sent_summary": self._sent_summary(),
+                    "calibration": self._observe_calibration(),
                     "recording_error": self._recording_error}
+
+    def _calibration_event(self, kind, **data):
+        """日志按设备连接归档。校准独立于最近的手动 control_id。"""
+        if not self._calibration_session or self.link is None:
+            return
+        try:
+            self.link.record_control(self._calibration_session, {
+                "type": "calibration." + kind, "session_id": self._calibration_session,
+                "request_id": self._calibration_request, "host_iso": utc_now_iso(),
+                "t_ns": time.monotonic_ns(), **data})
+        except Exception as exc:
+            self._recording_error = str(exc) or type(exc).__name__
+
+    def _observe_calibration(self, observation=None):
+        """调用者持有控制锁。按设备报告推进状态，不能把 sendall 成功或世代增加当成执行确认。"""
+        device, ctl, wrm = observation or self.store.control_observation(calibration=True)
+        session = device["session_id"] if device["status"] == "connected" else None
+        if session != self._calibration_session:
+            self._calibration_session = session
+            self._calibration_revision = uuid.uuid4().hex
+            self._calibration_ids.clear()
+            self._calibration_report = self._calibration_pending = self._calibration_request = None
+            self._calibration_phase = "idle"
+        enabled = (self.enabled and not self._stop.is_set() and not self._shutdown_error
+                   and callable(getattr(self.link, "send_worm_calibration", None)))
+        generation, row, stamp = wrm
+        row = row or {}
+        report = tuple(row.get(k) for k in _CALIBRATION_FIELDS)
+        schema3 = type(row.get("schema")) is int and row["schema"] == 3
+        valid = schema3 and all(type(v) is int and 0 <= v <= high
+                                for v, high in zip(report, _CALIBRATION_LIMITS))
+        fresh = bool(session and valid and stamp is not None)
+        previous, phase = self._calibration_report, self._calibration_phase
+        pending = self._calibration_pending
+        # 晚到的取消会清掉已完成的横滚参考。只要见到更新的明确终态，
+        # 即使当前已经停流也不能继续沿用旧的“校准中”允许取消。
+        if session and valid:
+            self._calibration_report = report
+            if pending and generation > pending["generation"]:
+                if report[0] == 1 and pending["action"] == "start":
+                    self._calibration_phase, self._calibration_pending = "running", None
+                elif report[0] in (2, 3, 4) and report != pending["before"]:
+                    self._calibration_phase, self._calibration_pending = "reported", None
+                    self._calibration_revision = uuid.uuid4().hex
+            elif not pending and report != previous:
+                # 终端或另一客户端触发的校准也应当可见。一次操作内的分轴变化不换取消凭据。
+                if report[0] == 1:
+                    if not previous or previous[0] != 1:
+                        self._calibration_revision = uuid.uuid4().hex
+                        self._calibration_phase = "running"
+                else:
+                    self._calibration_revision = uuid.uuid4().hex
+                    self._calibration_phase = "reported" if report[0] else "idle"
+        if self._calibration_pending and self.clock() - pending["time"] >= CALIBRATION_WAIT_S:
+            self._calibration_phase = "unconfirmed" if pending["action"] == "start" else "cancel_unconfirmed"
+            # 同样的终态不能算本次成功。只有新鲜、更新过的设备状态可解除等待。
+            # 未收到新报告时，保留显式取消途径，不能因超时自行接管。
+            if fresh and generation > pending["generation"] and stamp >= pending["time"] + CALIBRATION_WAIT_S:
+                self._calibration_pending = None
+                self._calibration_revision = uuid.uuid4().hex
+        if self._calibration_request and (phase != self._calibration_phase or
+                                           (valid and report != previous)):
+            self._calibration_event("observed", phase=self._calibration_phase,
+                                    generation=generation, report=self._calibration_report)
+
+        pending = self._calibration_pending
+        running = self._calibration_report is not None and self._calibration_report[0] == 1
+        busy = bool(pending or running)
+        cancel = bool(enabled and session and self._owner is None and
+                      ((pending and pending["action"] == "start") or (running and not pending)))
+        reason = None
+        if not enabled:
+            reason = "只读模式，请使用 URGC-Control.cmd 启动后台"
+        elif not session:
+            reason = "等待设备连接"
+        elif self._owner is not None:
+            reason = "请先退出遥控接管"
+        elif busy:
+            reason = "等待双轴校准结果"
+        elif not row or stamp is None or not ctl[1] or ctl[2] is None:
+            reason = "等待新的控制和双轴遥测"
+        elif not schema3:
+            reason = "当前设备未上报双轴校准状态"
+        elif not valid:
+            reason = "双轴校准状态不完整"
+        elif any(type(ctl[1].get(k)) is not int or ctl[1][k] != 0 for k in ("mode", "armed")):
+            reason = "请先关闭 PID 并确认已解除使能"
+        elif row["calib_hold"]:
+            reason = "校准保持中，请回中后重新接管"
+        return {"enabled": enabled, "device_session_id": session,
+                "revision": self._calibration_revision, "request_id": self._calibration_request,
+                "phase": self._calibration_phase, "fresh": fresh, "busy": busy,
+                "can_start": reason is None, "can_cancel": cancel, "reason": reason}
+
+    def _request_calibration(self, message):
+        """状态检查、请求去重和写出与接管串行。请求不会改变手动租约或取得遥控权。"""
+        status = self._observe_calibration()
+        action, request_id = message.get("action"), message.get("request_id")
+        session, revision = message.get("device_session_id"), message.get("revision")
+        fields = {"op", "seq", "action", "request_id", "device_session_id", "revision"}
+        if action == "start":
+            fields.add("confirmed")
+        if (action not in ("start", "cancel") or set(message) != fields
+                or not isinstance(request_id, str) or len(request_id) != 32
+                or any(c not in "0123456789abcdef" for c in request_id)):
+            raise ControlError("双轴校准请求格式错误")
+        if not session or session != status["device_session_id"]:
+            raise ControlError("设备连接已变化，请重新核对")
+        self._calibration_event("requested", request_id=request_id, action=action)
+        try:
+            if request_id in self._calibration_ids:
+                raise ControlError("校准请求已处理，请勿重复提交")
+            self._calibration_ids.append(request_id)
+            if action == "start" and message.get("confirmed") is not True:
+                raise ControlError("请先确认两轴可以移动")
+            if revision != status["revision"]:
+                raise ControlError("双轴状态已变化，请重新核对")
+            if not status["can_" + action]:
+                raise ControlError(status["reason"] if action == "start" else "当前没有可取消的校准")
+
+            before = {}
+
+            def guard():
+                # 判断和发送基线必须取自同一份反馈，不能在二次读取时漏掉终态。
+                observation = self.store.control_observation(calibration=True)
+                current = self._observe_calibration(observation)
+                if (session != current["device_session_id"] or revision != current["revision"]
+                        or not current["can_" + action]):
+                    return False
+                before.update(action=action, generation=observation[2][0],
+                              before=self._calibration_report, time=self.clock())
+                return True
+
+            result = self.link.send_worm_calibration(session, action, request_id, guard=guard)
+            if result.get("recording_error"):
+                self._recording_error = result["recording_error"]
+            if not result["success"] and result.get("send_start_ns") is None:
+                raise ControlError(result.get("error") or "校准请求写出失败，设备状态未知")
+            self._calibration_pending = before
+            self._calibration_request = request_id
+            self._calibration_revision = uuid.uuid4().hex
+            self._calibration_phase = "pending" if action == "start" else "cancelling"
+        except ControlError as exc:
+            if session == self._calibration_session:
+                self._calibration_event("rejected", request_id=request_id, action=action, reason=str(exc))
+            raise
+        if not result["success"]:
+            # sendall 抛错时对端仍可能收到完整帧。保留在途状态等连接收尾，不当作未发送。
+            self._calibration_phase = "unconfirmed" if action == "start" else "cancel_unconfirmed"
+            raise ControlError("写出校准请求时连接异常，艇端状态未知")
 
     def _event(self, kind, **data):
         if self.link is not None and self._device_session:
@@ -142,9 +348,14 @@ class ManualControlService:
             sequence = message.get("seq")
             if type(sequence) is not int or not 0 <= sequence <= 0x7FFFFFFF:
                 raise ControlError("控制消息序号无效")
+            if operation == "calibration":
+                self._request_calibration(message)
+                return self.snapshot(owner)
             if operation == "acquire":
                 if self._owner is not None:
                     raise ControlError("已有操作者接管")
+                if self._observe_calibration()["busy"]:
+                    raise ControlError("请等待双轴校准结束或取消校准")
                 source, slot = message.get("source"), message.get("slot", 0)
                 maximum = message.get("max_percent", 20)
                 if source not in {"browser", "gamepad"}:
@@ -170,6 +381,7 @@ class ManualControlService:
                 self._session = ManualControlSession(sample, config, now=self.clock())
                 self._owner, self._source, self._slot = owner, source, slot
                 self._device_session = device["session_id"]
+                self._calibration_revision = uuid.uuid4().hex
                 self._control_id = uuid.uuid4().hex
                 self._revoked.clear()
                 self._phase, self._reason, self._last_command = "WAIT_CENTER", None, None
@@ -230,6 +442,8 @@ class ManualControlService:
     def tick(self):
         """一拍读取最新输入和反馈；由同一共享状态机决定是否发送。"""
         with self._lock:
+            if self._calibration_pending or self._calibration_phase in ("running", "cancel_unconfirmed"):
+                self._observe_calibration()
             if self._session is None or self._owner is None:
                 return
             device, ctl, wrm = self.store.control_observation()

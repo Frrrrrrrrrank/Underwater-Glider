@@ -31,7 +31,7 @@ let detailController: AbortController | null = null
 let disposed = false
 const statusLabels = { idle: '等待会话', starting: '准备记录', recording: '正在记录', error: '记录异常', stopped: '记录停止' }
 const historyLabels: Record<HistoryStatus, string> = { recording: '正在记录', complete: '完整', incomplete: '不完整', unknown: '未确认' }
-const statusText = computed(() => !props.coreLive ? '核心离线' : !confirmed.value ? '状态未知' : !recording.value?.enabled ? '记录未启用' : statusLabels[recording.value.status])
+const statusText = computed(() => !props.coreLive ? '后台离线' : !confirmed.value ? '状态未知' : !recording.value?.enabled ? '记录未启用' : statusLabels[recording.value.status])
 const pageText = computed(() => history.value.total ? `${history.value.offset + 1}–${Math.min(history.value.offset + history.value.sessions.length, history.value.total)} / ${history.value.total}` : '0 个会话')
 function filename(path: string) { return path.split(/[\\/]/).pop() || path }
 function dateText(value: string | null) {
@@ -144,7 +144,7 @@ onUnmounted(() => { disposed = true; window.clearInterval(timer); controller?.ab
     <header class="panel-heading"><h2>会话记录</h2><div class="segmented recording-tabs" role="tablist" aria-label="记录范围"><button role="tab" :aria-selected="tab === 'current'" :class="{ selected: tab === 'current' }" @click="tab = 'current'">当前会话</button><button role="tab" :aria-selected="tab === 'history'" :class="{ selected: tab === 'history' }" @click="tab = 'history'">历史会话</button></div><span :class="coreLive && confirmed && recording?.status === 'recording' ? 'tone-ok' : requestError || recording?.status === 'error' ? 'tone-warn' : 'tone-muted'">{{ statusText }}</span></header>
     <div v-if="tab === 'current'" class="panel-scroll recording-content">
       <p v-if="requestError || recording?.last_error" class="inline-alert">{{ requestError ?? recording?.last_error }}</p>
-      <dl class="recording-details"><div><dt>会话编号</dt><dd class="mono">{{ recording?.session_id ?? '—' }}</dd></div><div><dt>开始时间</dt><dd>{{ recording?.started_at ? new Date(recording.started_at).toLocaleString('zh-CN', { hour12: false }) : '—' }}</dd></div><div><dt>核心电脑保存目录</dt><dd class="mono">{{ recording?.directory ?? '—' }}</dd></div><div><dt>原始报文 / 丢弃记录</dt><dd>{{ recording?.raw_lines ?? '—' }} / <span :class="recording?.dropped_records ? 'tone-bad' : ''">{{ recording?.dropped_records ?? '—' }}</span></dd></div></dl>
+      <dl class="recording-details"><div><dt>会话编号</dt><dd class="mono">{{ recording?.session_id ?? '—' }}</dd></div><div><dt>开始时间</dt><dd>{{ recording?.started_at ? new Date(recording.started_at).toLocaleString('zh-CN', { hour12: false }) : '—' }}</dd></div><div><dt>记录目录</dt><dd class="mono">{{ recording?.directory ?? '—' }}</dd></div><div><dt>原始报文 / 丢弃记录</dt><dd>{{ recording?.raw_lines ?? '—' }} / <span :class="recording?.dropped_records ? 'tone-bad' : ''">{{ recording?.dropped_records ?? '—' }}</span></dd></div></dl>
       <table class="data-table"><thead><tr><th>记录项</th><th>文件名</th><th class="numeric">记录行数</th></tr></thead><tbody><tr v-for="(file, key) in recording?.files ?? {}" :key="key"><td>{{ key }}</td><td class="mono break-word" :title="file">{{ filename(file) }}</td><td class="numeric mono">{{ recording?.rows[key] ?? '—' }}</td></tr></tbody></table>
       <p v-if="!recording || Object.keys(recording.files).length === 0" class="empty-message">暂无记录</p>
     </div>
@@ -187,13 +187,13 @@ onUnmounted(() => { disposed = true; window.clearInterval(timer); controller?.ab
 .session-table th:nth-child(2) { width: 14%; }
 .session-table th:last-child { width: 13%; }
 .session-table th, .session-table td { padding: 8px 10px; }
-.session-table tr.selected { background: #30203e; }
+.session-table tr.selected { background: var(--selected); }
 .session-select { display: block; text-align: left; width: 100%; border: 0; background: transparent; padding: 0; }
 .session-select span, .session-select small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-select small { margin-top: 5px; font-size: 10px; color: var(--muted); }
 .file-table th:first-child { width: 65%; }
 .file-table th, .file-table td { padding: 8px 5px; }
 .file-table { font-size: 11px; }
-.file-table a { color: var(--blue); }
+.file-table a { color: var(--violet); }
 .history-detail .empty-message, .history-list .empty-message { padding: 12px; }
 </style>

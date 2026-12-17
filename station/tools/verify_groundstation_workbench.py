@@ -110,6 +110,32 @@ class DevTools:
             raise AssertionError(result["exceptionDetails"])
         return result.get("result", {}).get("value")
 
+    async def view_point(self, mode):
+        """用可点击区域取坐标，不能让图标或圆片截走指针。"""
+        point = await self.evaluate("""(() => {
+            const e = document.querySelector('[data-view-mode=""" + mode + """]');
+            const r = e.getBoundingClientRect(), x = r.x + r.width / 2, y = r.y + r.height / 2;
+            // 核对原始尺寸，在缩放后的屏幕坐标上做命中测试。
+            return e.offsetWidth >= 32 && e.offsetHeight >= 32 && document.elementFromPoint(x, y) === e ? {x, y} : null;
+        })()""")
+        if not point:
+            raise AssertionError("主画面选择区不可点击 " + mode)
+        return point
+
+    async def expect_view(self, mode, *, preview=False, focus_ring=None):
+        state = await self.evaluate("""(() => {
+            const rail = document.querySelector('.view-switch');
+            return {mode:rail.querySelector('input:checked')?.value, map:!!document.querySelector('.relative-track'),
+                    preview:rail.classList.contains('dragging'),
+                    ring:getComputedStyle(rail).outlineStyle !== 'none',
+                    center:parseFloat(getComputedStyle(rail).getPropertyValue('--thumb-x'))};
+        })()""")
+        if (state['mode'] != mode or state['map'] != (mode == 'map') or state['preview'] != preview
+                or (focus_ring is not None and state['ring'] != focus_ring)
+                or (not preview and state['center'] != (25 if mode == 'video' else 75))):
+            raise AssertionError({'expected_view': mode, 'dragging': preview, 'focus_ring': focus_ring, 'actual': state})
+        return state['center']
+
 
 class LocalFixtureLink:
     """仅提供长文件名界面夹具，不打开任何设备端口或写记录文件。"""
@@ -147,9 +173,9 @@ class LocalFixtureGamepad:
         return self.running
 
     def snapshot(self, index):
-        if index == 3:
-            return GamepadSnapshot(index=index, error="本地测试：此槽位无手柄")
         mode = self.fixture_mode.get('gamepad', 'pressed')
+        if index == 3 or (mode == 'only_first' and index != 0):
+            return GamepadSnapshot(index=index, error="手柄未连接")
         sampled_at = time.monotonic() - (1.0 if mode == 'stale' and index == 0 else 0.0)
         values = {}
         if index == 0 and mode != 'released':
@@ -194,6 +220,75 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
             raise AssertionError({'theme': theme})
         results = [{'theme': theme}]
 
+        async def switch_theme(expected):
+            await cdp.evaluate("document.querySelector('[data-testid=theme-toggle]').click()")
+            await asyncio.sleep(.16)  # 等待按钮颜色过渡结束，不把中间帧当作最终颜色
+            if await cdp.evaluate('document.documentElement.dataset.theme') != expected:
+                raise AssertionError('主题切换未生效 ' + expected)
+            if not await cdp.evaluate("""(() => {
+                const button = document.querySelector('[data-testid=theme-toggle]');
+                const dark = document.documentElement.dataset.theme === 'dark';
+                return !button.textContent.trim() && button.ariaLabel === (dark ? '切换为日光浅灰' : '切换为紫黑')
+                    && button.title === button.ariaLabel && !!button.querySelector('svg circle') === dark
+                    && button.querySelector('svg path') && button.offsetWidth >= 32 && button.offsetHeight >= 32;
+            })()"""):
+                raise AssertionError('主题按钮的图标、名称或点击区域不符 ' + expected)
+
+        async def reload_theme(expected):
+            await cdp.evaluate('window.beforeReload = true')
+            await cdp.call('Page.reload')
+            for _ in range(50):
+                await asyncio.sleep(.1)
+                if await cdp.evaluate("""!window.beforeReload &&
+                        document.querySelector('[data-testid=workbench]')?.dataset.coreLive === 'true'"""):
+                    break
+            else:
+                raise AssertionError('刷新工作台后未恢复测试遥测')
+            if await cdp.evaluate('document.documentElement.dataset.theme') != expected:
+                raise AssertionError('主题初始化错误 ' + expected)
+
+        async def daylight_shot(name):
+            await switch_theme('daylight')
+            shot = await cdp.call('Page.captureScreenshot', format='png')
+            (output / (name + '-daylight.png')).write_bytes(base64.b64decode(shot['data']))
+            await switch_theme('dark')
+
+        # 仅在隔离的测试配置目录中刷新。禁用存储时，读取、写入两条路径都要能退回本页状态。
+        await switch_theme('daylight')
+        await reload_theme('daylight')
+        blocked = await cdp.call('Page.addScriptToEvaluateOnNewDocument', source="""
+            Object.defineProperty(window, 'localStorage', {get() { throw new DOMException('disabled', 'SecurityError') }})
+        """)
+        await reload_theme('dark')
+        await switch_theme('daylight')
+        await cdp.call('Page.removeScriptToEvaluateOnNewDocument', identifier=blocked['identifier'])
+        await reload_theme('daylight')
+        await switch_theme('dark')
+        if not await cdp.evaluate("""document.querySelector('.ethernet-icon[aria-label=以太网]')?.getBoundingClientRect().width >= 20
+                && getComputedStyle(document.querySelector('.situation-view')).backgroundColor === 'rgb(0, 0, 0)'"""):
+            raise AssertionError('缺少网线图标或默认仪表底色异常')
+        results.append({'theme_reload_and_storage_denied': True, 'ethernet_icon': True})
+
+        # 原生键盘导航与减少动态效果独立于指针拖动。这里只用按键，不改 Vue 状态。
+        if not await cdp.evaluate("""(() => {
+            const group = document.querySelector('.view-switch[role=radiogroup]');
+            const names = [...group.querySelectorAll('input[type=radio]')].map(e => e.title === e.ariaLabel && e.title);
+            return names.join() === '视频,地图' && !group.innerText.trim() && group.querySelectorAll('svg').length === 2;
+        })()"""):
+            raise AssertionError('主画面选项缺少可访问名称或图标')
+        await cdp.call('Emulation.setEmulatedMedia', features=[{'name': 'prefers-reduced-motion', 'value': 'reduce'}])
+        await cdp.evaluate("document.querySelector('[data-view-mode=video]').focus()")
+        for key, code, target in [('ArrowRight', 39, 'map'), ('ArrowLeft', 37, 'video')]:
+            for kind in ('keyDown', 'keyUp'):
+                await cdp.call('Input.dispatchKeyEvent', type=kind, key=key, code=key, windowsVirtualKeyCode=code)
+            await cdp.expect_view(target, focus_ring=True)
+            if (await cdp.evaluate("document.activeElement.dataset.viewMode") != target
+                    or await cdp.evaluate("getComputedStyle(document.querySelector('.view-switch .thumb')).transitionDuration") != '0s'):
+                raise AssertionError('键盘焦点或减少动态效果异常')
+        await cdp.call('Emulation.setEmulatedMedia', features=[])
+        await cdp.evaluate("document.activeElement.blur()")
+        results.append({'icon_only_theme': True, 'view_radio_keyboard_and_reduced_motion': True})
+
         async def assert_estimator_ready(expected):
             state = await cdp.evaluate("""(() => {
                 const e = document.querySelector('[data-testid=freshness-status]');
@@ -201,6 +296,46 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
             })()""")
             if state['ready'] != str(expected).lower() or state['text'] != ('估计就绪' if expected else '估计未就绪'):
                 raise AssertionError({'estimator_expected': expected, 'actual': state})
+
+        async def panel_geometry():
+            await asyncio.sleep(.22)  # 侧栏入场后读终值，避免把过渡帧当成画面缩放
+            return await cdp.evaluate("""(() => {
+                const rect = selector => document.querySelector(selector).getBoundingClientRect();
+                const view = rect('.situation-view'), hud = rect('.attitude');
+                const panel = rect('.operation-panel'), compass = rect('.heading-instrument');
+                const strip = rect('.home-telemetry');
+                return {x: view.x, width: view.width,
+                    centered: Math.abs(hud.x+hud.width/2-view.x-view.width/2)<1,
+                    clear: (!panel.width || compass.right <= panel.left) &&
+                           compass.bottom <= strip.top + 1 && strip.bottom <= innerHeight + 1,
+                    metrics: document.querySelectorAll('.home-metric').length};
+            })()""")
+
+        async def check_panels(width):
+            async def press(test):
+                await cdp.evaluate("document.querySelector('[data-testid=" + test + "]').click()")
+                return await panel_geometry()
+
+            pinned = await panel_geometry()
+            for edge in ('right', 'left'):
+                hidden = await press(edge + '-pin')
+                floating = await press(edge + '-open')
+                if hidden != floating or hidden['width'] <= pinned['width']:
+                    raise AssertionError({'edge': edge, 'hidden': hidden, 'floating': floating, 'pinned': pinned})
+                for geometry in (floating, pinned):
+                    if not geometry['centered'] or not geometry['clear'] or geometry['metrics'] != 8:
+                        raise AssertionError({'instrument_layout': geometry, 'edge': edge})
+                # 真实指针进出临时面板；没有按键或点击时必须收起。
+                await cdp.call('Input.dispatchMouseEvent', type='mouseMoved', x=width//2, y=254)
+                await cdp.call('Input.dispatchMouseEvent', type='mouseMoved', x=width-42 if edge == 'right' else 40, y=250)
+                await cdp.call('Input.dispatchMouseEvent', type='mouseMoved', x=width//2, y=266)
+                await asyncio.sleep(.35)
+                if not await cdp.evaluate("!!document.querySelector('[data-testid=" + edge + "-open]')"):
+                    raise AssertionError('离开后侧栏没有收起 ' + edge)
+                await press(edge + '-open')
+                if await press(edge + '-pin') != pinned:
+                    raise AssertionError('固定侧栏后没有恢复画幅 ' + edge)
+            results.append({'both_panels_overlay_or_reserve': True, 'width': width})
 
         for width, height in ((1366, 768), (1920, 1080), (1280, 720)):
             await cdp.call("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=1, mobile=False)
@@ -231,11 +366,36 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
                 if redundant_copy:
                     raise AssertionError({'redundant_copy': redundant_copy, 'tab': tab})
                 results.append({"tab": tab, **bounds})
+                # 切换的是显示偏好，页签、姿态变换、顶栏和整页尺寸不应变化。
+                transform = await cdp.evaluate("document.querySelector('.pitch-ladder')?.getAttribute('transform')")
+                await switch_theme('daylight')
+                if not await cdp.evaluate("""(() => {
+                    const root = document.documentElement, bar = document.querySelector('.topbar');
+                    return root.scrollWidth <= innerWidth && root.scrollHeight <= innerHeight
+                        && bar.scrollWidth <= bar.clientWidth && bar.querySelector('.remote').getBoundingClientRect().right <= innerWidth
+                        && getComputedStyle(document.body).backgroundColor === 'rgb(236, 238, 241)'
+                        && document.querySelector('[data-testid=theme-toggle]').ariaLabel === '切换为紫黑';
+                })()""") or await cdp.evaluate("document.querySelector('nav [aria-current=page]').innerText.trim()") != tab:
+                    raise AssertionError({'daylight_layout': tab, 'width': width})
+                if tab == '主页':
+                    if (not await cdp.evaluate("""(() => {
+                        const css = selector => getComputedStyle(document.querySelector(selector));
+                        return css('.situation-view').backgroundColor === 'rgb(255, 255, 255)'
+                            && css('.pitch-ladder .horizon').stroke === 'rgb(21, 20, 27)'
+                            && css('.vehicle-reticle').stroke === 'rgb(83, 16, 131)'
+                            && css('.heading-pointer').fill === css('.vehicle-reticle').stroke;
+                    })()""") or transform != await cdp.evaluate("document.querySelector('.pitch-ladder').getAttribute('transform')")):
+                        raise AssertionError('浅色仪表颜色或姿态变化异常')
+                if tab == '主页' or width == 1280:
+                    screenshot = await cdp.call('Page.captureScreenshot', format='png')
+                    (output / ('daylight-%s-%d.png' % (tab, width))).write_bytes(base64.b64decode(screenshot['data']))
+                await switch_theme('dark')
                 if tab == '主页':
                     if not await cdp.evaluate("document.querySelector('[data-testid=home-attitude]').dataset.valid === 'true'"):
                         raise AssertionError('主页姿态仪未使用有效估计')
                     screenshot = await cdp.call('Page.captureScreenshot', format='png')
                     (output / ('home-%dx%d-test-fixture.png' % (width, height))).write_bytes(base64.b64decode(screenshot['data']))
+                    await check_panels(width)
                     if await cdp.evaluate("!!document.querySelector('[data-home-action]')"):
                         raise AssertionError('主页仍保留未实现的操作方案入口')
                     readouts = await cdp.evaluate("""['attitude', 'heading'].map(name => {
@@ -282,8 +442,17 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
                             raise AssertionError({'home_panel_clipped': panel_bounds, 'panel': panel,
                                                   'width': width, 'height': height})
                         if action == 'calibration' and width == 1366:
+                            if not await cdp.evaluate(r"""document.querySelector('[data-testid=start-calibration]')?.disabled &&
+                                    /只读[\s\S]*退出后台[\s\S]*URGC-Control[.]cmd/.test(document.querySelector('[data-testid=calibration-hint]').innerText)"""):
+                                raise AssertionError('只读模式没有正确提示先退出原后台')
                             screenshot = await cdp.call('Page.captureScreenshot', format='png')
                             (output / 'home-homing-test-fixture.png').write_bytes(base64.b64decode(screenshot['data']))
+                            await cdp.evaluate("document.querySelector('[data-home-tab=manual]').click()")
+                            await asyncio.sleep(.2)
+                            if not await cdp.evaluate(r"""/退出后台[\s\S]*URGC-Control[.]cmd/.test(document.querySelector('.manual-details').innerText)
+                                    && document.querySelector('[data-testid=control-acquire]')?.disabled"""):
+                                raise AssertionError('遥控提示漏掉先退出只读后台，或错误开放了接管')
+                            await cdp.evaluate("document.querySelector('.close-remote').click()")
                         if action in ('navigation', 'rdss'):
                             screenshot = await cdp.call('Page.captureScreenshot', format='png')
                             (output / ('home-%s-%dx%d-test-fixture.png' % (action, width, height))).write_bytes(base64.b64decode(screenshot['data']))
@@ -420,12 +589,150 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
 
         # 监测页使用独立样本有效位，旧协议回退与停流恢复可在浏览器中复验。
         await cdp.evaluate("[...document.querySelectorAll('.navigation nav button')].find(b => b.textContent.trim() === '主页').click()")
+        fixture_mode['monitor_case'] = 'track'
+        pos = await cdp.view_point('map')
+        for kind, buttons in [('mousePressed', 1), ('mouseReleased', 0)]:
+            await cdp.call('Input.dispatchMouseEvent', type=kind, button='left', buttons=buttons, clickCount=1, **pos)
+        await cdp.expect_view('map')
+        await asyncio.sleep(2.8)
+        plotted = await cdp.evaluate("""(() => {
+            const root = document.querySelector('.relative-track');
+            return !!root?.querySelector('[data-testid=track-position]') &&
+                root.innerText.includes('相对轨迹 · 无底图') &&
+                [...root.querySelectorAll('path')].some(p => p.getAttribute('d').split('L').length>10) &&
+                document.querySelector('.position-pair').dataset.aided === 'true';
+        })()""")
+        if not plotted or not (await panel_geometry())['clear']:
+            raise AssertionError('本次 EKF 轨迹缺失或仪表未避让侧栏')
+        screenshot = await cdp.call('Page.captureScreenshot', format='png')
+        (output / 'map-1280-test-fixture.png').write_bytes(base64.b64decode(screenshot['data']))
+        await daylight_shot('map-1280')
+        if not await cdp.evaluate("!!document.querySelector('[data-testid=track-position]')"):
+            raise AssertionError('主题切换后 EKF 当前位置丢失')
+        store.set_link(LinkStatus.DISCONNECTED)
+        await asyncio.sleep(.4)
+        if not await cdp.evaluate("""(() => {
+            const map=document.querySelector('.relative-track');
+            const scale=map.querySelector('[data-testid=track-scale]').getBoundingClientRect();
+            const warning=document.querySelector('.notice-bar')?.getBoundingClientRect();
+            return !map.querySelector('[data-testid=track-position]') && map.innerText.includes('历史轨迹')
+                && [...map.querySelectorAll('path')].some(p=>p.getAttribute('d').split('L').length>10)
+                && warning && scale.bottom<warning.top;
+        })()"""):
+            raise AssertionError('断线后轨迹或比例尺不可见，或仍显示当前位置')
+        store.set_link(LinkStatus.CONNECTED, peer='LOCAL TEST FIXTURE', session_id='browser-verification-only')
+        fixture_mode['monitor_case'] = 'gps_history'
+        await asyncio.sleep(.45)
+        if not await cdp.evaluate("document.querySelector('.position-pair.subdued')?.innerText.includes('11.80')"):
+            raise AssertionError('失去 GPS 辅助时未保留灰色惯性位置')
+        fixture_mode['monitor_case'] = 'gps_no_fix'
+        await asyncio.sleep(.45)
+        if await cdp.evaluate("!!document.querySelector('[data-testid=track-position]') || !document.querySelector('.position-pair').innerText.includes('—')"):
+            raise AssertionError('原点无效时仍将历史轨迹当作当前位置')
+        await cdp.evaluate("document.querySelector('[data-view-mode=video]').click()")
+        fixture_mode['monitor_case'] = 'travel_outside'
+        await asyncio.sleep(.45)
+        if not await cdp.evaluate("""(() => {
+            const text=document.querySelector('.notices')?.innerText || '';
+            const pitch=document.querySelector('[data-testid=home-metric-stroke_percent]');
+            const track=document.querySelector('[data-testid=pitch-track]');
+            return document.querySelector('[data-testid=home-metric-roll_percent] .tone-bad')?.innerText.includes('-52.96')
+                && pitch.innerText.includes('103.00') && !pitch.querySelector('.tone-bad')
+                && track.textContent.includes('103.00%') && !track.querySelector('i') && !track.classList.contains('tone-bad')
+                && text.includes('横滚轴低于标定下限 52.96%') && !text.includes('俯仰轴');
+        })()"""):
+            raise AssertionError('103% 应保留原值且不报警，横滚 −52.96% 应单独报警')
+        screenshot = await cdp.call('Page.captureScreenshot', format='png')
+        (output / 'travel-warning-1280-test-fixture.png').write_bytes(base64.b64decode(screenshot['data']))
+        await cdp.evaluate("document.querySelector('[data-home-tab=calibration]').click()")
+        fixture_mode['monitor_case'] = 'travel_alarm_threshold'
+        await asyncio.sleep(.45)
+        if not await cdp.evaluate("""(() => {
+            const warnings=[...document.querySelectorAll('[data-testid=home-calibration-panel] dd.tone-bad')];
+            const text=document.querySelector('.notices')?.innerText || '';
+            return ['-5.00','105.00'].every(value=>warnings.some(e=>e.textContent.includes(value)))
+                && text.includes('横滚轴低于标定下限 5.00%') && text.includes('俯仰轴高于标定上限 5.00%')
+                && document.querySelectorAll('.worm-track.tone-bad').length===2
+                && !document.querySelector('.worm-track i')
+                && document.querySelectorAll('.home-metric .tone-bad').length===2;
+        })()"""):
+            raise AssertionError('−5% 和 105% 必须在侧栏、底栏、监控页与提醒中同时报警')
+        screenshot = await cdp.call('Page.captureScreenshot', format='png')
+        (output / 'travel-threshold-1280.png').write_bytes(base64.b64decode(screenshot['data']))
+        for mode in ('daylight', 'dark'):
+            await switch_theme(mode)
+            if not await cdp.evaluate("""(() => {
+                const alarms=[...document.querySelectorAll('.notice-bar.notice-alarm')];
+                const red=getComputedStyle(document.querySelector('.home-metric .tone-bad')).color;
+                const [r,g,b]=red.match(/[0-9]+/g).map(Number);
+                return r>g+75 && r>b+75 && alarms.length===2 && alarms.every(el=>
+                    getComputedStyle(el).color===red &&
+                    getComputedStyle(el.querySelector('.notice-link')).textDecorationLine.includes('underline'));
+            })()"""):
+                raise AssertionError('行程报警与读数未同步标红，或诊断入口缺少下划线 ' + mode)
+            if mode == 'daylight':
+                screenshot = await cdp.call('Page.captureScreenshot', format='png')
+                (output / 'travel-threshold-1280-daylight.png').write_bytes(base64.b64decode(screenshot['data']))
+        await cdp.evaluate("[...document.querySelectorAll('nav button')].find(b=>b.textContent.trim()==='运行监控').click()")
+        await asyncio.sleep(.25)
+        if not await cdp.evaluate("""[...document.querySelectorAll('.worm-track .outside-text')].every(e =>
+                e.offsetWidth>0 && e.scrollWidth<=e.clientWidth && e.innerText.includes('5.00%'))"""):
+            raise AssertionError('运行监控的越界值被截断')
+        await cdp.evaluate("[...document.querySelectorAll('nav button')].find(b=>b.textContent.trim()==='主页').click()")
+        fixture_mode['monitor_case'] = 'travel_feedback_lost'
+        await asyncio.sleep(.45)
+        if not await cdp.evaluate("""(() => {
+            const text = document.querySelector('.notices')?.innerText || '';
+            return text.includes('俯仰轴位置未知（驱动反馈过期）') && text.includes('横滚轴位置未知（参考未建立）')
+                && !text.includes('5.00%') && !document.querySelector('.home-metric .tone-bad, .worm-track i');
+        })()"""):
+            raise AssertionError('报警中失去位置反馈时丢失提醒或还在使用旧值')
+        screenshot = await cdp.call('Page.captureScreenshot', format='png')
+        (output / 'travel-feedback-lost-1280.png').write_bytes(base64.b64decode(screenshot['data']))
+        await daylight_shot('travel-feedback-lost-1280')
+        await cdp.evaluate("document.querySelector('.notice-alarm .notice-link').click()")
+        if not await cdp.evaluate("!!document.querySelector('.diagnostic-view')"):
+            raise AssertionError('报警中的诊断链接未打开遥测诊断')
+        await cdp.evaluate("[...document.querySelectorAll('nav button')].find(b=>b.textContent.trim()==='主页').click()")
+        fixture_mode['monitor_case'] = 'travel_below_threshold'
+        await asyncio.sleep(.45)
+        if await cdp.evaluate("""!!document.querySelector('.worm-track.tone-bad, .worm-track i, .home-metric .tone-bad')
+                || /标定|位置未知/.test(document.querySelector('.notices')?.innerText || '')"""):
+            raise AssertionError('两轴回到距端点 4.99% 时仍显示报警或端点指针')
+        results.append({'travel_threshold_inclusive': True, 'no_clamped_pointers': True,
+                        'alarm_feedback_loss_and_recovery': True})
+        fixture_mode['monitor_case'] = 'readonly_running'
+        await asyncio.sleep(.45)
+        if not await cdp.evaluate("""(() => {
+            const hint=document.querySelector('[data-testid=calibration-hint]')?.innerText || '';
+            return hint.includes('只读模式无法取消') && hint.includes('断网不会停止')
+              && hint.includes('退出后台') && hint.indexOf('URGC-Control.cmd') > hint.indexOf('退出后台')
+              && !document.querySelector('[data-testid=cancel-anywhere],[data-testid=cancel-calibration]')
+              && document.querySelector('[data-testid=calibration-live]')?.innerText.includes('校准中');
+        })()"""):
+            raise AssertionError('正在校准时只读模式缺少停止说明，或错误授予取消权限')
+        screenshot = await cdp.call('Page.captureScreenshot', format='png')
+        (output / 'calibration-readonly-running-1280.png').write_bytes(base64.b64decode(screenshot['data']))
+        results.append({'readonly_running_guidance': True, 'both_axis_warnings_in_side_panel': True})
+        await cdp.evaluate("document.querySelector('[data-home-tab=overview]').click()")
         for mode, expected in (('low_battery', '电池低压预警'), ('critical_battery', '电池严重低压'), ('battery_invalid', '电池采样无效')):
             fixture_mode['monitor_case'] = mode
-            await asyncio.sleep(.4)
+            await asyncio.sleep(4.4 if mode == 'low_battery' else .4)
             notice = await cdp.evaluate("document.querySelector('[data-testid=station-notice]')?.textContent ?? ''")
             if expected not in notice:
                 raise AssertionError({'battery_case': mode, 'notice': notice})
+            if await cdp.evaluate("!!document.querySelector('.notice-bar.notice-alarm')") != (mode == 'critical_battery'):
+                raise AssertionError('电池预警与严重低压未区分颜色 ' + mode)
+            if mode == 'low_battery':
+                await cdp.evaluate("document.querySelector('.notice-close').click()")
+                await asyncio.sleep(.35)
+                if await cdp.evaluate("!!document.querySelector('.notice-bar') || !document.querySelector('.notice-restore')"):
+                    raise AssertionError('收起的同一条告警被重复推送')
+                await cdp.evaluate("document.querySelector('.notice-restore').click()")
+                await asyncio.sleep(.15)
+                if not await cdp.evaluate("!!document.querySelector('.notice-bar') && document.querySelector('.home-view').clientWidth>0"):
+                    raise AssertionError('查看告警时丢失现场画面')
+        results.append({'relative_track_and_axes': True, 'sticky_hide_and_restore': True})
         fixture_mode['monitor_case'] = 'valid'
         await asyncio.sleep(.4)
         if not await cdp.evaluate("document.querySelector('[data-testid=battery-status]').textContent.includes('24.50 V') && !document.querySelector('[data-testid=station-notice]')"):
@@ -511,17 +818,30 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
         await select_gamepad(1)
         if await read_intent() != released:
             raise AssertionError('选择中立槽位后仍显示其他槽位运动意图')
-        await select_gamepad(3)
+        if await cdp.evaluate("!!document.querySelector('[data-testid=gamepad-slot-3]') || document.querySelector('.gamepad-slots').innerText.includes('手柄 0')"):
+            raise AssertionError('仍显示不存在的手柄或内部编号')
+        fixture_mode['gamepad'] = 'only_first'
+        await asyncio.sleep(.4)
+        if not await cdp.evaluate("!!document.querySelector('[data-testid=preview-connected]') && !document.querySelector('.gamepad-slots')"):
+            raise AssertionError('仅剩一只其他手柄时未提供手动选择')
         if any(value is not None for value in (await read_intent()).values()):
             raise AssertionError('未连接槽位被显示成可用中立输入')
         # 切换页面不应偷偷选择另一只手柄。
         await cdp.evaluate("[...document.querySelectorAll('nav button')].find(b => b.textContent.trim() === '主页').click()")
         await asyncio.sleep(.1)
+        await cdp.evaluate("document.querySelector('[data-home-tab=overview]').click()")
+        await asyncio.sleep(.1)
+        if not await cdp.evaluate("document.querySelector('[data-testid=home-gamepad-summary]').innerText.includes('未选择预览手柄')"):
+            raise AssertionError('有手柄可用时把过期预览误报成设备未连接')
         await cdp.evaluate("document.querySelector('[data-testid=home-gamepad-link]').click()")
         await asyncio.sleep(.1)
         if any(value is not None for value in (await read_intent()).values()):
             raise AssertionError('切换页面意外自动选择了已连接槽位')
-        await select_gamepad(0)
+        await cdp.evaluate("document.querySelector('[data-testid=preview-connected]').click()")
+        await asyncio.sleep(.15)
+        if await read_intent() != pressed:
+            raise AssertionError('无法显式切回唯一已连接手柄')
+        fixture_mode['gamepad'] = 'pressed'
         store.set_link(LinkStatus.DISCONNECTED, peer='LOCAL TEST FIXTURE')
         await asyncio.sleep(.4)
         if await read_intent() != pressed:
@@ -688,7 +1008,21 @@ def main():
                        est_e_mm=8500, origin_id=1, rx_age_ms=80, fuse_age_ms=100)
             io = dict(schema=1, seq=1, t_ms=ekf['t_ms'], uart_drop=0, max_gnss_wait_ms=25)
             monitor_case = fixture_mode.get('monitor_case', 'valid')
-            if monitor_case == 'low_battery':
+            if monitor_case == 'track':
+                t = min(1, (time.monotonic() - fixture_mode.setdefault('path_start', time.monotonic()))/2.4)
+                ekf.update(gps_origin_id=4, pN=21*t, pE=10*math.sin(2*math.pi*t)*math.sin(math.pi*t)+8*t)
+            elif monitor_case == 'travel_outside':
+                wrm.update(roll_percent=-52.96, stroke_percent=103)
+            elif monitor_case == 'travel_alarm_threshold':
+                wrm.update(roll_percent=-5, stroke_percent=105)
+            elif monitor_case == 'travel_feedback_lost':
+                wrm.update(roll_percent=-5, stroke_percent=105, data_fresh=0, roll_valid=0)
+            elif monitor_case == 'travel_below_threshold':
+                wrm.update(roll_percent=-4.99, stroke_percent=104.99)
+            elif monitor_case == 'readonly_running':
+                ctl.update(mode=0, armed=0, output_valid=0)
+                wrm.update(calib_state=1, calib_hold=1, home_state=1, roll_home_state=1, roll_valid=0)
+            elif monitor_case == 'low_battery':
                 bat.update(state=2, filtered_mv=21900)
             elif monitor_case == 'critical_battery':
                 bat.update(state=3, filtered_mv=20900)

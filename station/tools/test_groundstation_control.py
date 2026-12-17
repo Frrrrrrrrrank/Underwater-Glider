@@ -20,7 +20,7 @@ from groundstation.ethernet_link import EthernetRealtimeLink
 from groundstation.models import LinkStatus
 from groundstation.state_store import StateStore
 from manual_control import default_auto_packet
-from ugcp_protocol import MSG_CONTROL19_LATCHED, MSG_CONTROL21_STREAM, parse_frame
+from ugcp_protocol import MSG_CONTROL19_LATCHED, MSG_CONTROL21_STREAM, MSG_WORM_CALIB, parse_frame
 
 try:
     from groundstation.app import create_app
@@ -36,6 +36,21 @@ def browser_input(**changes):
                  button_b=False)
     value.update(changes)
     return value
+
+
+def calibration_report(**changes):
+    row = dict(schema=3, calib_state=2, calib_fail=0, calib_hold=0, data_fresh=1,
+               home_state=3, home_fail=0, roll_home_state=6, roll_home_fail=0, roll_valid=1)
+    row.update(changes)
+    return row
+
+
+def calibration_request(status, action='start', index=1):
+    msg = dict(op='calibration', action=action, request_id='%032x' % index, seq=1,
+               device_session_id=status['device_session_id'], revision=status['revision'])
+    if action == 'start':
+        msg['confirmed'] = True
+    return msg
 
 
 class FakeClock:
@@ -162,6 +177,36 @@ class ControlServiceTests(unittest.TestCase):
         self.assertFalse(state['owned'])
         releases = [item['packet']['eth_control_flag'] for item in self.link.commands if item['latched']]
         self.assertEqual(releases[-2:], [1, 0])
+
+    def test_sent_summary_decodes_only_matching_written_packets(self):
+        self.gamepad.config = replace(self.gamepad.config, motor1_is_left=False,
+                                      motor1_forward_dir=1, motor2_forward_dir=0)
+        self.active()
+        self.heartbeat(forward=1, button_y=True, dpad_left=True)
+        self.service.tick()
+        # 刚更新的输入还没写出，界面应仍显示上一拍的中立指令。
+        self.assertEqual(self.service._last_command['packet']['pitchmotor_enable'], 0)
+        self.clock.now += .1
+        self.publish()
+        self.service.tick()
+        event = self.service._last_command
+        event['send_end_ns'] = int(self.clock() * 1e9)
+        event['packet'].update(thrustmotor1se_speed_rpm=8, thrustmotor_direction=0,
+                               thrustmotor2se_speed_rpm=16, thrustmotor_direction2=0,
+                               rudder_angle_cdeg=-350)
+        summary = self.service.snapshot()['sent_summary']
+        self.assertEqual((summary['left_pct'], summary['right_pct']), (16, -8))
+        self.assertEqual((summary['pitch_rpm'], summary['roll_rpm']), (-100, 300))
+        self.assertEqual(summary['rudder_deg'], -3.5)
+        self.clock.now += .36
+        self.assertAlmostEqual(self.service.snapshot()['sent_summary']['age_ms'], 360, delta=1)
+        for change in ({'success': False}, {'session_id': 'other'}, {'context': {}},
+                       {'send_end_ns': None}, {'packet': {}},
+                       {'packet': {**event['packet'], 'rollmotor_enable': 0}}):
+            with self.subTest(change=change), patch.dict(event, change):
+                self.assertIsNone(self.service.snapshot()['sent_summary'])
+        self.service.release('page-one')
+        self.assertIsNone(self.service.snapshot()['sent_summary'])
 
     def test_disabled_and_wrong_device_cannot_acquire(self):
         self.service.enabled = False
@@ -340,6 +385,257 @@ class ControlServiceTests(unittest.TestCase):
         self.assertFalse(self.service.shutdown_pending)
         self.assert_released()
         self.assertIn('模拟采样异常', self.service.snapshot()['reason'])
+
+
+class CalibrationTests(unittest.TestCase):
+    """真实组帧与控制服务，加一个不能联网的内存 socket。时间和设备反馈均手工推进。"""
+    def setUp(self):
+        self.fixture = ControlServiceTests()
+        self.fixture.setUp()
+        self.service, self.clock = self.fixture.service, self.fixture.clock
+        self.store = self.fixture.store
+        self.link = EthernetRealtimeLink(self.store)
+        self.socket = FakeSocket()
+        self.link._set_connection(self.socket, 'device-one')
+        self.service.link = self.link
+        self.publish()
+
+    def publish(self, dt=.2, ctl=None, **changes):
+        self.clock.now += dt
+        self.fixture.publish(wrm=calibration_report(**changes), ctl=ctl)
+        return self.state()
+
+    def state(self):
+        return self.service.snapshot()['calibration']
+
+    def send(self, action='start', index=1, **changes):
+        msg = calibration_request(self.state(), action, index)
+        msg.update(changes)
+        return self.service.handle('window-2', msg)['calibration']
+
+    def test_confirmation_device_mode_and_schema_are_required(self):
+        self.assertTrue(self.state()['can_start'])
+        for i, change in enumerate((dict(confirmed=False), dict(confirmed=1), dict(action='write'),
+                                    dict(device_session_id='old'), dict(revision='old'), dict(payload=1),
+                                    dict(request_id='bad'), dict(request_id=[1])), start=1):
+            with self.subTest(change=change), self.assertRaises(ControlError):
+                self.send(index=i, **change)
+        self.service.enabled = False
+        self.assertFalse(self.state()['enabled'])
+        with self.assertRaises(ControlError):
+            self.send()
+        self.service.enabled = True
+        for i, change in enumerate((dict(schema=2), dict(calib_state=1), dict(calib_state=True),
+                                   dict(calib_hold=1), dict(calib_hold=None), dict(roll_valid=-1),
+                                   dict(ctl={'mode': 0, 'armed': 1}), dict(ctl={'mode': 1, 'armed': 0}),
+                                   dict(ctl={'mode': False, 'armed': 0})), start=20):
+            self.assertFalse(self.publish(**change)['can_start'])
+            with self.assertRaises(ControlError):
+                self.send(index=i)
+        self.assertEqual(self.socket.frames, [])
+
+    def test_old_or_expired_sample_never_starts(self):
+        self.clock.now += .501
+        with self.assertRaises(ControlError):
+            self.send()
+        for topic in ('ugctl', 'ugwrm'):
+            self.publish()
+            row = {'mode': 0, 'armed': 0} if topic == 'ugctl' else calibration_report()
+            self.store.publish_telemetry(topic, row, session_id='old')
+            self.assertFalse(self.state()['can_start'])
+            self.store.publish_telemetry(topic, row, session_id='device-one', stale_after_ms=10)
+            self.clock.now += .011
+            self.assertFalse(self.state()['can_start'])
+        self.assertEqual(self.socket.frames, [])
+
+    def test_start_once_excludes_manual_and_identical_replies_do_not_confirm(self):
+        first = calibration_request(self.state())
+        pending = self.send()
+        self.assertTrue(pending['can_cancel'])
+        self.assertFalse(self.service.snapshot()['occupied'])
+        for msg in (first, calibration_request(pending, index=2)):
+            with self.assertRaises(ControlError):
+                self.service.handle('other', msg)
+        with self.assertRaises(ControlError):
+            self.fixture.acquire()
+        self.assertEqual(self.publish()['phase'], 'pending')
+        self.assertEqual(self.publish(dt=.85)['phase'], 'unconfirmed')
+        self.assertFalse(self.state()['can_cancel'])
+        self.assertTrue(self.state()['can_start'])
+        with self.assertRaises(ControlError):
+            self.send()
+        self.assertEqual(len(self.socket.frames), 1)
+        self.assertEqual(self.socket.frames[0][0::2], (MSG_WORM_CALIB, bytes([1])))
+
+    def test_live_owner_and_old_dialog_cannot_start(self):
+        old = calibration_request(self.state())
+        self.fixture.acquire()
+        with self.assertRaises(ControlError):
+            self.send(index=2)
+        self.assertTrue(self.service.snapshot('page-one')['owned'])
+        self.service.release('page-one')
+        with self.assertRaises(ControlError):
+            self.service.handle('other', old)
+        self.assertEqual(self.socket.frames, [])
+
+    def test_running_and_stale_cancel_single_write_then_terminal(self):
+        self.link._send_stream_mask(self.socket, 13)
+        self.send()
+        status = self.publish(calib_state=1, calib_hold=1, home_state=1, roll_home_state=1, roll_valid=0)
+        self.assertEqual(status['phase'], 'running')
+        self.clock.now += .7
+        self.assertFalse(self.state()['fresh'])
+        self.assertTrue(self.state()['can_cancel'])
+        self.assertEqual(self.send('cancel', 2)['phase'], 'cancelling')
+        self.service.release('window-2')
+        self.service.tick()
+        self.assertTrue(self.state()['busy'])
+        with self.assertRaises(ControlError):
+            self.send('cancel', 3)
+        self.assertEqual(self.publish(calib_state=4, calib_fail=3, calib_hold=1, roll_valid=0)['phase'], 'reported')
+        self.assertFalse(self.state()['can_cancel'])
+        self.assertFalse(self.state()['can_start'])
+        self.assertEqual([f[0::2] for f in self.socket.frames[1:]], [(MSG_WORM_CALIB, bytes([1])), (MSG_WORM_CALIB, bytes([0]))])
+        sequences = [f[1] for f in self.socket.frames]
+        self.assertEqual(sequences, list(range(sequences[0], sequences[0]+3)))
+
+    def test_no_report_after_start_allows_cancel_but_no_automatic_retry(self):
+        self.send()
+        self.clock.now += 3
+        self.service.tick()
+        self.assertTrue(self.state()['can_cancel'])
+        self.assertEqual(self.state()['phase'], 'unconfirmed')
+        self.send('cancel', 2)
+        self.clock.now += 2
+        self.service.tick()
+        self.assertEqual(self.state()['phase'], 'cancel_unconfirmed')
+        self.assertTrue(self.state()['busy'])
+        with self.assertRaises(ControlError):
+            self.fixture.acquire()
+        self.assertEqual(len(self.socket.frames), 2)
+
+    def test_cancel_before_first_running_report_invalidates_old_reference(self):
+        # 5 Hz 回报可能只看见取消后的总状态。两分轴仍为完成不能盖掉取消。
+        self.assertTrue(self.send()['can_cancel'])
+        self.assertEqual(self.send('cancel', 2)['phase'], 'cancelling')
+        status = self.publish(calib_state=4, calib_fail=3, calib_hold=1, roll_valid=0,
+                              home_state=3, roll_home_state=6)
+        self.assertEqual(status['phase'], 'reported')
+        self.assertFalse(status['busy'])
+        self.assertFalse(status['can_cancel'])
+        self.assertFalse(status['can_start'])
+        self.assertEqual(status['request_id'], '%032x' % 2)
+        self.assertEqual([frame[2] for frame in self.socket.frames], [b'\x01', b'\x00'])
+
+    def test_explicit_cancel_retry_only_after_new_running_report(self):
+        running = dict(calib_state=1, calib_hold=1, home_state=1, roll_home_state=1, roll_valid=0)
+        self.send()
+        self.publish(**running)
+        self.send('cancel', 2)
+        self.clock.now += 1.1
+        self.service.tick()
+        self.assertEqual(self.state()['phase'], 'cancel_unconfirmed')
+        self.assertFalse(self.state()['can_cancel'])
+        with self.assertRaises(ControlError):
+            self.send('cancel', 3)
+        fresh = self.publish(**running)
+        self.assertTrue(fresh['busy'])
+        self.assertTrue(fresh['can_cancel'])
+        self.assertEqual(len(self.socket.frames), 2)
+        self.assertEqual(self.send('cancel', 4)['phase'], 'cancelling')
+        with self.assertRaises(ControlError):
+            self.send('cancel', 4)
+        self.assertEqual([frame[2] for frame in self.socket.frames], [b'\x01', b'\x00', b'\x00'])
+
+    def test_quick_failure_requires_neutral_reacquire_for_hold(self):
+        self.send()
+        failure = dict(calib_state=3, calib_fail=1, home_state=4, home_fail=1, calib_hold=1, roll_valid=0)
+        status = self.publish(**failure)
+        self.assertEqual(status['phase'], 'reported')
+        self.assertFalse(status['can_cancel'])
+        self.assertFalse(status['can_start'])
+        self.assertFalse(self.service.snapshot()['occupied'])
+        self.fixture.acquire()
+        self.service.tick()
+        self.publish(**failure)
+        self.fixture.heartbeat()
+        self.service.tick()
+        self.assertEqual(self.service.snapshot()['phase'], 'PREPARING')
+        self.publish(**{**failure, 'calib_hold': 0})
+        self.fixture.heartbeat()
+        self.service.tick()
+        self.assertEqual(self.service.snapshot()['phase'], 'ACTIVE')
+
+    def test_finish_between_click_and_send_suppresses_late_cancel(self):
+        self.send()
+        self.publish(calib_state=1, calib_hold=1, home_state=2, roll_home_state=2, roll_valid=0)
+        sender = self.link.send_worm_calibration
+        def late(*args, **kw):
+            # 等待发送锁时刚好完成。只推送数据，不提前触发服务的观察函数。
+            self.clock.now += .2
+            self.fixture.publish(wrm=calibration_report(calib_hold=1))
+            return sender(*args, **kw)
+        with patch.object(self.link, 'send_worm_calibration', side_effect=late):
+            with self.assertRaisesRegex(ControlError, '状态已变化'):
+                self.send('cancel', 2)
+        self.assertEqual(len(self.socket.frames), 1)
+        self.assertFalse(self.state()['can_cancel'])
+
+    def test_new_device_discards_pending_and_rejects_old_cancel(self):
+        self.send()
+        cancel = calibration_request(self.state(), 'cancel', index=2)
+        self.store.set_link(LinkStatus.DISCONNECTED)
+        self.assertFalse(self.state()['can_cancel'])
+        self.store.set_link(LinkStatus.CONNECTED, session_id='device-two')
+        self.link._set_connection(self.socket, 'device-two')
+        self.assertFalse(self.state()['can_start'])
+        self.assertFalse(self.state()['busy'])
+        self.store.publish_telemetry('ugwrm', calibration_report(calib_state=1), session_id='device-two')
+        self.assertTrue(self.state()['can_cancel'])
+        with self.assertRaises(ControlError):
+            self.service.handle('old-tab', cancel)
+        self.assertEqual(len(self.socket.frames), 1)
+
+    def test_send_error_closes_link_and_recording_error_does_not_replay(self):
+        self.socket.fail = True
+        with self.assertRaises(ControlError):
+            self.send()
+        self.assertTrue(self.socket.closed)
+        self.assertEqual(self.socket.frames, [])
+        self.assertTrue(self.state()['busy'])
+        self.assertEqual(self.state()['phase'], 'unconfirmed')
+        self.store.set_link(LinkStatus.DISCONNECTED)
+        self.assertFalse(self.state()['can_start'])
+        self.store.set_link(LinkStatus.CONNECTED, session_id='device-one')
+        self.publish()
+        self.socket = FakeSocket()
+        self.link._set_connection(self.socket, 'device-one')
+        class BrokenRecorder:
+            def record_control(self, _event):
+                raise OSError('模拟校准记录失败')
+        self.link._recorder = BrokenRecorder()
+        self.assertTrue(self.send(index=2)['busy'])
+        self.assertIn('记录失败', self.service.snapshot()['recording_error'])
+        self.assertEqual(len(self.socket.frames), 1)
+
+    def test_record_only_transitions_and_rejections_under_current_connection(self):
+        class Recorder:
+            def __init__(self):
+                self.events = []
+
+            def record_control(self, event):
+                self.events.append(deepcopy(event))
+        recorder = self.link._recorder = Recorder()
+        self.send()
+        self.publish(calib_state=1)
+        self.publish(calib_state=1)
+        self.publish(calib_state=2, calib_hold=1)
+        with self.assertRaises(ControlError):
+            self.send('cancel', 2)
+        self.assertEqual([e['type'] for e in recorder.events],
+                         ['calibration.requested', 'calibration.command', 'calibration.observed',
+                          'calibration.observed', 'calibration.requested', 'calibration.rejected'])
+        self.assertTrue(all(e['session_id'] == 'device-one' for e in recorder.events))
 
 
 class ManualSenderTests(unittest.TestCase):
@@ -546,6 +842,24 @@ class ControlWebSocketTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.service.snapshot()['occupied'])
         reply = await first.send({'op': 'heartbeat', 'seq': 2, 'input': browser_input()})
         self.assertTrue(reply['data']['owned'])
+
+    async def test_calibration_reply_is_correlated_and_one_shot_socket_has_no_lease(self):
+        link = EthernetRealtimeLink(self.fixture.store)
+        sock = FakeSocket()
+        link._set_connection(sock, 'device-one')
+        self.service.link = link
+        self.fixture.clock.now += .2
+        self.fixture.publish(wrm=calibration_report())
+        ws, _ = await self.connect()
+        message = calibration_request((await ws.state())['data']['calibration'])
+        response = await ws.send(message)
+        self.assertEqual(response['type'], 'calibration.result')
+        self.assertEqual(response['request_id'], message['request_id'])
+        self.assertIsNone(response['error'])
+        await ws.close()
+        self.assertFalse(self.service.snapshot()['occupied'])
+        self.assertTrue(self.service.snapshot()['calibration']['can_cancel'])
+        self.assertEqual(len(sock.frames), 1)
 
     async def test_invalid_json_ends_owned_session(self):
         ws = await self.active()

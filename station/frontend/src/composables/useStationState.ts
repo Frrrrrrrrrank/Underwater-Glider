@@ -58,7 +58,7 @@ export function useStationState() {
 
   const coreLive = computed(() => coreConnection.value === 'live' && acceptedAt.value !== null && now.value - acceptedAt.value < HEARTBEAT_TIMEOUT_MS)
   const gamepad = computed(() => ageGamepadPreview(gamepadSnapshot.value, acceptedAt.value === null ? 0 : Math.max(0, now.value - acceptedAt.value), coreLive.value))
-  const gamepadIssue = computed(() => !coreLive.value ? '核心离线' : gamepadParseIssue.value ?? gamepad.value?.error ?? null)
+  const gamepadIssue = computed(() => !coreLive.value ? '后台离线' : gamepadParseIssue.value ?? gamepad.value?.error ?? null)
   const deviceStatus = computed(() => coreLive.value ? snapshot.value?.device_link.status ?? 'unknown' : 'unknown')
   const telemetry = computed<Record<string, TelemetrySample>>(() => {
     const elapsed = acceptedAt.value === null ? 0 : Math.max(0, now.value - acceptedAt.value)
@@ -74,15 +74,15 @@ export function useStationState() {
   function recordEvent(text: string, tone = 'muted') {
     events.value = [{ id: ++eventId, time: new Date().toLocaleTimeString('zh-CN', { hour12: false }), text, tone }, ...events.value].slice(0, 80)
   }
-  watch(coreConnection, value => recordEvent({ connecting: '连接核心', live: '核心已连接', reconnecting: '核心重连中', offline: '核心离线' }[value], value === 'live' ? 'ok' : value === 'connecting' ? 'muted' : 'warn'))
+  watch(coreConnection, value => recordEvent({ connecting: '连接后台', live: '后台已连接', reconnecting: '后台重连中', offline: '后台离线' }[value], value === 'live' ? 'ok' : value === 'connecting' ? 'muted' : 'warn'))
   watch(deviceStatus, value => recordEvent({ stopped: '设备未监听', waiting: '等待设备', connected: '设备已连接', disconnected: '设备已断开', error: '设备连接异常', unknown: '设备状态未知' }[value], value === 'connected' ? 'ok' : ['disconnected', 'error'].includes(value) ? 'warn' : 'muted'))
   watch(errorMessage, value => { if (value) recordEvent(value, 'bad') })
 
   function acceptSnapshot(value: unknown): void {
     if (!isSnapshot(value)) throw new Error('收到不兼容的状态数据')
-    // 手柄不通过板端 fresh 门禁；旧核心或坏字段只清除此输入源。
+    // 手柄不通过板端 fresh 门禁；旧后台或坏字段只清除此输入源。
     gamepadSnapshot.value = parseGamepadPreview(value.gamepad)
-    gamepadParseIssue.value = gamepadSnapshot.value ? null : value.gamepad === undefined ? '核心未提供手柄预览' : '手柄数据格式错误'
+    gamepadParseIssue.value = gamepadSnapshot.value ? null : value.gamepad === undefined ? '后台未提供手柄预览' : '手柄数据格式错误'
     snapshot.value = value
     acceptedAt.value = performance.now()
     now.value = acceptedAt.value
@@ -126,7 +126,7 @@ export function useStationState() {
           coreConnection.value = 'live'
         } else if (message.type === 'error' && typeof message.message === 'string') {
           gamepadSnapshot.value = null
-          gamepadParseIssue.value = '核心异常'
+          gamepadParseIssue.value = '后台异常'
           errorMessage.value = message.message
         }
       } catch (error) {
@@ -144,7 +144,23 @@ export function useStationState() {
     })
     connection.addEventListener('close', () => { if (socket === connection) { socket = null; scheduleReconnect() } })
   }
+  function closePageStream() {
+    // 刷新整页时 Vue 不一定卸载。先结束只读推送，避免旧连接在后台继续写已销毁的页面。
+    initialRequest?.abort()
+    if (reconnectTimer !== null) window.clearTimeout(reconnectTimer)
+    reconnectTimer = null
+    const current = socket
+    socket = null
+    current?.close(1000, 'pagehide')
+    coreConnection.value = 'offline'
+  }
+  function resumePage(event: PageTransitionEvent) {
+    // 浏览器从往返缓存恢复时只恢复遥测，遥控仍需操作者重新接管。
+    if (event.persisted && !disposed && socket === null) connectWebSocket()
+  }
   onMounted(() => {
+    window.addEventListener('pagehide', closePageStream)
+    window.addEventListener('pageshow', resumePage)
     recordEvent('工作台已打开')
     void fetchInitialState()
     connectWebSocket()
@@ -152,7 +168,7 @@ export function useStationState() {
       now.value = performance.now()
       const lastActivity = Math.max(socketStartedAt, acceptedAt.value ?? socketStartedAt)
       if (socket && now.value - lastActivity >= HEARTBEAT_TIMEOUT_MS) {
-        errorMessage.value = '核心推送超时'
+        errorMessage.value = '后台推送超时'
         const expired = socket
         socket = null
         expired.close()
@@ -162,10 +178,10 @@ export function useStationState() {
   })
   onUnmounted(() => {
     disposed = true
-    initialRequest?.abort()
-    if (reconnectTimer !== null) window.clearTimeout(reconnectTimer)
+    window.removeEventListener('pagehide', closePageStream)
+    window.removeEventListener('pageshow', resumePage)
+    closePageStream()
     if (clockTimer !== null) window.clearInterval(clockTimer)
-    socket?.close()
   })
   return { snapshot, coreConnection, coreLive, deviceStatus, lastEventAt, errorMessage, telemetry, allFresh, missingTopics, events, now, gamepad, gamepadIssue }
 }

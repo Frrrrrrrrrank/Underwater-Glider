@@ -18,14 +18,84 @@ class FrontendMonitoringTests(unittest.TestCase):
         if not cls.node or not (cls.esbuild / "package.json").is_file():
             raise unittest.SkipTest("需要已有 Node/esbuild 环境")
 
-    def run_frontend(self, script, fixture=None):
+    def run_frontend(self, script, fixture=None, module="monitoring.ts"):
         result = subprocess.run(
             [self.node, "-e", NODE_RUNNER, str(self.esbuild),
-             str(FRONTEND_DIR / "src" / "domain" / "monitoring.ts")],
+             str(FRONTEND_DIR / "src" / "domain" / module)],
             input=json.dumps({"fixture": fixture, "script": script}, allow_nan=False),
             text=True, encoding="utf-8", capture_output=True, timeout=30,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_relative_track_avoids_false_lines_and_reanchoring(self):
+        self.run_frontend("""
+const sample = {source:'ugekf', north:0, east:0, aided:true, origin:2, session:'boat-1', staleAfterMs:500};
+const pos = (t, extra={}) => ({...sample,received:new Date(t).toISOString(), ...extra});
+const update = (state, point) => api.appendPosition(state,'boat-1',point);
+let track = update(api.emptyTrack(),pos(0));
+assert.equal(track.points.length,1);
+assert.equal(update(track,pos(0)),track);
+track=update(track,pos(200,{north:1,east:1}));
+const path=api.projectTrack(track.points,820,440);
+assert.ok(Math.abs((path.end.x-path.x0)-(path.y0-path.end.y)) < 1e-9);
+assert.ok(path.end.y<path.y0 && path.end.x>path.x0 && path.grid>0);
+assert.equal(path.aidedPath.split('M').length,2);
+track=update(track,null);
+assert.equal(track.live,false);
+assert.equal(update(track,pos(200)).live,false);
+track=update(track,pos(300,{east:8,aided:false}));
+assert.equal(track.points.at(-1).start,true);
+track=update(track,pos(400,{east:9,aided:false}));
+assert.ok(api.projectTrack(track.points,640,420).driftPath);
+track=update(track,pos(1600,{north:-10}));
+assert.equal(track.points.at(-1).start,true);
+track=update(track,pos(1800,{origin:3}));
+assert.equal(track.points.length,1);
+track=update(track,pos(2000,{origin:null}));
+assert.equal(track.live,false);
+assert.equal(api.appendPosition(track,'boat-2',pos(2400)).points.length,0);
+for(let i=0;i<4300;i++)track=update(track,pos(3000+10*i,{east:i/100}));
+assert.ok(track.points.length < 4096 && track.points.at(-1).east === 42.99);
+""", module="track.ts")
+
+    def test_same_origin_recovery_breaks_path_and_disconnect_preserves_history(self):
+        self.run_frontend("""
+const step = (t, gpsState, north, extra={}) => ({
+  session:'s1', origin:1, gpsState, north, east:0, source:'ugekf', resetCount:null, aided:gpsState===2,
+  received:new Date(t).toISOString(), staleAfterMs:500, ...extra});
+let t=api.emptyTrack();
+const push = (...args) => { t=api.appendPosition(t,'s1',step(...args)); return t.points.at(-1).start; };
+push(0,3,0);
+assert.equal(push(200,1,25),true);
+assert.equal(push(400,2,25.3),false);
+assert.equal(push(600,4,25.4),false);
+assert.equal(push(800,2,25.8),true);
+assert.equal(push(1000,2,50.8),true);
+assert.equal(push(1200,2,51),false);
+assert.equal(push(1400,2,51.1,{source:'ugps',resetCount:4}),true);
+assert.equal(push(1600,2,51.3,{source:'ugps',resetCount:4}),false);
+assert.equal(push(1800,2,51.6,{source:'ugps',resetCount:5}),true);
+const offline=api.appendPosition(t,null,null);
+assert.equal(offline.live,false);
+assert.equal(offline.points,t.points);
+assert.equal(api.appendPosition(offline,'s2',null).points.length,0);
+""", module="track.ts")
+
+    def test_position_for_plot_and_strip_is_estimate_only(self):
+        self.run_frontend("""
+const sample={fresh:true,received_at:'2026-01-01T00:00:01Z',session_id:'one',stale_after_ms:500,age_ms:250,
+  data:{gps_flags:167,gps_origin_id:9,gps_state:2,gps_fuse_age_ms:4750,fl:3,gps_n:999,gps_e:777,pN:12,pE:-5}};
+const read=() => api.navigationSummary({ugekf:sample}).position;
+assert.equal(read().gpsState,2);
+assert.equal(read().resetCount,null);
+assert.deepEqual([read().north,read().east,read().aided,read().origin],[12,-5,true,9]);
+sample.age_ms++;assert.equal(read().aided,false);
+sample.invalid_fields={pE:'invalid'};assert.equal(read(),null);
+sample.invalid_fields={};sample.data.pE=null;assert.equal(read(),null);
+sample.data.pE=-1;sample.fresh=false;assert.equal(read(),null);
+const {position} = api.navigationSummary({ugps:{...sample,fresh:true,data:{flags:3,origin_id:1,est_n_mm:2330,est_e_mm:-2100}}});
+assert.deepEqual([position.north,position.east,position.aided],[2.33,-2.1,false]);
+""")
 
     def test_battery_levels_and_recovery(self):
         self.run_frontend("""

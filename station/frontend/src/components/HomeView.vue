@@ -1,14 +1,15 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type { DeviceLinkStatus, GamepadPreview, TelemetrySample } from '../types'
 import { gamepadStatusLabel } from '../domain/gamepad'
-import { numeric } from '../domain/fields'
+import { numeric, travelDisplay } from '../domain/fields'
 import DataValue from './DataValue.vue'
 import NavigationStatus from './NavigationStatus.vue'
 import RdssStatus from './RdssStatus.vue'
-import { batterySummary } from '../domain/monitoring'
-import ManualControlPanel from './ManualControlPanel.vue'
-import type { ControlSnapshot } from '../domain/control'
+import { batterySummary, type NavigationSummary } from '../domain/monitoring'
+import { useDock } from '../composables/useDock'
+import RelativeTrack from './RelativeTrack.vue'
+import type { Track } from '../domain/track'
 
 const props = defineProps<{
   telemetry: Record<string, TelemetrySample>
@@ -17,13 +18,38 @@ const props = defineProps<{
   gamepad: GamepadPreview | null
   gamepadIssue: string | null
   gamepadSlot: number
-  control?: ControlSnapshot | null
-  deviceSession?: string | null
-  initialControl?: boolean
+  slotInControl: boolean
+  connectedGamepads: number[]
+  mode: 'video' | 'map'
+  track: Track
+  navigation: NavigationSummary
+  activePage: boolean
+  canStart: boolean
+  canCancel: boolean
+  calibrating: boolean
+  confirming: boolean
+  awaitingResult: boolean
+  calibrationHint: string
 }>()
-const emit = defineEmits<{ navigate: [page: 'monitor' | 'diagnostic' | 'gamepad'] }>()
+const emit = defineEmits<{ navigate: [page: 'monitor' | 'diagnostic' | 'gamepad']; finishInput: []
+  askCalibration: []; cancelCalibration: [] }>()
+const right = useDock(true)
+watch(() => props.activePage, active => { if (!active) right.closeTemporary() })
+const position = computed(() => props.navigation.position)
+const referenceLost = computed(() => {
+  const sample = props.telemetry.ugwrm
+  return sample?.fresh && sample.data.calib_state === 4 && sample.data.roll_valid === 0 &&
+    sample.data.home_state === 3 && sample.data.roll_home_state === 6
+})
+const axes = computed(() => ({
+  stroke_percent: travelDisplay(props.telemetry.ugwrm, 'stroke_percent'),
+  roll_percent: travelDisplay(props.telemetry.ugwrm, 'roll_percent'),
+}))
 const inputSlot = computed(() => props.gamepad?.slots.find(item => item.index === props.gamepadSlot))
-const selected = ref<'overview' | 'calibration' | 'navigation' | 'rdss' | 'manual'>(props.initialControl ? 'manual' : 'overview')
+const previewMissing = computed(() => !props.slotInControl && props.connectedGamepads.length > 0
+  && !props.connectedGamepads.includes(props.gamepadSlot))
+const selected = ref<'overview' | 'calibration' | 'navigation' | 'rdss'>('overview')
+watch(selected, () => emit('finishInput'))
 const battery = computed(() => batterySummary(props.telemetry.ugbat))
 const roll = computed(() => numeric(props.telemetry.ugekf, 'ugekf', 'roll_deg'))
 const pitch = computed(() => numeric(props.telemetry.ugekf, 'ugekf', 'pitch_deg'))
@@ -43,9 +69,10 @@ const metrics = [
   { topic: 'ugekf' as const, key: 'depth', label: '深度', unit: 'm' },
   { topic: 'ugekf' as const, key: 'pitch_deg', label: '俯仰角', unit: '°' },
   { topic: 'ugekf' as const, key: 'roll_deg', label: '横滚角', unit: '°' },
+  { topic: 'ugekf' as const, key: 'position', label: 'EKF 北 / 东', unit: 'm' },
   { topic: 'ugekf' as const, key: 'vD', label: '下向速度', unit: 'm/s' },
   { topic: 'ugwrm' as const, key: 'stroke_percent', label: '俯仰轴位置', unit: '%' },
-  { topic: 'ugwrm' as const, key: 'roll_percent', label: '横滚轴位置（估算）', unit: '%' },
+  { topic: 'ugwrm' as const, key: 'roll_percent', label: '横滚轴（估算）', unit: '%' },
   { topic: 'ugctl' as const, key: 'displacement_mm', label: '油囊位移', unit: 'mm' },
 ]
 // 仪表图形随容器缩放；读数和空态使用 HTML，保持固定可读字号。
@@ -53,12 +80,12 @@ const metrics = [
 
 <template>
   <section class="home-view" data-testid="home-view">
-    <div class="home-stage">
+    <div class="home-stage" :class="{ 'right-pinned': right.pinned, 'right-open': right.visible, 'map-mode': mode === 'map' }">
       <section class="situation-view" aria-label="机器人态势仪表">
-        <header class="situation-heading"><h3>姿态与航向</h3><span>估计器反馈</span></header>
+        <RelativeTrack v-if="mode === 'map' && activePage" :track="track" />
         <div class="instrument-layout">
           <div class="attitude" data-testid="home-attitude" :data-valid="poseValid">
-            <div class="instrument-label">姿态</div>
+
             <div class="attitude-drawing">
               <svg viewBox="0 0 600 320" role="img" aria-label="横滚俯仰仪表">
                 <defs><clipPath id="urgc-home-attitude-clip"><rect x="35" y="20" width="530" height="280" /></clipPath></defs>
@@ -66,7 +93,11 @@ const metrics = [
                 <g v-if="poseValid" clip-path="url(#urgc-home-attitude-clip)">
                   <g :transform="horizonTransform" class="pitch-ladder">
                     <g v-for="angle in attitudeTicks" :key="angle" :transform="'translate(0 ' + -angle * 4 + ')'">
-                      <path :d="angle === 0 ? 'M70 160H264 M336 160H530' : 'M232 160H278 M322 160H368'" :class="{ horizon: angle === 0 }" :stroke-dasharray="angle < 0 ? '5 5' : undefined" />
+                      <path :d="angle === 0 ? 'M70 160H264 M336 160H530' : 'M218 160H274 M326 160H382'" :class="{ horizon: angle === 0 }" :stroke-dasharray="angle < 0 ? '5 5' : undefined" />
+                      <template v-if="angle !== 0 && mode === 'video'">
+                        <text x="206" y="166" text-anchor="end">{{ angle }}</text>
+                        <text x="394" y="166">{{ angle }}</text>
+                      </template>
                     </g>
                   </g>
                   <path class="vehicle-reticle" d="M232 160H275L287 172 M368 160H325L313 172 M300 147V173" />
@@ -82,12 +113,13 @@ const metrics = [
             </dl>
           </div>
           <div class="heading-instrument">
-            <div class="instrument-label">航向</div>
+
             <div class="compass-drawing">
               <span class="compass-direction north">N</span><span class="compass-direction east">E</span><span class="compass-direction south">S</span><span class="compass-direction west">W</span>
               <svg viewBox="0 0 200 200" role="img" aria-label="估计航向罗盘">
                 <circle cx="100" cy="100" r="76" class="compass-ring" /><circle cx="100" cy="100" r="57" class="compass-inner" />
-                <path class="compass-ticks" d="M100 24V35 M176 100H165 M100 176V165 M24 100H35" />
+                <path v-for="i in 36" :key="i" class="compass-ticks" :transform="'rotate(' + 10*i + ' 100 100)'"
+                      :d="i%9===0 ? 'M100 24V40' : i%3===0 ? 'M100 24V35' : 'M100 24V29'"/>
                 <g v-if="headingValid" :transform="'rotate(' + heading + ' 100 100)'" data-testid="home-heading-pointer"><path class="heading-pointer" d="M100 42L111 112L100 105L89 112Z" /><path class="heading-tail" d="M100 105V143" /></g>
               </svg>
               <span v-if="!headingValid" class="compass-missing unavailable">—</span>
@@ -97,15 +129,24 @@ const metrics = [
         </div>
       </section>
 
-      <aside class="operation-panel" aria-label="机器人状态">
+      <button v-if="!right.visible" class="edge-toggle right-edge" data-testid="right-open" aria-label="临时显示状态侧栏"
+              aria-controls="status-side" @click="right.openTemporary()" @keydown.enter.prevent="right.pin">
+        <svg viewBox="0 0 16 16"><path d="M10 3L5 8L10 13"/></svg>
+      </button>
+      <aside v-show="right.visible" class="operation-panel" aria-label="机器人状态" id="status-side" :data-pinned="right.pinned"
+                 @pointerenter="right.enter" @pointerleave="!confirming && right.leave($event)"
+                 @focusout="!confirming && right.focusOut($event)" @keydown.esc="right.closeTemporary">
         <nav class="status-tabs" aria-label="状态分组">
+          <button class="rail-toggle" data-testid="right-pin" :title="right.pinned ? '收起状态侧栏' : '固定状态侧栏'"
+                  :aria-label="right.pinned ? '收起状态侧栏' : '固定状态侧栏'" @click="$event.detail < 2 && right.togglePinned()" @dblclick.stop>
+            <svg viewBox="0 0 16 16"><path :d="right.pinned ? 'M6 3L11 8L6 13' : 'M10 3L5 8L10 13'"/></svg>
+          </button>
           <button data-home-tab="overview" :class="{ selected: selected === 'overview' }" :aria-pressed="selected === 'overview'" @click="selected = 'overview'">状态</button>
           <button data-home-tab="calibration" :class="{ selected: selected === 'calibration' }" :aria-pressed="selected === 'calibration'" @click="selected = 'calibration'">双轴</button>
           <button data-home-tab="navigation" :class="{ selected: selected === 'navigation' }" :aria-pressed="selected === 'navigation'" @click="selected = 'navigation'">定位</button>
           <button data-home-tab="rdss" :class="{ selected: selected === 'rdss' }" :aria-pressed="selected === 'rdss'" @click="selected = 'rdss'">北斗</button>
-          <button data-home-tab="manual" :class="{ selected: selected === 'manual' }" :aria-pressed="selected === 'manual'" @click="selected = 'manual'">遥控</button>
         </nav>
-        <div class="operation-content" :class="{ 'manual-content': selected === 'manual' }">
+        <div class="operation-content">
           <div v-if="selected === 'overview'" data-testid="home-status-panel">
             <h4>Glider <small>水下滑翔机</small></h4>
             <dl class="home-details">
@@ -114,133 +155,170 @@ const metrics = [
               <div><dt>PID 使能</dt><dd><DataValue :sample="telemetry.ugctl" topic="ugctl" field="armed" /></dd></div>
               <div><dt>PID 输出有效</dt><dd><DataValue :sample="telemetry.ugctl" topic="ugctl" field="output_valid" /></dd></div>
               <div><dt>PID 状态</dt><dd><DataValue :sample="telemetry.ugctl" topic="ugctl" field="fault" /></dd></div>
-              <div><dt>双轴校准</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="calib_state" /></dd></div>
+              <div><dt>{{ awaitingResult ? '上次校准回报' : '双轴校准' }}</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="calib_state" /></dd></div>
               <div><dt>控制来源</dt><dd class="unavailable" title="当前遥测未提供控制来源">—</dd></div>
             </dl>
-            <div class="home-input-summary" data-testid="home-gamepad-summary">
-              <div><span>手柄 {{ gamepadSlot }}</span><strong :class="inputSlot?.fresh ? 'tone-ok' : 'tone-muted'" :title="gamepadIssue ?? undefined">{{ inputSlot ? gamepadStatusLabel[inputSlot.status] : '输入不可用' }}</strong></div>
+            <div class="home-input-summary" data-testid="home-gamepad-summary" :data-slot="gamepadSlot">
+              <div v-if="previewMissing"><span>未选择预览手柄</span></div>
+              <div v-else>
+                <span>{{ slotInControl ? '接管手柄' : '预览手柄' }}{{ connectedGamepads.length > 1 ? ' ' + (gamepadSlot + 1) : '' }}</span>
+                <strong :class="inputSlot?.fresh ? 'tone-ok' : 'tone-muted'" :title="gamepadIssue ?? undefined">{{ inputSlot ? gamepadStatusLabel[inputSlot.status] : '输入不可用' }}</strong>
+              </div>
               <button class="details-link" data-testid="home-gamepad-link" @click="emit('navigate', 'gamepad')">手柄输入 ↗</button>
             </div>
           </div>
           <div v-else-if="selected === 'calibration'" data-testid="home-calibration-panel">
-            <h4 :class="{ 'tone-warn': homingActive }">双轴校准</h4>
-            <dl class="home-details">
-              <div><dt>总状态</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="calib_state" /></dd></div>
-              <div><dt>失败原因</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="calib_fail" /></dd></div>
-              <div><dt>俯仰轴阶段</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="home_state" /></dd></div>
-              <div><dt>俯仰轴故障</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="home_fail" /></dd></div>
-              <div><dt>横滚轴阶段</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="roll_home_state" /></dd></div>
-              <div><dt>横滚轴故障</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="roll_home_fail" /></dd></div>
-              <div><dt>横滚轴位置（估算）</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="roll_percent" /> %</dd></div>
-              <div><dt>校准控制保持</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="calib_hold" /></dd></div>
+            <div class="calibration-heading">
+              <h4 :class="{ 'tone-warn': homingActive }">双轴校准</h4>
+              <button v-if="canCancel" data-testid="cancel-calibration" class="cancel-calibration"
+                      @click="emit('cancelCalibration')">取消校准</button>
+              <button v-else-if="!calibrating" data-testid="start-calibration" :disabled="!canStart"
+                      @click="emit('askCalibration')">开始校准</button>
+            </div>
+            <p v-if="calibrationHint" data-testid="calibration-hint" class="calibration-hint"
+               :class="{ 'tone-warn': calibrating }">{{ calibrationHint }}</p>
+            <p v-if="referenceLost" class="calibration-hint tone-warn">
+              横滚参考失效<br>{{ telemetry.ugwrm.data.calib_hold === 1 ? '解除保持并退出接管后重新校准' : '需要重新校准' }}
+            </p>
+            <dl class="home-details calibration-details" :class="{ 'awaiting-result': awaitingResult }">
+              <div class="reported-state"><dt>{{ awaitingResult ? '上次回报' : '艇端状态' }}</dt><dd data-testid="calibration-report"><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="calib_state" /></dd></div>
+              <div v-if="telemetry.ugwrm?.data.calib_fail && telemetry.ugwrm.data.calib_fail !== 3" class="reported-state"><dt>{{ awaitingResult ? '上次结束原因' : '结束原因' }}</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="calib_fail" /></dd></div>
+              <div class="reported-state"><dt>{{ awaitingResult ? '上次俯仰阶段' : '俯仰轴阶段' }}</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="home_state" /></dd></div>
+              <div v-if="telemetry.ugwrm?.data.home_fail" class="reported-state"><dt>{{ awaitingResult ? '上次俯仰故障' : '俯仰轴故障' }}</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="home_fail" /></dd></div>
+              <div class="reported-state"><dt>{{ awaitingResult ? '上次横滚阶段' : '横滚轴阶段' }}</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="roll_home_state" /></dd></div>
+              <div v-if="telemetry.ugwrm?.data.roll_home_fail" class="reported-state"><dt>{{ awaitingResult ? '上次横滚故障' : '横滚轴故障' }}</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="roll_home_fail" /></dd></div>
+              <div><dt>俯仰轴位置</dt><dd :class="{ 'tone-bad': !!axes.stroke_percent.alarm }">{{ axes.stroke_percent.label }} %</dd></div>
+              <div><dt>横滚轴位置（估算）</dt><dd :class="{ 'tone-bad': !!axes.roll_percent.alarm }">{{ axes.roll_percent.label }} %</dd></div>
+              <div><dt>校准保持</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="calib_hold" /></dd></div>
             </dl>
+            <p v-if="axes.stroke_percent.alarm" class="calibration-hint tone-bad">俯仰轴{{ axes.stroke_percent.alarm }}</p>
+            <p v-if="axes.roll_percent.alarm" class="calibration-hint tone-bad">横滚轴{{ axes.roll_percent.alarm }}</p>
           </div>
           <NavigationStatus v-else-if="selected === 'navigation'" :telemetry="telemetry" />
           <RdssStatus v-else-if="selected === 'rdss'" :sample="telemetry.ugrds" />
-          <ManualControlPanel v-else :core-live="coreLive" :device-session="deviceSession ?? null" :control="control ?? null" :initial-slot="gamepadSlot" />
         </div>
         <footer class="status-links"><button @click="emit('navigate', 'monitor')">运行监控 ↗</button><button @click="emit('navigate', 'diagnostic')">遥测诊断 ↗</button></footer>
       </aside>
     </div>
     <div class="home-telemetry" aria-label="主页关键遥测">
       <div v-for="metric in metrics" :key="metric.key" class="home-metric" :data-testid="'home-metric-' + metric.key">
-        <span>{{ metric.label }}</span><strong><DataValue :sample="telemetry[metric.topic]" :topic="metric.topic" :field="metric.key" /><small>{{ metric.unit }}</small></strong>
+        <template v-if="metric.key === 'position'">
+          <span>EKF 位置 <small>{{ navigation.estimate === '—' ? '' : navigation.estimate }}</small></span>
+          <strong class="position-pair" :class="{ subdued: !position?.aided }" :data-aided="!!position?.aided">
+            <span><small>北</small>{{ position?.north.toFixed(2) ?? '—' }}<small>m</small></span>
+            <span><small>东</small>{{ position?.east.toFixed(2) ?? '—' }}<small>m</small></span>
+          </strong>
+        </template>
+        <template v-else>
+          <span>{{ metric.label }}</span>
+          <strong :class="{ 'tone-bad': (metric.key === 'roll_percent' || metric.key === 'stroke_percent') && !!axes[metric.key].alarm }">
+            <DataValue :sample="telemetry[metric.topic]" :topic="metric.topic" :field="metric.key" /><small>{{ metric.unit }}</small>
+          </strong>
+        </template>
       </div>
     </div>
   </section>
 </template>
 
 <style scoped>
-.home-view { min-height: 0; min-width: 0; display: grid; grid-template-rows: minmax(0, 1fr) 86px; gap: 10px; background: #000; }
-.home-stage { min-height: 0; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 10px; }
-.situation-view, .operation-panel { min-width: 0; min-height: 0; border: 1px solid #28252f; background: #000; overflow: hidden; }
-.situation-view { display: flex; flex-direction: column; }
-.situation-heading { display: flex; align-items: center; justify-content: space-between; min-height: 46px; padding: 0 18px; gap: 10px; border-bottom: 1px solid #28252f; flex-shrink: 0; }
-.situation-heading h3 { margin: 0; font-size: 14px; font-weight: 500; }
-.situation-heading > span { color: #a59aaf; font-size: 12px; }
-.instrument-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(160px, 25%); align-items: center; min-height: 0; flex: 1; padding: 20px; gap: 20px; }
-.attitude, .heading-instrument { min-width: 0; min-height: 0; }
-.instrument-label { color: #a99fb3; font-size: 13px; padding: 0 6px 12px; }
-.attitude-drawing { position: relative; }
-.attitude svg { width: 100%; display: block; max-height: 500px; }
-.instrument-frame, .pitch-ladder path { fill: none; stroke: #666173; stroke-width: 1.3; vector-effect: non-scaling-stroke; }
-.pitch-ladder .horizon { stroke: #a79bb9; stroke-width: 1.5; }
-.vehicle-reticle { stroke: #dfc7ff; fill: none; stroke-width: 3; }
-.vehicle-center { fill: #dfc7ff; }
-.instrument-empty { fill: none; stroke: #51485e; stroke-width: 1.3; }
-.attitude-empty { position: absolute; top: 64%; left: 0; right: 0; text-align: center; color: #a99fb3; font-size: 14px; }
-.instrument-readouts { display: flex; justify-content: space-between; gap: 20px; margin: 18px 9% 0; }
-.instrument-readouts > div { display: flex; align-items: baseline; gap: 12px; }
-.instrument-readouts dt { color: #a99fb3; font-size: 13px; }
-.instrument-readouts dd, .heading-number { font: 28px Consolas, monospace; font-variant-numeric: tabular-nums; }
-.heading-instrument { display: flex; flex-direction: column; align-items: center; gap: 10px; }
-.heading-instrument .instrument-label { padding: 0; }
-.compass-drawing { position: relative; width: 100%; max-width: 240px; aspect-ratio: 1; }
-.compass-drawing svg { display: block; width: 100%; height: 100%; }
-.compass-direction { position: absolute; font: 14px Consolas, monospace; color: #aca1b7; }
-.compass-direction.north { top: 0; left: 50%; transform: translateX(-50%); }
-.compass-direction.south { bottom: 0; left: 50%; transform: translateX(-50%); }
-.compass-direction.east { right: 0; top: 50%; transform: translateY(-50%); }
-.compass-direction.west { left: 0; top: 50%; transform: translateY(-50%); }
-.compass-ring, .compass-inner, .compass-ticks { stroke: #665373; fill: none; stroke-width: 1.5; vector-effect: non-scaling-stroke; }
-.compass-inner { stroke: #352c3e; stroke-dasharray: 2 8; }
-.heading-pointer { fill: #cfb3f3; }
-.heading-tail { stroke: #8a729e; stroke-width: 2; }
-.compass-missing { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); font: 26px Consolas, monospace; }
-.operation-panel { display: flex; flex-direction: column; }
-.status-tabs { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; border-bottom: 1px solid #28252f; flex-shrink: 0; }
-.status-tabs button { min-height: 45px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: #000; color: #a99fb3; font-size: 13px; }
-.status-tabs button:hover { background: #130f19; }
-.status-tabs button.selected { background: #21172e; border-bottom-color: #a586bf; color: #e4d3ff; }
-.operation-content { min-height: 0; flex: 1; padding: 16px; }
-.operation-content.manual-content { padding: 0; overflow-y: auto; }
-.operation-content h4 { font-size: 21px; margin: 0 0 14px; font-weight: 500; }
-.operation-content h4 small { color: #a396af; font-size: 12px; margin-left: 7px; }
-.home-details > div { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 11px 0; border-bottom: 1px solid #25202b; }
-.home-details dt { color: #a99fb3; font-size: 12px; flex-shrink: 0; }
-.home-details dd { font-size: 13px; text-align: right; overflow-wrap: anywhere; }
-.home-input-summary { margin-top: 18px; }
-.home-input-summary > div { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
-.home-input-summary span { color: #a99fb3; font-size: 12px; }
-.home-input-summary strong { font-size: 13px; font-weight: 500; }
-.details-link, .status-links button { background: #000; border: 0; color: #c2abd9; font-size: 12px; padding: 0; }
-.details-link { margin-top: 12px; padding-block: 4px; }
-.status-links { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; border-top: 1px solid #28252f; flex-shrink: 0; }
-.home-telemetry { min-width: 0; display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); border: 1px solid #302737; align-items: center; }
-.home-metric { min-width: 0; padding: 0 16px; border-right: 1px solid #302737; }
-.home-metric:last-child { border-right: 0; }
-.home-metric > span { font-size: 12px; color: #a99fb3; white-space: nowrap; }
-.home-metric strong { display: flex; align-items: baseline; gap: 6px; font: 25px Consolas, monospace; margin-top: 8px; white-space: nowrap; }
-.home-metric small { font: 12px 'Microsoft YaHei', sans-serif; color: #a99fb3; }
-@media (max-width: 1450px) {
-  .home-stage { grid-template-columns: minmax(0, 1fr) 300px; gap: 8px; }
-  .instrument-layout { grid-template-columns: minmax(0, 1fr) 160px; padding: 15px; gap: 12px; }
-  .home-metric { padding-inline: 11px; }
-  .home-metric strong { font-size: 22px; }
-  .instrument-readouts { margin-inline: 6%; }
+.home-view { min-width:0; min-height:0; display:grid; grid-template-rows:minmax(0, 1fr) var(--strip-height); }
+.home-stage { position:relative; min-height:0; --side:clamp(300px,24vw,374px); --occlusion:0px; --pinned:0px; --compass:clamp(124px,10.5vw,190px); }
+.right-open:not(.right-pinned) { --occlusion:var(--side); }
+.right-pinned { --pinned:var(--side); }
+.situation-view { background:var(--instrument-bg); position:absolute; inset:0 var(--pinned) 0 0; overflow:hidden; min-width:0; }
+.instrument-layout { position:absolute; inset:0; pointer-events:none; color:var(--text); font-variant-numeric:tabular-nums; }
+.attitude { position:absolute; top:50%; left:50%; width:min(70%,88vh,790px); transform:translate(-50%,-50%); }
+.attitude-drawing { position:relative; }
+.attitude svg { display:block; width:100%; overflow:visible; }
+.instrument-frame,.pitch-ladder path { fill:none; stroke:var(--hud-tick); stroke-width:1.2; vector-effect:non-scaling-stroke; }
+.instrument-frame { stroke:var(--hud-frame); }
+.pitch-ladder .horizon { stroke:var(--text); stroke-width:1.6; }
+.pitch-ladder text { fill:var(--text); font:16px Consolas,monospace; stroke:none; }
+.vehicle-reticle { stroke:var(--reticle); fill:none; stroke-width:3; }
+.vehicle-center { fill:var(--reticle); }
+.instrument-empty { fill:none; stroke:var(--hud-frame); stroke-width:1.5; }
+.attitude-empty { position:absolute; top:65%; left:0; right:0; text-align:center; color:var(--muted); font-size:14px; }
+.instrument-readouts { position:absolute; left:0; right:0; top:calc(100% - 12px); display:flex; justify-content:center; gap:36px; }
+.instrument-readouts > div { display:flex; align-items:baseline; gap:8px; }
+.instrument-readouts dt { color:var(--muted); font-size:13px; }
+.instrument-readouts dd,.heading-number { font:20px/1.2 Consolas,monospace; }
+.heading-instrument { position:absolute; right:calc(var(--occlusion) + 18px); bottom:17px; width:var(--compass); text-align:center; }
+.map-mode { --compass:clamp(104px,8.6vw,152px); }
+.map-mode .heading-instrument,.map-mode .attitude { filter:drop-shadow(0 1px 2px var(--map-bg)); }
+.map-mode .attitude { top:auto; left:auto; right:calc(var(--occlusion) + var(--compass) + 32px); bottom:46px; width:clamp(176px,14.8vw,255px); transform:none; }
+.map-mode .instrument-readouts { top:100%; gap:12px; }
+.map-mode .instrument-readouts dt { font-size:12px; }
+.map-mode .instrument-readouts dd,.map-mode .heading-number { font-size:16px; }
+.map-mode .attitude-empty { font-size:12px; }
+.heading-number { display:block; margin-top:4px; }
+.compass-drawing { position:relative; width:100%; aspect-ratio:1; }
+.compass-drawing svg { display:block; width:100%; height:100%; }
+.compass-direction { position:absolute; font:14px Consolas,monospace; color:var(--text); }
+.compass-direction.north { top:0; left:50%; transform:translateX(-50%); color:var(--reticle); }
+.compass-direction.south { bottom:0; left:50%; transform:translateX(-50%); }
+.compass-direction.east { right:0; top:50%; transform:translateY(-50%); }
+.compass-direction.west { left:0; top:50%; transform:translateY(-50%); }
+.compass-ring,.compass-inner,.compass-ticks { stroke:var(--hud-tick); fill:none; stroke-width:1; vector-effect:non-scaling-stroke; }
+.compass-inner { stroke:var(--hud-frame); stroke-dasharray:2 8; }
+.heading-pointer { fill:var(--reticle); }
+.heading-tail { stroke:var(--hud-frame); stroke-width:2; }
+.compass-missing { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); font:24px Consolas,monospace; }
+.operation-panel { display:flex; flex-direction:column; position:absolute; z-index:3; right:0; bottom:0;
+  top:max(0px, calc(var(--remote-height) - var(--heading-height))); width:var(--side); background:var(--surface);
+  border-left:1px solid var(--line); animation:slide-right .16s ease-out; }
+.status-tabs { display:grid; grid-template-columns:34px repeat(4,1fr); border-block:1px solid var(--line); flex-shrink:0; }
+.status-tabs button { height:42px; background:transparent; border:0; border-bottom:2px solid transparent; color:var(--label); }
+.status-tabs button:hover { background:var(--hover); }
+.status-tabs button.selected { color:var(--selected-text); background:var(--selected); border-bottom-color:var(--marker); }
+.status-tabs .rail-toggle { border-right:1px solid var(--line); }
+.operation-content { min-height:0; flex:1; padding:16px; overflow-y:auto; scrollbar-width:thin; scrollbar-color:var(--scroll) var(--surface); }
+.operation-content h4 { font-size:18px; font-weight:550; margin:0 0 10px; }
+.operation-content h4 small { font-size:12px; color:var(--muted); margin-left:7px; }
+.calibration-heading { display:flex; align-items:center; justify-content:space-between; margin-bottom:10px; }
+.calibration-heading h4 { margin:0; }
+.calibration-heading button { color:var(--selected-text); border:1px solid var(--selected-edge); background:var(--selected); padding:6px 14px; }
+.calibration-heading button:enabled:hover { background:var(--pressed); }
+.calibration-heading .cancel-calibration { color:var(--warning-text); border-color:var(--warning-edge); background:var(--warning-bg); }
+.calibration-hint { color:var(--label); font-size:13px; line-height:1.6; margin:6px 0; }
+.awaiting-result .reported-state dd { color:var(--muted); }
+.home-details.calibration-details > div { padding-block:clamp(6px,1vh,10px); }
+.home-details > div { display:flex; justify-content:space-between; align-items:baseline; gap:8px; padding:10px 0; border-bottom:1px solid var(--line); }
+.home-details dt,.home-input-summary span { color:var(--muted); font-size:13px; flex-shrink:0; }
+.home-details dd { font-size:14px; text-align:right; overflow-wrap:anywhere; }
+.home-input-summary { margin-top:16px; }
+.home-input-summary > div { display:flex; justify-content:space-between; gap:12px; align-items:baseline; }
+.home-input-summary strong { font-weight:500; }
+.details-link { margin-top:9px; }
+.status-links { display:flex; align-items:center; justify-content:space-between; padding:10px 16px; border-top:1px solid var(--line); flex-shrink:0; }
+.home-telemetry { display:grid; grid-template-columns:.93fr .88fr .88fr 1.72fr 1fr 1.08fr 1.14fr 1fr; align-items:center; min-width:0; border-top:1px solid var(--header-edge); background:var(--surface); }
+.home-metric { min-width:0; padding:0 clamp(9px,1vw,20px); border-right:1px solid var(--line); }
+.home-metric:last-child { border:0; }
+.home-metric > span { color:var(--label); white-space:nowrap; font-size:clamp(12px,.87vw,15px); }
+.home-metric strong { display:flex; align-items:baseline; gap:4px; font:clamp(21px,1.59vw,30px)/1.12 Consolas,monospace; margin-top:8px; white-space:nowrap; }
+.home-metric small { font:12px 'Microsoft YaHei',sans-serif; color:var(--muted); }
+.home-metric .position-pair { gap:12px; font-size:clamp(17px,1.32vw,24px); }
+.position-pair span { display:flex; gap:4px; align-items:baseline; }
+.position-pair.subdued,.position-pair.subdued small { color:var(--subdued); }
+@media(max-height:780px) {
+  .operation-content { padding:12px 15px; }
+  .home-details > div { padding-block:7px; }
+  .status-tabs button { height:37px; }
+  .status-links { padding-block:7px; }
 }
-@media (max-height: 800px) {
-  .home-view { grid-template-rows: minmax(0, 1fr) 76px; gap: 8px; }
-  .situation-heading { min-height: 40px; }
-  .instrument-layout { padding-block: 12px; }
-  .attitude svg { max-height: 300px; }
-  .instrument-label { padding-bottom: 8px; }
-  .instrument-readouts { margin-top: 12px; }
-  .instrument-readouts dd, .heading-number { font-size: 25px; }
-  .status-tabs button { min-height: 40px; }
-  .operation-content { padding: 12px 14px; }
-  .operation-content h4 { margin-bottom: 10px; font-size: 19px; }
-  .home-details > div { padding-block: 8px; }
-  .home-input-summary { margin-top: 13px; }
-  .details-link { margin-top: 7px; }
-  .status-links { padding: 10px 14px; }
+@media(max-width:1190px) {
+  .home-metric { padding:0 7px; }
+  .home-metric strong { font-size:18px; }
+  .home-telemetry { grid-template-columns:repeat(3,1fr) 1.28fr 1.1fr 1fr 1.18fr 1fr; }
+  .home-metric .position-pair { display:grid; grid-template-columns:1fr; gap:1px; margin-top:2px; font-size:16px; }
+  .home-metric > span small { display:none; }
+  .home-stage { --side:270px; --compass:110px; }
 }
-@media (max-width: 1150px) {
-  .home-stage { grid-template-columns: minmax(0, 1fr) 280px; }
-  .instrument-layout { grid-template-columns: minmax(0, 1fr) 130px; padding-inline: 10px; gap: 8px; }
-  .instrument-readouts { margin-inline: 0; gap: 10px; }
-  .instrument-readouts > div { gap: 6px; }
-  .home-metric { padding-inline: 8px; }
-  .home-metric strong { font-size: 20px; }
+@media(max-width:950px) {
+  .home-telemetry { grid-template-columns:repeat(4,1fr); }
+  .home-metric strong { margin-top:2px; font-size:16px; }
+  .home-metric .position-pair { display:flex; gap:6px; font-size:14px; }
+  .right-pinned { --pinned:0px; --occlusion:var(--side); }
+  .heading-instrument { bottom:8px; }
 }
+@keyframes slide-right { from { transform:translateX(10px); opacity:.4; } }
 </style>

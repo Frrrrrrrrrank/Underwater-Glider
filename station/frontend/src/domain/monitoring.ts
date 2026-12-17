@@ -4,7 +4,15 @@ import { fieldIssue, numeric, type Topic } from './fields'
 export type MonitorTone = 'ok' | 'warn' | 'bad' | 'muted'
 export interface BatterySummary { label: string; voltage: string; tone: MonitorTone; notice: string | null }
 export interface MonitorRow { key: string; label: string; value: string; tone?: MonitorTone }
-export interface NavigationSummary { source: string; state: string; measurement: string; estimate: string; rows: MonitorRow[] }
+export interface Position {
+  north: number; east: number; aided: boolean; origin: number | null
+  gpsState: number | null; resetCount: number | null
+  received: string; session: string | null; source: Topic; staleAfterMs: number
+}
+export interface NavigationSummary {
+  source: string; state: string; measurement: string; estimate: string; rows: MonitorRow[]
+  position: Position | null
+}
 const UNKNOWN_AGE = 0xffffffff
 const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
 const uint = (value: unknown): value is number => finite(value) && Number.isInteger(value) && value >= 0 && value <= UNKNOWN_AGE
@@ -18,7 +26,7 @@ export function batterySummary(sample?: TelemetrySample): BatterySummary {
   const state = sample.data.state
   const label = state === 1 ? '正常' : state === 2 ? '低压预警' : state === 3 ? '严重低压' : '状态未知'
   const voltage = value === null ? '—' : (value / 1000).toFixed(2) + ' V'
-  return { label, voltage, tone: state === 3 ? 'bad' : state === 2 ? 'warn' : state === 1 ? 'ok' : 'muted', notice: state === 2 || state === 3 ? '电池' + label + ' · ' + voltage : null }
+  return { label, voltage, tone: state === 3 ? 'bad' : state === 2 ? 'warn' : state === 1 ? 'ok' : 'muted', notice: state === 2 || state === 3 ? '电池' + label + '（' + voltage + '）' : null }
 }
 
 // 接收年龄随浏览器时钟推进；重复遥测不把旧的定位年龄重新清零。
@@ -59,9 +67,20 @@ export function navigationSummary(telemetry: Record<string, TelemetrySample>): N
     && coordinate(sample.data[keys.lat], true) !== '—' && coordinate(sample.data[keys.lon], false) !== '—'
   const current = gpsAvailable && rxAge !== null && rxAge <= 1500 && stateCode !== 3 && stateCode !== 4
   const measurement = !fresh ? sample ? '数据过期' : '未收到' : !gpsAvailable ? '无有效定位' : current ? '当前定位' : '历史定位'
-  const estimateValid = fresh && (flags & 2) !== 0 && !!sample &&
+  const estimateValid = fresh && (flags & 2) !== 0 && !!sample && allowed(sample, keys.en) && allowed(sample, keys.ee) &&
     (topic !== 'ugekf' || numeric(sample, 'ugekf', 'pN') !== null && numeric(sample, 'ugekf', 'pE') !== null)
   const aided = estimateValid && (flags & 4) !== 0 && (stateCode === 1 || stateCode === 2) && fuseAge !== null && fuseAge <= 5000
+  // 地图、底栏与详情只读同一对估计值。不能从格式化后的字符串取数或混入 GPS 测量。
+  const scale = extended ? 1 : 1000
+  const origin = sample?.data[keys.origin]
+  const position: Position | null = estimateValid && sample ? {
+    north: Number(sample.data[keys.en]) / scale, east: Number(sample.data[keys.ee]) / scale,
+    aided, origin: (flags & 1) && uint(origin) && origin !== UNKNOWN_AGE ? origin : null,
+    gpsState: uint(stateCode) ? stateCode : null,
+    // UGEKF 不含重锚计数。只有坐标本身来自 UGPS 时才取该行的 reset_count。
+    resetCount: !extended && uint(sample.data.reset_count) ? sample.data.reset_count : null,
+    received: sample.received_at, session: sample.session_id, source: topic, staleAfterMs: sample.stale_after_ms,
+  } : null
   const estimate = !fresh ? '—' : !estimateValid ? '未锚定' : aided ? 'GPS 辅助' : '惯性推算'
   const state = !fresh ? sample ? '数据过期' : '未收到' : uint(stateCode) ? labels[stateCode] ?? '状态未知' : '状态未知'
   const gpsTone: MonitorTone = current ? 'ok' : gpsAvailable ? 'warn' : 'muted'
@@ -71,12 +90,12 @@ export function navigationSummary(telemetry: Record<string, TelemetrySample>): N
     { key: 'latitude', label: '纬度', value: gpsAvailable && sample ? coordinate(sample.data[keys.lat], true) : '—', tone: gpsTone },
     { key: 'longitude', label: '经度', value: gpsAvailable && sample ? coordinate(sample.data[keys.lon], false) : '—', tone: gpsTone },
     { key: 'gps-ne', label: 'GPS 北 / 东', value: gpsAvailable && sample && (flags & 1) !== 0 ? pair(sample, keys.n, keys.e, extended ? 1 : 1000, true) : '—', tone: gpsTone },
-    { key: 'ekf-ne', label: 'EKF 北 / 东', value: estimateValid && sample ? pair(sample, keys.en, keys.ee, extended ? 1 : 1000) : '—', tone: aided ? 'ok' : 'muted' },
+    { key: 'ekf-ne', label: 'EKF 北 / 东', value: position ? position.north.toFixed(2) + ' / ' + position.east.toFixed(2) + ' m' : '—', tone: aided ? 'ok' : 'muted' },
     { key: 'estimate', label: 'EKF 来源', value: estimate },
     { key: 'origin', label: '原点 ID', value: fresh && sample && (flags & 1) !== 0 && uint(sample.data[keys.origin]) ? String(sample.data[keys.origin]) : '—' },
     { key: 'ages', label: '接收 / 融合年龄', value: ageLabel(rxAge) + ' / ' + ageLabel(fuseAge) },
   ]
-  return { source: sample ? topic.toUpperCase() : 'GPS', state, measurement, estimate, rows }
+  return { source: sample ? topic.toUpperCase() : 'GPS', state, measurement, estimate, rows, position }
 }
 
 export function rdssRows(sample?: TelemetrySample): MonitorRow[] {
