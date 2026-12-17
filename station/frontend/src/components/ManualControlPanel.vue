@@ -21,7 +21,8 @@ const receipt = computed(() => {
   if (readout.value) return '已发 · ' + (readout.value.age / 1000).toFixed(1) + ' 秒前'
   return '暂无发送记录'
 })
-const sourceName = computed(() => source.value === 'gamepad' ? '手柄' : '网页点动')
+const sourceName = computed(() => source.value !== 'gamepad' ? '网页点动'
+  : props.connectedGamepads.length > 1 ? '手柄 ' + (slot.value + 1) : '手柄')
 const commandLabels = ['左推进', '右推进', '俯仰轴', '横滚轴', '尾舵目标']
 const canAcquire = computed(() => !!state.value?.enabled && props.coreLive && !!props.deviceSession
   && !props.calibrating && !state.value.occupied && !connecting.value && (source.value !== 'gamepad' || props.gamepadConnected))
@@ -137,7 +138,7 @@ watch(active, value => { if (!value) finish() })
             <label>推进上限<select v-model.number="maximum"><option :value="20">20%</option><option :value="50">50%</option><option :value="100">100%</option></select></label>
             <button data-testid="control-acquire" :disabled="!canAcquire" @click="acquire">接管</button>
           </div>
-          <p v-if="!state?.enabled">用 URGC-Control.cmd 重启后台可启用遥控</p>
+          <p v-if="!state?.enabled">启用遥控前先退出后台，再用 URGC-Control.cmd 启动</p>
           <p v-else-if="!coreLive || !deviceSession">等待设备连接</p>
           <p v-else-if="calibrating">双轴校准结束后可接管</p>
           <p v-else-if="source === 'gamepad' && !gamepadConnected && !current">{{ !connectedGamepads.length ? '手柄未连接' : connectedGamepads.includes(slot) ? '等待手柄输入' : '未选择控制手柄' }}</p>
@@ -181,7 +182,7 @@ dd { margin-top:5px; font:600 18px/1.2 Consolas,'Microsoft YaHei',monospace; }
 .control-options label { display:flex; align-items:center; gap:7px; }
 select { color:inherit; border:1px solid #52425e; background:#151118; padding:4px; font:inherit; }
 p { margin:10px 0 0; }
-p.warning,.warning { color:var(--amber); }
+p.warning,.warning { color:var(--amber); white-space:pre-line; }
 .jog-grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:5px; margin-top:10px; user-select:none; }
 .jog-grid [data-testid=jog-rudder-center] { grid-column:4; grid-row:3; }
 .jog-grid p { grid-column:1 / 4; grid-row:3; margin:0; align-self:center; }

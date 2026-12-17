@@ -268,6 +268,14 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
         await wait_for(lambda: cdp.evaluate("!!document.querySelector('[data-testid=select-connected]') && document.querySelector('[data-testid=control-acquire]').disabled"), '仅剩另一手柄时自动换了控制源')
         await cdp.evaluate("document.querySelector('[data-testid=select-connected]').click()")
         await wait_for(lambda: cdp.evaluate("!document.querySelector('[data-testid=control-acquire]').disabled"), '未能显式选择唯一可用的手柄')
+        # 预览仍停在刚拔掉的手柄上。打开遥控只能展开面板，不能改回旧槽位。
+        await cdp.evaluate("[...document.querySelectorAll('.navigation nav button')].find(b=>b.textContent.trim()==='手柄输入').click()")
+        await wait_for(lambda: cdp.evaluate("!!document.querySelector('[data-testid=preview-connected]')"), '未保留失联的预览选择')
+        await cdp.evaluate("document.querySelector('.gamepad-view .details-link').click()")
+        await asyncio.sleep(.15)
+        if await cdp.evaluate("document.querySelector('[data-testid=control-acquire]').disabled"):
+            raise AssertionError('预览覆盖了已明确选择的控制手柄')
+        await cdp.evaluate("[...document.querySelectorAll('.navigation nav button')].find(b=>b.textContent.trim()==='主页').click()")
         if service.snapshot()['occupied']:
             raise AssertionError('选择手柄不应自行发起接管')
         gamepad_values["indices"] = (0, 2)
@@ -338,8 +346,10 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
         await cdp.evaluate("document.querySelector('[data-home-tab=overview]').click()")
         await wait_for(lambda: cdp.evaluate("""(() => {
             const row = document.querySelector('[data-testid=home-gamepad-summary]');
-            return row?.dataset.slot==='0' && row.querySelector('span').innerText==='接管手柄';
-        })()"""), '主页把预览手柄误当成接管手柄，或泄漏了内部编号')
+            return row?.dataset.slot==='0' && row.querySelector('span').innerText==='接管手柄 1'
+              && document.querySelector('.manual-heading').innerText.includes('手柄 1')
+              && document.querySelector('.remote-entry').innerText.includes('手柄 1');
+        })()"""), '多手柄时主页和遥控未标出实际控制手柄')
         results.append({'single_gamepad_no_index': True, 'choose_input_before_takeover': True})
         results.append({"keep_id_and_slot_on_navigation": True, "hover_and_pin": True})
         gamepad_values["indices"] = (2,)
@@ -454,11 +464,19 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
             && document.querySelector('[data-testid=calibration-report]').previousElementSibling.innerText==='上次回报'
             && document.querySelector('.topbar').scrollWidth<=document.querySelector('.topbar').clientWidth""", '未区分指令下发与艇端执行，或提示超出顶栏')
         await capture('calibration-pending')
+        await cdp.evaluate("document.querySelector('[data-home-tab=overview]').click()")
+        await check("document.querySelector('[data-testid=home-status-panel]')?.innerText.includes('上次校准回报')", '切到状态页仍把旧终态标为本次校准')
+        await cdp.evaluate("document.querySelector('[data-home-tab=calibration]').click()")
         if len(link.calibrations) != 1 or link.calibrations[0][0] != 'start' or service.snapshot()['occupied']:
             raise AssertionError(('重复开始或取得了接管权', link.calibrations))
-        await check("document.querySelector('[data-testid=calibration-hint]')?.innerText.includes('未确认')", '沿用旧终态被当成校准成功')
-        if await cdp.evaluate("!!document.querySelector('[data-testid=cancel-anywhere]')"):
-            raise AssertionError('未观测到运行且仍在上次终态，错误保留了取消')
+        # 超时先标为未确认。只有收到等待窗口之后的新报告，后台才会解除在途状态。
+        # 因此和“未确认”同时检查开始与取消的资格，不能在计时器触发的第一拍就假定已解除。
+        await check("""document.querySelector('[data-testid=calibration-hint]')?.innerText.includes('未确认')
+            && !document.querySelector('[data-testid=cancel-anywhere],[data-testid=cancel-calibration]')
+            && document.querySelector('[data-testid=start-calibration]')?.disabled===false""",
+            '新报告仍为旧终态，未标明未确认或错误保留取消入口')
+        if service.snapshot()['calibration']['busy']:
+            raise AssertionError('后台仍在等开始回报时提前解除了互斥')
         await press('start-calibration')
         await press('confirm-start')
         await wait_for(lambda: len(link.calibrations) == 2, '新请求没有写出')
@@ -503,6 +521,24 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
         await capture('calibration-complete')
         if [r[0] for r in link.calibrations] != ['start','start','cancel','start'] or service.snapshot()['occupied']:
             raise AssertionError('自然完成后出现额外命令或自动接管')
+        # 取消发出后艇端仍在运动。持续回报超过 1 秒，保留正在更新的阶段和显式重试入口。
+        gamepad_values['wrm'] = running_wrm
+        await check("!!document.querySelector('[data-testid=cancel-calibration]')", '新运行回报缺少取消入口')
+        await press('cancel-calibration')
+        await wait_for(lambda: len(link.calibrations) == 5, '未写出取消')
+        gamepad_values['wrm'] = dict(running_wrm, home_state=2)
+        await check("""(() => {
+            const row=document.querySelector('[data-testid=calibration-report]');
+            return row?.previousElementSibling.innerText==='艇端状态' && row.innerText.includes('校准中')
+              && !row.closest('.awaiting-result')
+              && document.querySelector('[data-testid=home-calibration-panel]').innerText.includes('慢速退出')
+              && document.querySelector('[data-testid=calibration-hint]').innerText.includes('取消未确认')
+              && !!document.querySelector('[data-testid=cancel-anywhere]');
+        })()""", '取消未确认时淡化了运行回报或丢失重试入口')
+        if len(link.calibrations) != 5 or link.calibrations[-1][0] != 'cancel':
+            raise AssertionError('取消未确认时擅自重试')
+        await capture('calibration-cancel-unconfirmed')
+        results.append({'live_feedback_despite_cancel': True})
         results.append({'natural_completion_with_hold': True})
         gamepad_values['wrm'] = {}
         await check("document.querySelector('[data-testid=start-calibration]')?.disabled===false", '保持解除后未恢复校准入口')

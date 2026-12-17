@@ -148,6 +148,43 @@ for(const change of [{phase:'PREPARING'},{source:'browser',owned:false},{device_
 """
         self.run_notice_checks(script)
 
+    def test_axis_alarm_needs_valid_recovery_even_when_other_axis_stays_live(self):
+        self.run_notice_checks("""
+(async () => {
+ const data={stroke_percent:107,roll_percent:-9,ref_kind:2,span_valid:1,data_fresh:1,roll_valid:1};
+ const input=vue.ref({session:'s1',coreLive:true,device:'connected',telemetry:{ugwrm:{fresh:true,data}}});
+ const now=vue.ref(0);
+ const notices=api.useNotices(input,now);
+ const patch=async v=>{Object.assign(input.value.telemetry.ugwrm.data,v);await vue.nextTick()};
+ const visible=()=>notices.visible.value.map(n=>n.text);
+ assert.equal(visible().length,2);
+ await patch({data_fresh:0});
+ assert.ok(visible().some(t=>t.includes('俯仰轴位置未知')&&t.includes('驱动反馈过期')));
+ assert.ok(visible().includes('横滚轴低于标定下限 9.00%'));
+ await patch({ref_kind:1,roll_valid:0});
+ now.value=12000;
+ assert.equal(visible().length,2);
+ assert.ok(visible().every(t=>t.includes('位置未知')&&!t.includes('%')));
+ assert.ok(notices.visible.value.every(n=>n.important));
+ await patch({ref_kind:2,data_fresh:1,stroke_percent:100});
+ assert.equal(visible().length,1);
+ assert.match(visible()[0],/横滚轴位置未知/);
+ notices.dismiss(notices.visible.value[0].key);
+ await patch({roll_valid:1});
+ assert.deepEqual(visible(),[]);
+ await patch({roll_percent:100});
+ assert.equal(notices.active.value.length,0);
+ await patch({roll_valid:0});
+ assert.equal(notices.active.value.length,0);
+ await patch({roll_valid:1,roll_percent:-5});
+ assert.equal(visible().length,1);
+ await patch({roll_valid:0});
+ input.value.session='s2';
+ await vue.nextTick();
+ assert.equal(notices.active.value.length,0);
+})().catch(e=>{console.error(e);process.exitCode=1;});
+""")
+
     def test_exit_notice_uses_event_identity_and_survives_brief_input_loss(self):
         script = r"""
 (async () => {
@@ -239,6 +276,7 @@ state.calibration={can_cancel:true};
 controller.release('双轴正在校准；请先执行 calibstop，观察结束后重新进入；停止\/释放发送失败');
 assert.match(controller.issue.value,/可在「双轴」取消/);
 assert.match(controller.issue.value,/释放发送失败/);
+assert.equal(controller.issue.value.split(String.fromCharCode(10)).length,3);
 state.calibration={can_cancel:false};
 controller.release('双轴正在校准；请先执行 calibstop，观察结束后重新进入');
 assert.doesNotMatch(controller.issue.value,/点击|calibstop|可在「双轴」取消|。/);

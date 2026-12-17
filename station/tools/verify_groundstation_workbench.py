@@ -323,10 +323,17 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
                             raise AssertionError({'home_panel_clipped': panel_bounds, 'panel': panel,
                                                   'width': width, 'height': height})
                         if action == 'calibration' and width == 1366:
-                            if not await cdp.evaluate("document.querySelector('[data-testid=start-calibration]')?.disabled && document.querySelector('[data-testid=calibration-hint]').innerText.includes('只读')"):
-                                raise AssertionError('默认只读模式错误开放了校准')
+                            if not await cdp.evaluate(r"""document.querySelector('[data-testid=start-calibration]')?.disabled &&
+                                    /只读[\s\S]*退出后台[\s\S]*URGC-Control[.]cmd/.test(document.querySelector('[data-testid=calibration-hint]').innerText)"""):
+                                raise AssertionError('只读模式没有正确提示先退出原后台')
                             screenshot = await cdp.call('Page.captureScreenshot', format='png')
                             (output / 'home-homing-test-fixture.png').write_bytes(base64.b64decode(screenshot['data']))
+                            await cdp.evaluate("document.querySelector('[data-home-tab=manual]').click()")
+                            await asyncio.sleep(.2)
+                            if not await cdp.evaluate(r"""/退出后台[\s\S]*URGC-Control[.]cmd/.test(document.querySelector('.manual-details').innerText)
+                                    && document.querySelector('[data-testid=control-acquire]')?.disabled"""):
+                                raise AssertionError('遥控提示漏掉先退出只读后台，或错误开放了接管')
+                            await cdp.evaluate("document.querySelector('.close-remote').click()")
                         if action in ('navigation', 'rdss'):
                             screenshot = await cdp.call('Page.captureScreenshot', format='png')
                             (output / ('home-%s-%dx%d-test-fixture.png' % (action, width, height))).write_bytes(base64.b64decode(screenshot['data']))
@@ -533,17 +540,29 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
                 e.offsetWidth>0 && e.scrollWidth<=e.clientWidth && e.innerText.includes('5.00%'))"""):
             raise AssertionError('运行监控的越界值被截断')
         await cdp.evaluate("[...document.querySelectorAll('nav button')].find(b=>b.textContent.trim()==='主页').click()")
+        fixture_mode['monitor_case'] = 'travel_feedback_lost'
+        await asyncio.sleep(.45)
+        if not await cdp.evaluate("""(() => {
+            const text = document.querySelector('.notices')?.innerText || '';
+            return text.includes('俯仰轴位置未知 · 驱动反馈过期') && text.includes('横滚轴位置未知 · 参考未建立')
+                && !text.includes('5.00%') && !document.querySelector('.home-metric .tone-warn, .worm-track i');
+        })()"""):
+            raise AssertionError('报警中失去位置反馈时丢失提醒或还在使用旧值')
+        screenshot = await cdp.call('Page.captureScreenshot', format='png')
+        (output / 'travel-feedback-lost-1280.png').write_bytes(base64.b64decode(screenshot['data']))
         fixture_mode['monitor_case'] = 'travel_below_threshold'
         await asyncio.sleep(.45)
         if await cdp.evaluate("""!!document.querySelector('.worm-track.tone-warn, .worm-track i, .home-metric .tone-warn')
-                || (document.querySelector('.notices')?.innerText || '').includes('标定')"""):
+                || /标定|位置未知/.test(document.querySelector('.notices')?.innerText || '')"""):
             raise AssertionError('两轴回到距端点 4.99% 时仍显示报警或端点指针')
-        results.append({'travel_threshold_inclusive': True, 'no_clamped_pointers': True})
+        results.append({'travel_threshold_inclusive': True, 'no_clamped_pointers': True,
+                        'alarm_feedback_loss_and_recovery': True})
         fixture_mode['monitor_case'] = 'readonly_running'
         await asyncio.sleep(.45)
         if not await cdp.evaluate("""(() => {
             const hint=document.querySelector('[data-testid=calibration-hint]')?.innerText || '';
-            return hint.includes('只读模式无法取消') && hint.includes('断网不会停止') && hint.includes('URGC-Control.cmd')
+            return hint.includes('只读模式无法取消') && hint.includes('断网不会停止')
+              && hint.includes('退出后台') && hint.indexOf('URGC-Control.cmd') > hint.indexOf('退出后台')
               && !document.querySelector('[data-testid=cancel-anywhere],[data-testid=cancel-calibration]')
               && document.querySelector('[data-testid=calibration-live]')?.innerText.includes('校准中');
         })()"""):
@@ -664,6 +683,10 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
         # 切换页面不应偷偷选择另一只手柄。
         await cdp.evaluate("[...document.querySelectorAll('nav button')].find(b => b.textContent.trim() === '主页').click()")
         await asyncio.sleep(.1)
+        await cdp.evaluate("document.querySelector('[data-home-tab=overview]').click()")
+        await asyncio.sleep(.1)
+        if not await cdp.evaluate("document.querySelector('[data-testid=home-gamepad-summary]').innerText.includes('未选择预览手柄')"):
+            raise AssertionError('有手柄可用时把过期预览误报成设备未连接')
         await cdp.evaluate("document.querySelector('[data-testid=home-gamepad-link]').click()")
         await asyncio.sleep(.1)
         if any(value is not None for value in (await read_intent()).values()):
@@ -846,6 +869,8 @@ def main():
                 wrm.update(roll_percent=-52.96, stroke_percent=103)
             elif monitor_case == 'travel_alarm_threshold':
                 wrm.update(roll_percent=-5, stroke_percent=105)
+            elif monitor_case == 'travel_feedback_lost':
+                wrm.update(roll_percent=-5, stroke_percent=105, data_fresh=0, roll_valid=0)
             elif monitor_case == 'travel_below_threshold':
                 wrm.update(roll_percent=-4.99, stroke_percent=104.99)
             elif monitor_case == 'readonly_running':

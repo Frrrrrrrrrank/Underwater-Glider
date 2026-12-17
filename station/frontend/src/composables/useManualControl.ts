@@ -53,10 +53,11 @@ export function useManualControl(coreLive: Ref<boolean>, deviceSession: Ref<stri
     // 旧协议只有俯仰回零状态，页面上没有双轴取消入口。
     issue.value = reason?.replaceAll('核心', '后台')
       .replace('蜗杆正在回零；请先执行 calibstop，观察结束后重新进入',
-        '俯仰轴回零中，网页无法取消，回零结束后再接管')
+        '俯仰轴回零中，网页无法取消\n回零结束后再接管')
       .replace('双轴正在校准；请先执行 calibstop，观察结束后重新进入', advertised.value?.calibration?.can_cancel
-        ? '双轴校准中，可在「双轴」取消，艇端确认结束后再接管'
-        : '双轴校准中，艇端确认结束后再接管') ?? null
+        ? '双轴校准中，可在「双轴」取消\n艇端确认结束后再接管'
+        : '双轴校准中，艇端确认结束后再接管')
+      .replace('；停止/释放发送失败', '\n停止/释放发送失败') ?? null
   }
   function acquire() {
     if (!coreLive.value || !deviceSession.value || !advertised.value?.enabled || advertised.value.calibration?.busy || connecting.value || owned.value) return

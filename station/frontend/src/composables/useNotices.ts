@@ -1,6 +1,6 @@
 import { computed, ref, watch, type Ref } from 'vue'
 import type { TelemetrySample } from '../types'
-import { estimateReady, topics, travelDisplay } from '../domain/fields'
+import { estimateReady, fieldIssue, topics, travelDisplay } from '../domain/fields'
 import { batterySummary } from '../domain/monitoring'
 
 interface NoticeState {
@@ -11,8 +11,9 @@ interface NoticeState {
 }
 interface Notice { key: string; text: string; important: boolean; since: number; hidden: boolean; recovered?: boolean }
 
-export function collectNotices(state: NoticeState) {
-  const notices: Pick<Notice, 'key' | 'text' | 'important'>[] = []
+type NoticeContent = Pick<Notice, 'key' | 'text' | 'important'>
+export function collectNotices(state: NoticeState, previous: readonly NoticeContent[] = []) {
+  const notices: NoticeContent[] = []
   function add(id: string, text: string, important = true) {
     notices.push({ key: (state.session ?? 'offline') + '/' + id, text, important })
   }
@@ -41,9 +42,19 @@ export function collectNotices(state: NoticeState) {
     if (samples.ugekf?.fresh && !estimateReady(samples.ugekf)) add('estimate', '姿态估计未就绪')
     for (const key of ['stroke_percent', 'roll_percent'] as const) {
       const axis = travelDisplay(samples.ugwrm, key)
+      const name = key === 'roll_percent' ? '横滚轴' : '俯仰轴'
       // 同侧越界只更新幅度。若跳到另一端，须独立提醒，不能沿用已收起的报警。
-      if (axis.alarm && axis.value !== null)
-        add(key + (axis.value < 0 ? '/low' : '/high'), (key === 'roll_percent' ? '横滚轴' : '俯仰轴') + axis.alarm)
+      if (axis.alarm && axis.value !== null) {
+        add(key + (axis.value < 0 ? '/low' : '/high'), name + axis.alarm)
+      } else if (axis.value === null && state.session) {
+        // 反馈失效不能证明越界已恢复。只接续同一设备该轴的提醒和收起状态，不沿用旧读数。
+        const prior = previous.find(n => n.key.startsWith(state.session + '/' + key + '/'))
+        if (prior) {
+          const why = fieldIssue(samples.ugwrm, 'ugwrm', key) ?? '数值不可用'
+          const detail = why.startsWith(name) ? why.slice(name.length) : why
+          notices.push({ key: prior.key, text: name + '位置未知 · ' + detail, important: true })
+        }
+      }
     }
   }
   return notices
@@ -52,7 +63,8 @@ export function collectNotices(state: NoticeState) {
 export function useNotices(input: Ref<NoticeState>, now: Ref<number>) {
   const notices = ref<Notice[]>([])
   // 数值更新不重置计时，也不弹出同一条已收起的告警。条件消失后才允许重新提醒。
-  watch(() => collectNotices(input.value), changes => {
+  const reported = computed<NoticeContent[]>(previous => collectNotices(input.value, previous))
+  watch(reported, changes => {
     const previous = new Map(notices.value.map(n => [n.key, n]))
     notices.value = changes.map(item => {
       const old = previous.get(item.key)

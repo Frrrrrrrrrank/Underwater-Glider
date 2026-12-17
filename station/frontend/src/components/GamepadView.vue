@@ -9,6 +9,7 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ selectSlot: [index: number]; control: [] }>()
 const slot = computed(() => props.gamepad?.slots.find(item => item.index === props.selectedSlot))
+const previewMissing = computed(() => props.connectedGamepads.length > 0 && !props.connectedGamepads.includes(props.selectedSlot))
 const sample = computed(() => slot.value?.fresh ? slot.value.sample : null)
 const intent = computed(() => slot.value?.fresh ? slot.value.intent : null)
 const serviceLabel = computed(() => props.gamepad ? { running: '采样运行', disabled: '采样禁用', stopped: '采样停止', error: '采样异常' }[props.gamepad.status] : '采样未知')
@@ -65,10 +66,10 @@ function format(value: number | null | undefined, digits = 1) { return typeof va
     </div>
     <div class="gamepad-state-strip" role="status">
       <span data-testid="gamepad-service-status">{{ serviceLabel }}</span>
-      <strong data-testid="gamepad-status" :class="slot?.fresh ? 'tone-ok' : slot && ['stale', 'invalid'].includes(slot.status) ? 'tone-warn' : 'tone-muted'">{{ slot ? gamepadStatusLabel[slot.status] : '输入不可用' }}</strong>
+      <strong data-testid="gamepad-status" :class="slot?.fresh ? 'tone-ok' : slot && ['stale', 'invalid'].includes(slot.status) ? 'tone-warn' : 'tone-muted'">{{ previewMissing ? '未选择预览手柄' : slot ? gamepadStatusLabel[slot.status] : '输入不可用' }}</strong>
       <span data-testid="gamepad-age">距上次采样 {{ slot?.age_ms === null || slot?.age_ms === undefined ? '—' : slot.age_ms + ' ms' }}</span>
       <span>中立状态 {{ slot?.neutral === null || slot?.neutral === undefined ? '—' : slot.neutral ? '已回中 / 松开' : '有输入' }}</span>
-      <span v-if="issue || slot?.reason" class="gamepad-state-detail">{{ issue ?? slot?.reason }}</span>
+      <span v-if="issue || (!previewMissing && slot?.reason)" class="gamepad-state-detail">{{ issue ?? slot?.reason }}</span>
     </div>
     <div class="gamepad-grid">
       <section class="panel gamepad-input-panel" data-testid="gamepad-input-panel">
@@ -79,7 +80,7 @@ function format(value: number | null | undefined, digits = 1) { return typeof va
           </tbody></table>
           <div class="gamepad-buttons"><div v-for="button in buttons" :key="button.key" :data-testid="'gamepad-button-' + button.key" :data-value="sample?.[button.key] ?? ''" :data-available="!!sample" :class="{ pressed: sample?.[button.key] }"><strong>{{ button.label }}</strong><span>{{ !sample ? '—' : sample[button.key] ? '按住' : '松开' }}</span></div></div>
         </div>
-        <p v-if="slot?.status === 'disconnected'" class="gamepad-panel-note">手柄需连接到运行 URGC 后台的电脑</p>
+        <p v-if="!previewMissing && slot?.status === 'disconnected'" class="gamepad-panel-note">手柄需连接到运行 URGC 后台的电脑</p>
       </section>
       <section class="panel gamepad-intent-panel" data-testid="gamepad-intent-panel">
         <header class="panel-heading"><h2>映射目标</h2></header>

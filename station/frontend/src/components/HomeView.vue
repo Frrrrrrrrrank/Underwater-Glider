@@ -19,6 +19,7 @@ const props = defineProps<{
   gamepadIssue: string | null
   gamepadSlot: number
   slotInControl: boolean
+  connectedGamepads: number[]
   mode: 'video' | 'map'
   track: Track
   navigation: NavigationSummary
@@ -45,6 +46,8 @@ const axes = computed(() => ({
   roll_percent: travelDisplay(props.telemetry.ugwrm, 'roll_percent'),
 }))
 const inputSlot = computed(() => props.gamepad?.slots.find(item => item.index === props.gamepadSlot))
+const previewMissing = computed(() => !props.slotInControl && props.connectedGamepads.length > 0
+  && !props.connectedGamepads.includes(props.gamepadSlot))
 const selected = ref<'overview' | 'calibration' | 'navigation' | 'rdss'>('overview')
 watch(selected, () => emit('finishInput'))
 const battery = computed(() => batterySummary(props.telemetry.ugbat))
@@ -152,11 +155,15 @@ const metrics = [
               <div><dt>PID 使能</dt><dd><DataValue :sample="telemetry.ugctl" topic="ugctl" field="armed" /></dd></div>
               <div><dt>PID 输出有效</dt><dd><DataValue :sample="telemetry.ugctl" topic="ugctl" field="output_valid" /></dd></div>
               <div><dt>PID 状态</dt><dd><DataValue :sample="telemetry.ugctl" topic="ugctl" field="fault" /></dd></div>
-              <div><dt>双轴校准</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="calib_state" /></dd></div>
+              <div><dt>{{ awaitingResult ? '上次校准回报' : '双轴校准' }}</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="calib_state" /></dd></div>
               <div><dt>控制来源</dt><dd class="unavailable" title="当前遥测未提供控制来源">—</dd></div>
             </dl>
             <div class="home-input-summary" data-testid="home-gamepad-summary" :data-slot="gamepadSlot">
-              <div><span>{{ slotInControl ? '接管手柄' : '预览手柄' }}</span><strong :class="inputSlot?.fresh ? 'tone-ok' : 'tone-muted'" :title="gamepadIssue ?? undefined">{{ inputSlot ? gamepadStatusLabel[inputSlot.status] : '输入不可用' }}</strong></div>
+              <div v-if="previewMissing"><span>未选择预览手柄</span></div>
+              <div v-else>
+                <span>{{ slotInControl ? '接管手柄' : '预览手柄' }}{{ connectedGamepads.length > 1 ? ' ' + (gamepadSlot + 1) : '' }}</span>
+                <strong :class="inputSlot?.fresh ? 'tone-ok' : 'tone-muted'" :title="gamepadIssue ?? undefined">{{ inputSlot ? gamepadStatusLabel[inputSlot.status] : '输入不可用' }}</strong>
+              </div>
               <button class="details-link" data-testid="home-gamepad-link" @click="emit('navigate', 'gamepad')">手柄输入 ↗</button>
             </div>
           </div>
