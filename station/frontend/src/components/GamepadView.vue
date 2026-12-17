@@ -117,7 +117,7 @@ function format(value: number | null | undefined, digits = 1) { return typeof va
 /* 参考内容按需展开，滚动限制在详情内。 */
 .gamepad-reference { display: block; align-self: start; }
 .gamepad-reference summary { padding: 11px 12px; cursor: pointer; color: var(--text); font-size: 13px; }
-.gamepad-reference summary:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
+.gamepad-reference summary:focus-visible { outline: 2px solid var(--violet); outline-offset: -2px; }
 .gamepad-reference[open] summary { border-bottom: 1px solid var(--line); }
 .gamepad-reference .gamepad-table-scroll { max-height: min(230px, 28vh); }
 @media (max-height: 800px) {

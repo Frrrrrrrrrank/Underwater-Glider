@@ -194,6 +194,47 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
             raise AssertionError({'theme': theme})
         results = [{'theme': theme}]
 
+        async def switch_theme(expected):
+            await cdp.evaluate("document.querySelector('[data-testid=theme-toggle]').click()")
+            await asyncio.sleep(.16)  # 等待按钮颜色过渡结束，不把中间帧当作最终颜色
+            if await cdp.evaluate('document.documentElement.dataset.theme') != expected:
+                raise AssertionError('主题切换未生效 ' + expected)
+
+        async def reload_theme(expected):
+            await cdp.evaluate('window.beforeReload = true')
+            await cdp.call('Page.reload')
+            for _ in range(50):
+                await asyncio.sleep(.1)
+                if await cdp.evaluate("""!window.beforeReload &&
+                        document.querySelector('[data-testid=workbench]')?.dataset.coreLive === 'true'"""):
+                    break
+            else:
+                raise AssertionError('刷新工作台后未恢复测试遥测')
+            if await cdp.evaluate('document.documentElement.dataset.theme') != expected:
+                raise AssertionError('主题初始化错误 ' + expected)
+
+        async def daylight_shot(name):
+            await switch_theme('daylight')
+            shot = await cdp.call('Page.captureScreenshot', format='png')
+            (output / (name + '-daylight.png')).write_bytes(base64.b64decode(shot['data']))
+            await switch_theme('dark')
+
+        # 仅在隔离的测试配置目录中刷新。禁用存储时，读取、写入两条路径都要能退回本页状态。
+        await switch_theme('daylight')
+        await reload_theme('daylight')
+        blocked = await cdp.call('Page.addScriptToEvaluateOnNewDocument', source="""
+            Object.defineProperty(window, 'localStorage', {get() { throw new DOMException('disabled', 'SecurityError') }})
+        """)
+        await reload_theme('dark')
+        await switch_theme('daylight')
+        await cdp.call('Page.removeScriptToEvaluateOnNewDocument', identifier=blocked['identifier'])
+        await reload_theme('daylight')
+        await switch_theme('dark')
+        if not await cdp.evaluate("""document.querySelector('.ethernet-icon[aria-label=以太网]')?.getBoundingClientRect().width >= 20
+                && getComputedStyle(document.querySelector('.situation-view')).backgroundColor === 'rgb(0, 0, 0)'"""):
+            raise AssertionError('缺少网线图标或默认仪表底色异常')
+        results.append({'theme_reload_and_storage_denied': True, 'ethernet_icon': True})
+
         async def assert_estimator_ready(expected):
             state = await cdp.evaluate("""(() => {
                 const e = document.querySelector('[data-testid=freshness-status]');
@@ -271,6 +312,30 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
                 if redundant_copy:
                     raise AssertionError({'redundant_copy': redundant_copy, 'tab': tab})
                 results.append({"tab": tab, **bounds})
+                # 切换的是显示偏好，页签、姿态变换、顶栏和整页尺寸不应变化。
+                transform = await cdp.evaluate("document.querySelector('.pitch-ladder')?.getAttribute('transform')")
+                await switch_theme('daylight')
+                if not await cdp.evaluate("""(() => {
+                    const root = document.documentElement, bar = document.querySelector('.topbar');
+                    return root.scrollWidth <= innerWidth && root.scrollHeight <= innerHeight
+                        && bar.scrollWidth <= bar.clientWidth && bar.querySelector('.remote').getBoundingClientRect().right <= innerWidth
+                        && getComputedStyle(document.body).backgroundColor === 'rgb(236, 238, 241)'
+                        && document.querySelector('[data-testid=theme-toggle]').ariaLabel === '切换为紫黑';
+                })()""") or await cdp.evaluate("document.querySelector('nav [aria-current=page]').innerText.trim()") != tab:
+                    raise AssertionError({'daylight_layout': tab, 'width': width})
+                if tab == '主页':
+                    if (not await cdp.evaluate("""(() => {
+                        const css = selector => getComputedStyle(document.querySelector(selector));
+                        return css('.situation-view').backgroundColor === 'rgb(255, 255, 255)'
+                            && css('.pitch-ladder .horizon').stroke === 'rgb(21, 20, 27)'
+                            && css('.vehicle-reticle').stroke === 'rgb(83, 16, 131)'
+                            && css('.heading-pointer').fill === css('.vehicle-reticle').stroke;
+                    })()""") or transform != await cdp.evaluate("document.querySelector('.pitch-ladder').getAttribute('transform')")):
+                        raise AssertionError('浅色仪表颜色或姿态变化异常')
+                if tab == '主页' or width == 1280:
+                    screenshot = await cdp.call('Page.captureScreenshot', format='png')
+                    (output / ('daylight-%s-%d.png' % (tab, width))).write_bytes(base64.b64decode(screenshot['data']))
+                await switch_theme('dark')
                 if tab == '主页':
                     if not await cdp.evaluate("document.querySelector('[data-testid=home-attitude]').dataset.valid === 'true'"):
                         raise AssertionError('主页姿态仪未使用有效估计')
@@ -484,6 +549,9 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
             raise AssertionError('本次 EKF 轨迹缺失或仪表未避让侧栏')
         screenshot = await cdp.call('Page.captureScreenshot', format='png')
         (output / 'map-1280-test-fixture.png').write_bytes(base64.b64decode(screenshot['data']))
+        await daylight_shot('map-1280')
+        if not await cdp.evaluate("!!document.querySelector('[data-testid=track-position]')"):
+            raise AssertionError('主题切换后 EKF 当前位置丢失')
         store.set_link(LinkStatus.DISCONNECTED)
         await asyncio.sleep(.4)
         if not await cdp.evaluate("""(() => {
@@ -511,9 +579,9 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
             const text=document.querySelector('.notices')?.innerText || '';
             const pitch=document.querySelector('[data-testid=home-metric-stroke_percent]');
             const track=document.querySelector('[data-testid=pitch-track]');
-            return document.querySelector('[data-testid=home-metric-roll_percent] .tone-warn')?.innerText.includes('-52.96')
-                && pitch.innerText.includes('103.00') && !pitch.querySelector('.tone-warn')
-                && track.textContent.includes('103.00%') && !track.querySelector('i') && !track.classList.contains('tone-warn')
+            return document.querySelector('[data-testid=home-metric-roll_percent] .tone-bad')?.innerText.includes('-52.96')
+                && pitch.innerText.includes('103.00') && !pitch.querySelector('.tone-bad')
+                && track.textContent.includes('103.00%') && !track.querySelector('i') && !track.classList.contains('tone-bad')
                 && text.includes('横滚轴低于标定下限 52.96%') && !text.includes('俯仰轴');
         })()"""):
             raise AssertionError('103% 应保留原值且不报警，横滚 −52.96% 应单独报警')
@@ -523,17 +591,31 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
         fixture_mode['monitor_case'] = 'travel_alarm_threshold'
         await asyncio.sleep(.45)
         if not await cdp.evaluate("""(() => {
-            const warnings=[...document.querySelectorAll('[data-testid=home-calibration-panel] dd.tone-warn')];
+            const warnings=[...document.querySelectorAll('[data-testid=home-calibration-panel] dd.tone-bad')];
             const text=document.querySelector('.notices')?.innerText || '';
             return ['-5.00','105.00'].every(value=>warnings.some(e=>e.textContent.includes(value)))
                 && text.includes('横滚轴低于标定下限 5.00%') && text.includes('俯仰轴高于标定上限 5.00%')
-                && document.querySelectorAll('.worm-track.tone-warn').length===2
+                && document.querySelectorAll('.worm-track.tone-bad').length===2
                 && !document.querySelector('.worm-track i')
-                && document.querySelectorAll('.home-metric .tone-warn').length===2;
+                && document.querySelectorAll('.home-metric .tone-bad').length===2;
         })()"""):
             raise AssertionError('−5% 和 105% 必须在侧栏、底栏、监控页与提醒中同时报警')
         screenshot = await cdp.call('Page.captureScreenshot', format='png')
         (output / 'travel-threshold-1280.png').write_bytes(base64.b64decode(screenshot['data']))
+        for mode in ('daylight', 'dark'):
+            await switch_theme(mode)
+            if not await cdp.evaluate("""(() => {
+                const alarms=[...document.querySelectorAll('.notice-bar.notice-alarm')];
+                const red=getComputedStyle(document.querySelector('.home-metric .tone-bad')).color;
+                const [r,g,b]=red.match(/[0-9]+/g).map(Number);
+                return r>g+75 && r>b+75 && alarms.length===2 && alarms.every(el=>
+                    getComputedStyle(el).color===red &&
+                    getComputedStyle(el.querySelector('.notice-link')).textDecorationLine.includes('underline'));
+            })()"""):
+                raise AssertionError('行程报警与读数未同步标红，或诊断入口缺少下划线 ' + mode)
+            if mode == 'daylight':
+                screenshot = await cdp.call('Page.captureScreenshot', format='png')
+                (output / 'travel-threshold-1280-daylight.png').write_bytes(base64.b64decode(screenshot['data']))
         await cdp.evaluate("[...document.querySelectorAll('nav button')].find(b=>b.textContent.trim()==='运行监控').click()")
         await asyncio.sleep(.25)
         if not await cdp.evaluate("""[...document.querySelectorAll('.worm-track .outside-text')].every(e =>
@@ -544,15 +626,20 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
         await asyncio.sleep(.45)
         if not await cdp.evaluate("""(() => {
             const text = document.querySelector('.notices')?.innerText || '';
-            return text.includes('俯仰轴位置未知 · 驱动反馈过期') && text.includes('横滚轴位置未知 · 参考未建立')
-                && !text.includes('5.00%') && !document.querySelector('.home-metric .tone-warn, .worm-track i');
+            return text.includes('俯仰轴位置未知（驱动反馈过期）') && text.includes('横滚轴位置未知（参考未建立）')
+                && !text.includes('5.00%') && !document.querySelector('.home-metric .tone-bad, .worm-track i');
         })()"""):
             raise AssertionError('报警中失去位置反馈时丢失提醒或还在使用旧值')
         screenshot = await cdp.call('Page.captureScreenshot', format='png')
         (output / 'travel-feedback-lost-1280.png').write_bytes(base64.b64decode(screenshot['data']))
+        await daylight_shot('travel-feedback-lost-1280')
+        await cdp.evaluate("document.querySelector('.notice-alarm .notice-link').click()")
+        if not await cdp.evaluate("!!document.querySelector('.diagnostic-view')"):
+            raise AssertionError('报警中的诊断链接未打开遥测诊断')
+        await cdp.evaluate("[...document.querySelectorAll('nav button')].find(b=>b.textContent.trim()==='主页').click()")
         fixture_mode['monitor_case'] = 'travel_below_threshold'
         await asyncio.sleep(.45)
-        if await cdp.evaluate("""!!document.querySelector('.worm-track.tone-warn, .worm-track i, .home-metric .tone-warn')
+        if await cdp.evaluate("""!!document.querySelector('.worm-track.tone-bad, .worm-track i, .home-metric .tone-bad')
                 || /标定|位置未知/.test(document.querySelector('.notices')?.innerText || '')"""):
             raise AssertionError('两轴回到距端点 4.99% 时仍显示报警或端点指针')
         results.append({'travel_threshold_inclusive': True, 'no_clamped_pointers': True,
@@ -577,6 +664,8 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
             notice = await cdp.evaluate("document.querySelector('[data-testid=station-notice]')?.textContent ?? ''")
             if expected not in notice:
                 raise AssertionError({'battery_case': mode, 'notice': notice})
+            if await cdp.evaluate("!!document.querySelector('.notice-bar.notice-alarm')") != (mode == 'critical_battery'):
+                raise AssertionError('电池预警与严重低压未区分颜色 ' + mode)
             if mode == 'low_battery':
                 await cdp.evaluate("document.querySelector('.notice-close').click()")
                 await asyncio.sleep(.35)

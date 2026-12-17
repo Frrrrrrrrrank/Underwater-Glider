@@ -14,8 +14,8 @@ const rows = computed(() => rdssRows(props.sample))
 <style scoped>
 .monitor-caption { display: flex; justify-content: space-between; margin-bottom: 8px; font-size: 13px; }
 .monitor-caption small { color: var(--muted); font-size: 10px; }
-.monitor-rows > div { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; padding: 9px 0; border-bottom: 1px solid #25202b; }
-.monitor-rows dt { color: #a99fb3; font-size: 12px; white-space: nowrap; }
+.monitor-rows > div { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; padding: 9px 0; border-bottom: 1px solid var(--line); }
+.monitor-rows dt { color: var(--muted); font-size: 12px; white-space: nowrap; }
 .monitor-rows dd { text-align: right; overflow-wrap: anywhere; font-size: 12px; font-variant-numeric: tabular-nums; }
 @media (max-height: 800px) { .monitor-rows > div { padding-block: 7px; } }
 </style>

@@ -161,34 +161,34 @@ watch(active, value => { if (!value) finish() })
 .remote { align-self: stretch; display:flex; align-items:center; position:relative; }
 .remote-entry,.handle { display:flex; gap:9px; align-items:center; border:0; padding:0; background:transparent; }
 .remote-entry { height:100%; min-height:35px; padding-inline:10px; border-left:1px solid var(--line); }
-.remote-entry:hover,.remote-entry[aria-expanded=true] { background:#23172e; }
-.remote-entry strong { font-weight:550; color:#faf7ff; }
+.remote-entry:hover,.remote-entry[aria-expanded=true] { background:var(--selected); }
+.remote-entry strong { font-weight:550; color:var(--text); }
 svg { width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:1.6; stroke-linejoin:round; stroke-linecap:round; }
-.manual-control { position:absolute; z-index:15; right:0; top:100%; width:min(566px, calc(100vw - 38px)); background:#0d0c10; border:1px solid #534460; color:#f4f0fa; font-size:13px; white-space:normal; max-height:calc(100dvh - 168px); overflow:auto; }
+.manual-control { position:absolute; z-index:15; right:0; top:100%; width:min(566px, calc(100vw - 38px)); background:var(--raised); border:1px solid var(--outline); color:var(--text); font-size:13px; white-space:normal; max-height:calc(100dvh - 168px); overflow:auto; }
 .manual-heading { display:flex; height:40px; align-items:center; padding-inline:10px 6px; }
 .handle { flex:1; min-width:0; height:100%; white-space:nowrap; user-select:none; text-align:left; cursor:default; }
-.handle svg { width:15px; height:15px; color:#c0a3dd; }
+.handle svg { width:15px; height:15px; color:var(--violet); }
 .handle span+span { margin-left:auto; padding-right:14px; font-size:12px; }
-.secondary,p,dt { color:#b4acbf; }
-.exit-control, .control-options button { height:30px; color:#1c1026; background:#eadcfc; border:0; padding:0 13px; flex-shrink:0; font-weight:600; }
-.exit-control:hover,.control-options button:hover:enabled { background:white; }
-.close-remote { border:0; background:transparent; font-size:22px; width:32px; color:#c2b8cc; }
+.secondary,p,dt { color:var(--muted); }
+.exit-control, .control-options button { height:30px; color:var(--primary-text); background:var(--primary-fill); border:0; padding:0 13px; flex-shrink:0; font-weight:600; }
+.exit-control:hover,.control-options button:hover:enabled { background:var(--primary-hover); }
+.close-remote { border:0; background:transparent; font-size:22px; width:32px; color:var(--muted); }
 .manual-details { padding:10px 13px 12px; border-top:1px solid var(--line); animation:reveal .16s ease-out; }
 .command-values { display:grid; grid-template-columns:repeat(5,1fr); padding:2px 0; }
-.command-values div+div { border-left:1px solid #322938; padding-left:14px; }
+.command-values div+div { border-left:1px solid var(--line); padding-left:14px; }
 dt,p { font-size:12px; }
 dd { margin-top:5px; font:600 18px/1.2 Consolas,'Microsoft YaHei',monospace; }
 .control-options { display:flex; gap:16px; align-items:center; justify-content:space-between; }
 .control-options label { display:flex; align-items:center; gap:7px; }
-select { color:inherit; border:1px solid #52425e; background:#151118; padding:4px; font:inherit; }
+select { color:inherit; border:1px solid var(--outline); background:var(--control); padding:4px; font:inherit; }
 p { margin:10px 0 0; }
 p.warning,.warning { color:var(--amber); white-space:pre-line; }
 .jog-grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:5px; margin-top:10px; user-select:none; }
 .jog-grid [data-testid=jog-rudder-center] { grid-column:4; grid-row:3; }
 .jog-grid p { grid-column:1 / 4; grid-row:3; margin:0; align-self:center; }
 .manual-control:has(.jog-grid) { width:min(472px,calc(100vw - 26px)); }
-.jog-grid button { border:1px solid #43394b; background:#19151e; color:#f4eefa; min-height:37px; touch-action:none; }
-.jog-grid button.held { background:#573575; border-color:#c89bfa; }
+.jog-grid button { border:1px solid var(--outline); background:var(--control); color:var(--text); min-height:37px; touch-action:none; }
+.jog-grid button.held { background:var(--pressed); border-color:var(--marker); }
 @media(max-width:900px){.manual-control {width:min(558px,calc(100vw - 26px))}.control-options {flex-wrap:wrap;gap:7px}.handle span+span{font-size:11px}}
 @media(max-width:540px){.manual-heading {height:auto;min-height:43px}.handle{white-space:normal;flex-wrap:wrap;gap:3px}.command-values{grid-template-columns:repeat(3,1fr);row-gap:8px}}
 </style>

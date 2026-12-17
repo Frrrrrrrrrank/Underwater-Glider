@@ -301,6 +301,22 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
         shot = await cdp.call("Page.captureScreenshot", format="png")
         (output / "active-gamepad-1280.png").write_bytes(base64.b64decode(shot["data"]))
 
+        # 真正处于 ACTIVE 且持续推进时来回切换。后面还会检查整个区间内无释放包。
+        for theme in ('daylight', 'dark'):
+            await cdp.evaluate("document.querySelector('[data-testid=theme-toggle]').click()")
+            await asyncio.sleep(.25)
+            state = service.snapshot()
+            if (state['control_id'] != gamepad_id or state['slot'] != 0 or state['phase'] != 'ACTIVE'
+                    or not moving() or link.calibrations
+                    or await cdp.evaluate("document.documentElement.dataset.theme") != theme
+                    or not await cdp.evaluate("""document.querySelector('[data-testid=command-values]')?.innerText.includes('+20%')
+                        && document.querySelector('[data-testid=control-exit]')?.offsetWidth > 0""")):
+                raise AssertionError({'theme_during_gamepad_control': theme, 'state': state})
+            if theme == 'daylight':
+                shot = await cdp.call("Page.captureScreenshot", format="png")
+                (output / "active-gamepad-daylight-1280.png").write_bytes(base64.b64decode(shot["data"]))
+        results.append({'theme_preserves_gamepad_id_slot_and_command': True})
+
         async def double_handle():
             await cdp.evaluate("document.querySelector('[data-testid=remote-handle]').dispatchEvent(new MouseEvent('dblclick',{bubbles:true}))")
         await double_handle()
@@ -446,7 +462,11 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
         await asyncio.sleep(.15)
         if link.calibrations or await cdp.evaluate("document.querySelector('dialog').open"):
             raise AssertionError('确认前发送了校准动作或返回未关闭弹窗')
+        await press('theme-toggle')
         await press('start-calibration')
+        await check("document.querySelector('dialog').open && getComputedStyle(document.querySelector('dialog')).backgroundColor==='rgb(255, 255, 255)'",
+                    '日光模式下确认框未跟随主题')
+        await capture('calibration-confirm-daylight')
         gamepad_values['pid'] = True
         await check("!document.querySelector('dialog').open && document.querySelector('[data-testid=start-calibration]').disabled", 'PID 接管后旧对话框仍能提交')
         gamepad_values['pid'] = False
@@ -483,6 +503,12 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
         running_wrm = dict(calib_state=1, calib_hold=1, home_state=1, roll_home_state=1, roll_valid=0)
         gamepad_values['wrm'] = running_wrm
         await check("document.querySelector('[data-testid=calibration-live]')?.innerText.includes('双轴校准中')", '未显示校准中')
+        await capture('calibration-running-daylight')
+        await press('theme-toggle')
+        await check("""document.documentElement.dataset.theme==='dark'
+            && document.querySelector('[data-testid=cancel-anywhere]')?.offsetWidth>0""", '切换主题丢失取消入口')
+        if len(link.calibrations) != 2:
+            raise AssertionError('切换主题时意外发出校准操作')
         await capture('calibration-running')
         await cdp.evaluate("document.querySelector('[data-home-tab=manual]').click()")
         await check("document.querySelector('[data-testid=control-acquire]')?.disabled", '校准中仍可以手动接管')

@@ -159,13 +159,13 @@ for(const change of [{phase:'PREPARING'},{source:'browser',owned:false},{device_
  const visible=()=>notices.visible.value.map(n=>n.text);
  assert.equal(visible().length,2);
  await patch({data_fresh:0});
- assert.ok(visible().some(t=>t.includes('俯仰轴位置未知')&&t.includes('驱动反馈过期')));
+ assert.ok(visible().includes('俯仰轴位置未知（驱动反馈过期）'));
  assert.ok(visible().includes('横滚轴低于标定下限 9.00%'));
  await patch({ref_kind:1,roll_valid:0});
  now.value=12000;
  assert.equal(visible().length,2);
  assert.ok(visible().every(t=>t.includes('位置未知')&&!t.includes('%')));
- assert.ok(notices.visible.value.every(n=>n.important));
+ assert.ok(notices.visible.value.every(n=>n.important && n.alarm));
  await patch({ref_kind:2,data_fresh:1,stroke_percent:100});
  assert.equal(visible().length,1);
  assert.match(visible()[0],/横滚轴位置未知/);

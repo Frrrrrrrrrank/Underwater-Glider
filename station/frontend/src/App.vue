@@ -16,6 +16,31 @@ import { useDock } from './composables/useDock'
 import { useNotices } from './composables/useNotices'
 import ManualControlPanel from './components/ManualControlPanel.vue'
 
+// 主题只影响本页的显示。切换时保留工作台和接管会话，不重新挂载任何视图。
+type Theme = 'dark' | 'daylight'
+const themeKey = 'urgc.theme'
+function readTheme(): Theme {
+  try {
+    return localStorage.getItem(themeKey) === 'daylight' ? 'daylight' : 'dark'
+  } catch {
+    return 'dark'
+  }
+}
+const theme = ref<Theme>(readTheme())
+watch(theme, value => {
+  const root = document.documentElement
+  root.dataset.theme = value
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', getComputedStyle(root).getPropertyValue('--bg').trim())
+}, { immediate: true })
+function toggleTheme() {
+  theme.value = theme.value === 'dark' ? 'daylight' : 'dark'
+  try {
+    localStorage.setItem(themeKey, theme.value)
+  } catch {
+    // 浏览器禁用存储时，本窗口仍可切换。
+  }
+}
+
 const { snapshot, coreConnection, coreLive, deviceStatus, lastEventAt, errorMessage, telemetry, events, now, gamepad, gamepadIssue } = useStationState()
 type Page = 'home' | 'gamepad' | 'monitor' | 'diagnostic' | 'recording'
 const page = ref<Page>('home')
@@ -274,7 +299,21 @@ function timeLabel(value: string | null | undefined) {
 <template>
   <div class="app-shell" data-testid="workbench" :data-core-live="coreLive">
     <header class="topbar">
-      <div class="brand" title="UnderwaterRobotGroundControl"><img src="/Redbird.png?v=2" alt="Redbird" /><div><h1>URGC</h1><span>UnderwaterRobotGroundControl</span></div></div>
+      <div class="brand">
+        <img src="/Redbird.png?v=2" alt="Redbird" />
+        <div title="UnderwaterRobotGroundControl"><h1>URGC</h1><span>UnderwaterRobotGroundControl</span></div>
+        <button type="button" class="theme-toggle" data-testid="theme-toggle" @click="toggleTheme"
+                :aria-label="theme === 'dark' ? '切换为日光浅灰' : '切换为紫黑'"
+                :title="theme === 'dark' ? '切换为日光浅灰' : '切换为紫黑'">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <g v-if="theme === 'dark'">
+              <circle cx="12" cy="12" r="4.2"/>
+              <path d="M12 1.5V4m0 16v2.5M1.5 12H4m16 0h2.5M4.6 4.6l1.8 1.8m11.2 11.2 1.8 1.8M4.6 19.4l1.8-1.8M17.6 6.4l1.8-1.8"/>
+            </g>
+            <path v-else d="M20.9 14.1A9.3 9.3 0 0 1 9.9 3.1a9.2 9.2 0 1 0 11 11Z"/>
+          </svg>{{ theme === 'dark' ? '日光' : '紫黑' }}
+        </button>
+      </div>
       <div class="topbar-status">
         <div v-if="calibrating" class="calibration-live" data-testid="calibration-live" role="status">
           <span>{{ calibrationText }}</span>
@@ -285,7 +324,10 @@ function timeLabel(value: string | null | undefined) {
         </span>
         <span class="status-label" :class="{ 'connected-text': links.streaming, 'tone-warn': deviceTone === 'warn' }"
               data-testid="device-status" :data-status="deviceStatus" :title="snapshot?.device_link.peer ?? undefined">
-          <svg v-if="links.transport === 'ethernet_tcp'" viewBox="0 0 20 20" aria-label="以太网"><path d="M4 2h12v9l-3 3H7l-3-3zM7 2v4m3-4v4m3-4v4m-5 8v3h4v-3m-2 3v3"/></svg>
+          <svg v-if="links.transport === 'ethernet_tcp'" class="ethernet-icon" viewBox="0 0 24 24" role="img" aria-label="以太网">
+            <path d="M12.5 5H23V21H11M13 8H20V16H18V18H14V16H12"/>
+            <path d="M2 6V1.5H9V6M4.4 1.5V4M6.7 1.5V4M1 6H10V12L8 17H3L1 12ZM1 12H10M4 17V22.5H7V17M5.5 6V9"/>
+          </svg>
           <svg v-else-if="links.transport === 'radio'" viewBox="0 0 20 20" aria-label="无线电"><path d="M10 9v9M7 18h6M7 5a4 4 0 0 0 0 7M13 5a4 4 0 0 1 0 7M4 2a9 9 0 0 0 0 13M16 2a9 9 0 0 1 0 13"/></svg>
           <i v-else></i>{{ deviceLabel }}
         </span>
@@ -373,10 +415,10 @@ function timeLabel(value: string | null | undefined) {
             </header>
             <div class="panel-scroll"><table class="data-table paired-table"><tbody><tr v-for="(row, index) in actuatorRows" :key="index"><template v-for="key in row.keys" :key="key"><th>{{ definition(row.topic, key).label }}<small v-if="definition(row.topic, key).unit"> {{ definition(row.topic, key).unit }}</small></th><td class="numeric"><DataValue :sample="telemetry[row.topic]" :topic="row.topic" :field="key" /></td></template></tr></tbody></table>
             <div v-for="item in [{ axis: pitchAxis, key: 'pitch' }, { axis: rollAxis, key: 'roll' }]" :key="item.key"
-                 class="worm-track" :class="{ 'tone-warn': !!item.axis.alarm }" :data-testid="item.key + '-track'">
+                 class="worm-track" :class="{ 'tone-bad': !!item.axis.alarm }" :data-testid="item.key + '-track'">
               <span>{{ item.key === 'pitch' ? '前端' : '零端' }} 0%</span>
               <div><i v-if="item.axis.pointer !== null" :style="{ left: item.axis.pointer + '%' }"></i>
-                <span v-if="item.axis.outside" class="outside-text">{{ item.axis.label }}% · {{ item.axis.alarm ?? '刻度外' }}</span>
+                <span v-if="item.axis.outside" class="outside-text">{{ item.axis.label }}%（{{ item.axis.alarm ?? '刻度外' }}）</span>
               </div>
               <span>{{ item.key === 'pitch' ? '后端' : '满端' }} 100%</span>
             </div>
@@ -391,14 +433,15 @@ function timeLabel(value: string | null | undefined) {
         <RecordingView v-if="page === 'recording'" :core-live="coreLive" />
       </main>
       <section v-if="notices.length" aria-label="现场提醒" class="notices" :class="{ 'over-home': page === 'home', 'is-expanded': allNotices }">
-        <div v-for="item in (allNotices ? visibleNotices : visibleNotices.slice(0, 3))" :key="item.key" class="notice-bar" :class="{ 'notice-warning': item.important }"
+        <div v-for="item in (allNotices ? visibleNotices : visibleNotices.slice(0, 3))" :key="item.key" class="notice-bar" :class="{ 'notice-warning': item.important, 'notice-alarm': item.alarm }"
              :role="item.important ? 'alert' : 'status'" data-testid="station-notice">
           <span>{{ item.text }}</span>
           <button v-if="item.important" class="notice-link" @click="changeView('diagnostic')">诊断 ↗</button>
           <button class="notice-close" aria-label="收起这条提醒" @click="dismiss(item.key)">×</button>
         </div>
         <button v-if="notices.length > visibleNotices.length || visibleNotices.length > 3" class="notice-restore"
-                @click="showNotices">{{ allNotices && notices.length === visibleNotices.length ? '收起列表' : '查看提醒 · ' + notices.length }}</button>
+                :class="{ 'notice-alarm': notices.some(n => n.alarm) }"
+                @click="showNotices">{{ allNotices && notices.length === visibleNotices.length ? '收起列表' : '查看提醒（' + notices.length + '）' }}</button>
       </section>
     </div>
   </div>

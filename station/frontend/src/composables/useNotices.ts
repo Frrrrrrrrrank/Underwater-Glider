@@ -9,13 +9,14 @@ interface NoticeState {
   recording: string | null
   calibration: string | null
 }
-interface Notice { key: string; text: string; important: boolean; since: number; hidden: boolean; recovered?: boolean }
+// important 决定是否常驻，alarm 只决定报警色。收起、恢复和去重仍按事件键处理。
+interface Notice { key: string; text: string; important: boolean; alarm?: boolean; since: number; hidden: boolean; recovered?: boolean }
 
-type NoticeContent = Pick<Notice, 'key' | 'text' | 'important'>
+type NoticeContent = Pick<Notice, 'key' | 'text' | 'important' | 'alarm'>
 export function collectNotices(state: NoticeState, previous: readonly NoticeContent[] = []) {
   const notices: NoticeContent[] = []
-  function add(id: string, text: string, important = true) {
-    notices.push({ key: (state.session ?? 'offline') + '/' + id, text, important })
+  function add(id: string, text: string, alarm = false) {
+    notices.push({ key: (state.session ?? 'offline') + '/' + id, text, important: true, alarm })
   }
   if (state.error) add('backend', state.error)
   if (state.coreLive && ['disconnected', 'error'].includes(state.device)) {
@@ -29,30 +30,30 @@ export function collectNotices(state: NoticeState, previous: readonly NoticeCont
       ? '手柄信号中断，已退出接管' : '手柄输入曾中断，已退出接管'
     notices.push({ key: 'exit/' + state.controlEvent, text, important: failed || (lost && state.gamepadLost) })
   }
-  if (state.recording) add('record', '记录异常 · ' + state.recording)
+  if (state.recording) add('record', '记录异常（' + state.recording + '）')
   if (state.calibration) add('calibration/' + state.calibration, state.calibration)
   if (state.coreLive && state.device === 'connected') {
     const samples = state.telemetry
     const battery = batterySummary(samples.ugbat)
-    if (battery.notice) add('battery/' + battery.label, battery.notice)
+    if (battery.notice) add('battery/' + battery.label, battery.notice, battery.tone === 'bad')
     const stale = topics.filter(t => t.key !== 'ugbat' && samples[t.key] && !samples[t.key].fresh)
-    if (stale.length) add('stale/' + stale.map(t => t.key).join('.'), '遥测超时 · ' + stale.map(t => t.label).join('、'))
+    if (stale.length) add('stale/' + stale.map(t => t.key).join('.'), '遥测超时（' + stale.map(t => t.label).join('、') + '）')
     const invalid = topics.filter(t => Object.values(samples[t.key]?.invalid_fields ?? {}).includes('non_finite'))
-    if (invalid.length) add('invalid/' + invalid.map(t => t.key).join('.'), '遥测数值异常 · ' + invalid.map(t => t.label).join('、'))
+    if (invalid.length) add('invalid/' + invalid.map(t => t.key).join('.'), '遥测数值异常（' + invalid.map(t => t.label).join('、') + '）')
     if (samples.ugekf?.fresh && !estimateReady(samples.ugekf)) add('estimate', '姿态估计未就绪')
     for (const key of ['stroke_percent', 'roll_percent'] as const) {
       const axis = travelDisplay(samples.ugwrm, key)
       const name = key === 'roll_percent' ? '横滚轴' : '俯仰轴'
       // 同侧越界只更新幅度。若跳到另一端，须独立提醒，不能沿用已收起的报警。
       if (axis.alarm && axis.value !== null) {
-        add(key + (axis.value < 0 ? '/low' : '/high'), name + axis.alarm)
+        add(key + (axis.value < 0 ? '/low' : '/high'), name + axis.alarm, true)
       } else if (axis.value === null && state.session) {
         // 反馈失效不能证明越界已恢复。只接续同一设备该轴的提醒和收起状态，不沿用旧读数。
         const prior = previous.find(n => n.key.startsWith(state.session + '/' + key + '/'))
         if (prior) {
           const why = fieldIssue(samples.ugwrm, 'ugwrm', key) ?? '数值不可用'
           const detail = why.startsWith(name) ? why.slice(name.length) : why
-          notices.push({ key: prior.key, text: name + '位置未知 · ' + detail, important: true })
+          notices.push({ ...prior, text: name + '位置未知（' + detail + '）' })
         }
       }
     }

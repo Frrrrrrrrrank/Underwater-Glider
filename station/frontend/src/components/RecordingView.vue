@@ -187,13 +187,13 @@ onUnmounted(() => { disposed = true; window.clearInterval(timer); controller?.ab
 .session-table th:nth-child(2) { width: 14%; }
 .session-table th:last-child { width: 13%; }
 .session-table th, .session-table td { padding: 8px 10px; }
-.session-table tr.selected { background: #30203e; }
+.session-table tr.selected { background: var(--selected); }
 .session-select { display: block; text-align: left; width: 100%; border: 0; background: transparent; padding: 0; }
 .session-select span, .session-select small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-select small { margin-top: 5px; font-size: 10px; color: var(--muted); }
 .file-table th:first-child { width: 65%; }
 .file-table th, .file-table td { padding: 8px 5px; }
 .file-table { font-size: 11px; }
-.file-table a { color: var(--blue); }
+.file-table a { color: var(--violet); }
 .history-detail .empty-message, .history-list .empty-message { padding: 12px; }
 </style>

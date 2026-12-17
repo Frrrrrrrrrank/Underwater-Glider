@@ -187,12 +187,12 @@ const metrics = [
               <div v-if="telemetry.ugwrm?.data.home_fail" class="reported-state"><dt>{{ awaitingResult ? '上次俯仰故障' : '俯仰轴故障' }}</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="home_fail" /></dd></div>
               <div class="reported-state"><dt>{{ awaitingResult ? '上次横滚阶段' : '横滚轴阶段' }}</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="roll_home_state" /></dd></div>
               <div v-if="telemetry.ugwrm?.data.roll_home_fail" class="reported-state"><dt>{{ awaitingResult ? '上次横滚故障' : '横滚轴故障' }}</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="roll_home_fail" /></dd></div>
-              <div><dt>俯仰轴位置</dt><dd :class="{ 'tone-warn': !!axes.stroke_percent.alarm }">{{ axes.stroke_percent.label }} %</dd></div>
-              <div><dt>横滚轴位置（估算）</dt><dd :class="{ 'tone-warn': !!axes.roll_percent.alarm }">{{ axes.roll_percent.label }} %</dd></div>
+              <div><dt>俯仰轴位置</dt><dd :class="{ 'tone-bad': !!axes.stroke_percent.alarm }">{{ axes.stroke_percent.label }} %</dd></div>
+              <div><dt>横滚轴位置（估算）</dt><dd :class="{ 'tone-bad': !!axes.roll_percent.alarm }">{{ axes.roll_percent.label }} %</dd></div>
               <div><dt>校准保持</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="calib_hold" /></dd></div>
             </dl>
-            <p v-if="axes.stroke_percent.alarm" class="calibration-hint tone-warn">俯仰轴{{ axes.stroke_percent.alarm }}</p>
-            <p v-if="axes.roll_percent.alarm" class="calibration-hint tone-warn">横滚轴{{ axes.roll_percent.alarm }}</p>
+            <p v-if="axes.stroke_percent.alarm" class="calibration-hint tone-bad">俯仰轴{{ axes.stroke_percent.alarm }}</p>
+            <p v-if="axes.roll_percent.alarm" class="calibration-hint tone-bad">横滚轴{{ axes.roll_percent.alarm }}</p>
           </div>
           <NavigationStatus v-else-if="selected === 'navigation'" :telemetry="telemetry" />
           <RdssStatus v-else-if="selected === 'rdss'" :sample="telemetry.ugrds" />
@@ -211,7 +211,7 @@ const metrics = [
         </template>
         <template v-else>
           <span>{{ metric.label }}</span>
-          <strong :class="{ 'tone-warn': (metric.key === 'roll_percent' || metric.key === 'stroke_percent') && !!axes[metric.key].alarm }">
+          <strong :class="{ 'tone-bad': (metric.key === 'roll_percent' || metric.key === 'stroke_percent') && !!axes[metric.key].alarm }">
             <DataValue :sample="telemetry[metric.topic]" :topic="metric.topic" :field="metric.key" /><small>{{ metric.unit }}</small>
           </strong>
         </template>
@@ -225,26 +225,26 @@ const metrics = [
 .home-stage { position:relative; min-height:0; --side:clamp(300px,24vw,374px); --occlusion:0px; --pinned:0px; --compass:clamp(124px,10.5vw,190px); }
 .right-open:not(.right-pinned) { --occlusion:var(--side); }
 .right-pinned { --pinned:var(--side); }
-.situation-view { position:absolute; inset:0 var(--pinned) 0 0; overflow:hidden; min-width:0; }
-.instrument-layout { position:absolute; inset:0; pointer-events:none; color:#f1edf6; font-variant-numeric:tabular-nums; }
+.situation-view { background:var(--instrument-bg); position:absolute; inset:0 var(--pinned) 0 0; overflow:hidden; min-width:0; }
+.instrument-layout { position:absolute; inset:0; pointer-events:none; color:var(--text); font-variant-numeric:tabular-nums; }
 .attitude { position:absolute; top:50%; left:50%; width:min(70%,88vh,790px); transform:translate(-50%,-50%); }
 .attitude-drawing { position:relative; }
 .attitude svg { display:block; width:100%; overflow:visible; }
-.instrument-frame,.pitch-ladder path { fill:none; stroke:#afa7bd; stroke-width:1.2; vector-effect:non-scaling-stroke; }
-.instrument-frame { stroke:#71697a; }
-.pitch-ladder .horizon { stroke:#f0eaf8; stroke-width:1.6; }
-.pitch-ladder text { fill:#e7dfed; font:16px Consolas,monospace; stroke:none; }
-.vehicle-reticle { stroke:#dfc7ff; fill:none; stroke-width:3; }
-.vehicle-center { fill:#dfc7ff; }
-.instrument-empty { fill:none; stroke:#6c6277; stroke-width:1.5; }
-.attitude-empty { position:absolute; top:65%; left:0; right:0; text-align:center; color:#b1a5c0; font-size:14px; }
+.instrument-frame,.pitch-ladder path { fill:none; stroke:var(--hud-tick); stroke-width:1.2; vector-effect:non-scaling-stroke; }
+.instrument-frame { stroke:var(--hud-frame); }
+.pitch-ladder .horizon { stroke:var(--text); stroke-width:1.6; }
+.pitch-ladder text { fill:var(--text); font:16px Consolas,monospace; stroke:none; }
+.vehicle-reticle { stroke:var(--reticle); fill:none; stroke-width:3; }
+.vehicle-center { fill:var(--reticle); }
+.instrument-empty { fill:none; stroke:var(--hud-frame); stroke-width:1.5; }
+.attitude-empty { position:absolute; top:65%; left:0; right:0; text-align:center; color:var(--muted); font-size:14px; }
 .instrument-readouts { position:absolute; left:0; right:0; top:calc(100% - 12px); display:flex; justify-content:center; gap:36px; }
 .instrument-readouts > div { display:flex; align-items:baseline; gap:8px; }
-.instrument-readouts dt { color:#b9afc6; font-size:13px; }
+.instrument-readouts dt { color:var(--muted); font-size:13px; }
 .instrument-readouts dd,.heading-number { font:20px/1.2 Consolas,monospace; }
 .heading-instrument { position:absolute; right:calc(var(--occlusion) + 18px); bottom:17px; width:var(--compass); text-align:center; }
 .map-mode { --compass:clamp(104px,8.6vw,152px); }
-.map-mode .heading-instrument,.map-mode .attitude { filter:drop-shadow(0 1px 2px #000); }
+.map-mode .heading-instrument,.map-mode .attitude { filter:drop-shadow(0 1px 2px var(--map-bg)); }
 .map-mode .attitude { top:auto; left:auto; right:calc(var(--occlusion) + var(--compass) + 32px); bottom:46px; width:clamp(176px,14.8vw,255px); transform:none; }
 .map-mode .instrument-readouts { top:100%; gap:12px; }
 .map-mode .instrument-readouts dt { font-size:12px; }
@@ -253,53 +253,53 @@ const metrics = [
 .heading-number { display:block; margin-top:4px; }
 .compass-drawing { position:relative; width:100%; aspect-ratio:1; }
 .compass-drawing svg { display:block; width:100%; height:100%; }
-.compass-direction { position:absolute; font:14px Consolas,monospace; color:#e1dbea; }
-.compass-direction.north { top:0; left:50%; transform:translateX(-50%); color:#e1caff; }
+.compass-direction { position:absolute; font:14px Consolas,monospace; color:var(--text); }
+.compass-direction.north { top:0; left:50%; transform:translateX(-50%); color:var(--reticle); }
 .compass-direction.south { bottom:0; left:50%; transform:translateX(-50%); }
 .compass-direction.east { right:0; top:50%; transform:translateY(-50%); }
 .compass-direction.west { left:0; top:50%; transform:translateY(-50%); }
-.compass-ring,.compass-inner,.compass-ticks { stroke:#a99eb8; fill:none; stroke-width:1; vector-effect:non-scaling-stroke; }
-.compass-inner { stroke:#51465c; stroke-dasharray:2 8; }
-.heading-pointer { fill:#cfb3f3; }
-.heading-tail { stroke:#8a729e; stroke-width:2; }
+.compass-ring,.compass-inner,.compass-ticks { stroke:var(--hud-tick); fill:none; stroke-width:1; vector-effect:non-scaling-stroke; }
+.compass-inner { stroke:var(--hud-frame); stroke-dasharray:2 8; }
+.heading-pointer { fill:var(--reticle); }
+.heading-tail { stroke:var(--hud-frame); stroke-width:2; }
 .compass-missing { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); font:24px Consolas,monospace; }
 .operation-panel { display:flex; flex-direction:column; position:absolute; z-index:3; right:0; bottom:0;
-  top:max(0px, calc(var(--remote-height) - var(--heading-height))); width:var(--side); background:#070709;
+  top:max(0px, calc(var(--remote-height) - var(--heading-height))); width:var(--side); background:var(--surface);
   border-left:1px solid var(--line); animation:slide-right .16s ease-out; }
 .status-tabs { display:grid; grid-template-columns:34px repeat(4,1fr); border-block:1px solid var(--line); flex-shrink:0; }
-.status-tabs button { height:42px; background:transparent; border:0; border-bottom:2px solid transparent; color:#c0b7ca; }
-.status-tabs button:hover { background:#1d1424; }
-.status-tabs button.selected { color:#e4d3ff; background:#21172e; border-bottom-color:#ba94db; }
-.status-tabs .rail-toggle { border-right:1px solid #302638; }
-.operation-content { min-height:0; flex:1; padding:16px; overflow-y:auto; scrollbar-width:thin; scrollbar-color:#52485d #09080a; }
+.status-tabs button { height:42px; background:transparent; border:0; border-bottom:2px solid transparent; color:var(--label); }
+.status-tabs button:hover { background:var(--hover); }
+.status-tabs button.selected { color:var(--selected-text); background:var(--selected); border-bottom-color:var(--marker); }
+.status-tabs .rail-toggle { border-right:1px solid var(--line); }
+.operation-content { min-height:0; flex:1; padding:16px; overflow-y:auto; scrollbar-width:thin; scrollbar-color:var(--scroll) var(--surface); }
 .operation-content h4 { font-size:18px; font-weight:550; margin:0 0 10px; }
-.operation-content h4 small { font-size:12px; color:#aea4b9; margin-left:7px; }
+.operation-content h4 small { font-size:12px; color:var(--muted); margin-left:7px; }
 .calibration-heading { display:flex; align-items:center; justify-content:space-between; margin-bottom:10px; }
 .calibration-heading h4 { margin:0; }
-.calibration-heading button { color:#eadfff; border:1px solid #9978b9; background:#23172e; padding:6px 14px; }
-.calibration-heading button:enabled:hover { background:#382549; }
-.calibration-heading .cancel-calibration { color:#ffd29b; border-color:#d89f58; background:#2a1c12; }
-.calibration-hint { color:#c0b5ce; font-size:13px; line-height:1.6; margin:6px 0; }
+.calibration-heading button { color:var(--selected-text); border:1px solid var(--selected-edge); background:var(--selected); padding:6px 14px; }
+.calibration-heading button:enabled:hover { background:var(--pressed); }
+.calibration-heading .cancel-calibration { color:var(--warning-text); border-color:var(--warning-edge); background:var(--warning-bg); }
+.calibration-hint { color:var(--label); font-size:13px; line-height:1.6; margin:6px 0; }
 .awaiting-result .reported-state dd { color:var(--muted); }
 .home-details.calibration-details > div { padding-block:clamp(6px,1vh,10px); }
-.home-details > div { display:flex; justify-content:space-between; align-items:baseline; gap:8px; padding:10px 0; border-bottom:1px solid #25202b; }
-.home-details dt,.home-input-summary span { color:#b6aebe; font-size:13px; flex-shrink:0; }
+.home-details > div { display:flex; justify-content:space-between; align-items:baseline; gap:8px; padding:10px 0; border-bottom:1px solid var(--line); }
+.home-details dt,.home-input-summary span { color:var(--muted); font-size:13px; flex-shrink:0; }
 .home-details dd { font-size:14px; text-align:right; overflow-wrap:anywhere; }
 .home-input-summary { margin-top:16px; }
 .home-input-summary > div { display:flex; justify-content:space-between; gap:12px; align-items:baseline; }
 .home-input-summary strong { font-weight:500; }
-.details-link,.status-links button { background:none; border:0; color:#cfb3f3; font-size:13px; padding:2px 0; }
+.details-link,.status-links button { background:none; border:0; color:var(--violet); font-size:13px; padding:2px 0; }
 .details-link { margin-top:9px; }
 .status-links { display:flex; align-items:center; justify-content:space-between; padding:10px 16px; border-top:1px solid var(--line); flex-shrink:0; }
-.home-telemetry { display:grid; grid-template-columns:.93fr .88fr .88fr 1.72fr 1fr 1.08fr 1.14fr 1fr; align-items:center; min-width:0; border-top:1px solid #41354c; background:#08070a; }
+.home-telemetry { display:grid; grid-template-columns:.93fr .88fr .88fr 1.72fr 1fr 1.08fr 1.14fr 1fr; align-items:center; min-width:0; border-top:1px solid var(--header-edge); background:var(--surface); }
 .home-metric { min-width:0; padding:0 clamp(9px,1vw,20px); border-right:1px solid var(--line); }
 .home-metric:last-child { border:0; }
-.home-metric > span { color:#bcb0c8; white-space:nowrap; font-size:clamp(12px,.87vw,15px); }
+.home-metric > span { color:var(--label); white-space:nowrap; font-size:clamp(12px,.87vw,15px); }
 .home-metric strong { display:flex; align-items:baseline; gap:4px; font:clamp(21px,1.59vw,30px)/1.12 Consolas,monospace; margin-top:8px; white-space:nowrap; }
-.home-metric small { font:12px 'Microsoft YaHei',sans-serif; color:#aca0ba; }
+.home-metric small { font:12px 'Microsoft YaHei',sans-serif; color:var(--muted); }
 .home-metric .position-pair { gap:12px; font-size:clamp(17px,1.32vw,24px); }
 .position-pair span { display:flex; gap:4px; align-items:baseline; }
-.position-pair.subdued,.position-pair.subdued small { color:#99969f; }
+.position-pair.subdued,.position-pair.subdued small { color:var(--subdued); }
 @media(max-height:780px) {
   .operation-content { padding:12px 15px; }
   .home-details > div { padding-block:7px; }

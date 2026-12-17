@@ -26,7 +26,7 @@ export function batterySummary(sample?: TelemetrySample): BatterySummary {
   const state = sample.data.state
   const label = state === 1 ? '正常' : state === 2 ? '低压预警' : state === 3 ? '严重低压' : '状态未知'
   const voltage = value === null ? '—' : (value / 1000).toFixed(2) + ' V'
-  return { label, voltage, tone: state === 3 ? 'bad' : state === 2 ? 'warn' : state === 1 ? 'ok' : 'muted', notice: state === 2 || state === 3 ? '电池' + label + ' · ' + voltage : null }
+  return { label, voltage, tone: state === 3 ? 'bad' : state === 2 ? 'warn' : state === 1 ? 'ok' : 'muted', notice: state === 2 || state === 3 ? '电池' + label + '（' + voltage + '）' : null }
 }
 
 // 接收年龄随浏览器时钟推进；重复遥测不把旧的定位年龄重新清零。
