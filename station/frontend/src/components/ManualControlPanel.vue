@@ -151,7 +151,7 @@ watch(active, value => { if (!value) finish() })
           </div>
           <p v-if="source === 'browser' && state?.enabled && !current">推进和双轴按住点动，松开即停　尾舵松开后保持目标角</p>
           <p v-else-if="source === 'gamepad'">左摇杆推进　Y/A 俯仰　十字键横滚　LT/RT 尾舵　B 回中　X 退出</p>
-          <p v-if="state?.recording_error" class="warning">记录异常 · {{ state.recording_error }}</p>
+          <p v-if="state?.recording_error" class="warning">记录异常（{{ state.recording_error }}）</p>
         </template>
       </div>
     </div>

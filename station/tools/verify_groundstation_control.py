@@ -137,6 +137,33 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
             # 指针离开按钮后仍由 pointer capture 交付松开事件。
             await cdp.call("Input.dispatchMouseEvent", type="mouseReleased", button="left", buttons=0, clickCount=1, x=600, y=100)
 
+        async def click_theme(expected):
+            # 隔离浏览器内让指针移出遥控区并转移焦点。element.click() 无法覆盖这条路径。
+            pos = await cdp.evaluate("""(() => {
+                const r = document.querySelector('[data-testid=theme-toggle]').getBoundingClientRect();
+                return {x:r.left+r.width/2, y:r.top+r.height/2};
+            })()""")
+            await cdp.call('Input.dispatchMouseEvent', type='mouseMoved', **pos)
+            await cdp.call('Input.dispatchMouseEvent', type='mousePressed', button='left', buttons=1, clickCount=1, **pos)
+            await cdp.call('Input.dispatchMouseEvent', type='mouseReleased', button='left', buttons=0, clickCount=1, **pos)
+            await asyncio.sleep(.25)
+            if (await cdp.evaluate('document.documentElement.dataset.theme') != expected
+                    or not await cdp.evaluate("document.activeElement?.dataset.testid==='theme-toggle' && document.hasFocus()")):
+                raise AssertionError('主题按钮未获得焦点或切换失败 ' + expected)
+
+        async def check_header(action):
+            bounds = await cdp.evaluate("""(() => {
+                const bar = document.querySelector('.topbar');
+                const remote = bar.querySelector('.remote').getBoundingClientRect();
+                const button = document.querySelector('[data-testid=""" + action + """]');
+                const r = button.getBoundingClientRect();
+                return {width:innerWidth, fits:bar.scrollWidth<=bar.clientWidth && remote.right<=innerWidth
+                    && r.width>0 && r.height>0 && r.left>=0 && r.right<=innerWidth && r.bottom<=innerHeight
+                    && button.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))};
+            })()""")
+            if not bounds['fits']:
+                raise AssertionError({action: bounds})
+
         def last_packet():
             rows = link.rows()
             return rows[-1]["packet"] if rows else {}
@@ -155,9 +182,10 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
             await stopped(label)
 
         async def active_layout(name):
-            for width, height in ((1920, 1080), (1366, 768), (1280, 720)):
+            for width, height in ((960, 600), (1920, 1080), (1366, 768), (1280, 720)):
                 await cdp.call('Emulation.setDeviceMetricsOverride', width=width, height=height, deviceScaleFactor=1, mobile=False)
                 await asyncio.sleep(.18)
+                await check_header('control-exit')
                 layout = await cdp.evaluate("""(() => {
                     const rect = sel => document.querySelector(sel).getBoundingClientRect();
                     const panel=rect('.manual-control'), exit=rect('.exit-control');
@@ -173,7 +201,7 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
                     raise AssertionError({name:layout, 'width': width})
                 shot = await cdp.call('Page.captureScreenshot', format='png')
                 (output / ('%s-%d.png' % (name, width))).write_bytes(base64.b64decode(shot['data']))
-            results.append({name: '1280/1366/1920'})
+            results.append({name: '960/1280/1366/1920'})
 
         for width, height in ((1280, 720), (1366, 768), (1920, 1080)):
             await cdp.call("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=1, mobile=False)
@@ -192,10 +220,15 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
             raise AssertionError("打开遥控页在接管前发送了命令")
         await acquire()
         await active_layout('active-jog')
+        await click_theme('daylight')
         await mouse_down("forward")
         await wait_for(lambda: last_packet().get("thrustmotor1se_speed_rpm") == 20, "推进未按20%限幅")
+        await wait_for(lambda: cdp.evaluate("!!document.querySelector('[data-testid=jog-forward].held')"), '点动按下状态不可见')
+        shot = await cdp.call("Page.captureScreenshot", format="png")
+        (output / "jog-held-daylight-1280.png").write_bytes(base64.b64decode(shot['data']))
         await mouse_up()
         await stopped("松开推进未停止")
+        await click_theme('dark')
         results.append({"hold_release": True, "default_limit": 20})
 
         # 短按和触摸取消直接走浏览器 Pointer 事件链。
@@ -303,12 +336,11 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
 
         # 真正处于 ACTIVE 且持续推进时来回切换。后面还会检查整个区间内无释放包。
         for theme in ('daylight', 'dark'):
-            await cdp.evaluate("document.querySelector('[data-testid=theme-toggle]').click()")
-            await asyncio.sleep(.25)
+            await click_theme(theme)
+            await check_header('control-exit')
             state = service.snapshot()
             if (state['control_id'] != gamepad_id or state['slot'] != 0 or state['phase'] != 'ACTIVE'
                     or not moving() or link.calibrations
-                    or await cdp.evaluate("document.documentElement.dataset.theme") != theme
                     or not await cdp.evaluate("""document.querySelector('[data-testid=command-values]')?.innerText.includes('+20%')
                         && document.querySelector('[data-testid=control-exit]')?.offsetWidth > 0""")):
                 raise AssertionError({'theme_during_gamepad_control': theme, 'state': state})
@@ -329,6 +361,17 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
         await wait_for(lambda: cdp.evaluate("!!document.querySelector('[data-testid=command-values]')"), "悬停未展开")
         if await cdp.evaluate("!!document.querySelector('[data-testid=control-acquire],.jog-grid')"):
             raise AssertionError("悬停展示了执行按钮")
+        await click_theme('daylight')
+        await check_header('control-exit')
+        await wait_for(lambda: cdp.evaluate("document.querySelector('[data-testid=sent-compact]')?.innerText.includes('+20%')"),
+                       '悬停展开后切换主题未收回，或丢失手柄指令')
+        state = service.snapshot()
+        if state['control_id'] != gamepad_id or state['slot'] != 0 or state['phase'] != 'ACTIVE' or not moving():
+            raise AssertionError({'theme_after_hover': state})
+        await click_theme('dark')
+        await cdp.call("Input.dispatchMouseEvent", type="mouseMoved", **rect)
+        await wait_for(lambda: cdp.evaluate("!!document.querySelector('[data-testid=command-values]')"), '切回主题后悬停未展开')
+        results.append({'theme_after_hover_keeps_gamepad': True})
         await double_handle()
         await cdp.call("Input.dispatchMouseEvent", type="mouseMoved", x=200, y=300)
         await asyncio.sleep(.3)
@@ -503,10 +546,17 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
         running_wrm = dict(calib_state=1, calib_hold=1, home_state=1, roll_home_state=1, roll_valid=0)
         gamepad_values['wrm'] = running_wrm
         await check("document.querySelector('[data-testid=calibration-live]')?.innerText.includes('双轴校准中')", '未显示校准中')
+        await check_header('cancel-anywhere')
         await capture('calibration-running-daylight')
-        await press('theme-toggle')
-        await check("""document.documentElement.dataset.theme==='dark'
-            && document.querySelector('[data-testid=cancel-anywhere]')?.offsetWidth>0""", '切换主题丢失取消入口')
+        await cdp.call('Emulation.setDeviceMetricsOverride', width=960, height=600, deviceScaleFactor=1, mobile=False)
+        await asyncio.sleep(.18)
+        await check_header('cancel-anywhere')
+        shot = await cdp.call('Page.captureScreenshot', format='png')
+        (output / 'calibration-running-daylight-960.png').write_bytes(base64.b64decode(shot['data']))
+        await click_theme('dark')
+        await check_header('cancel-anywhere')
+        await cdp.call('Emulation.setDeviceMetricsOverride', width=1280, height=720, deviceScaleFactor=1, mobile=False)
+        results.append({'calibration_cancel_reachable_960_both_themes': True})
         if len(link.calibrations) != 2:
             raise AssertionError('切换主题时意外发出校准操作')
         await capture('calibration-running')

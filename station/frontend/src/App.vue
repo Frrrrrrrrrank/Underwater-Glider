@@ -325,7 +325,7 @@ function timeLabel(value: string | null | undefined) {
         <span class="status-label" :class="{ 'connected-text': links.streaming, 'tone-warn': deviceTone === 'warn' }"
               data-testid="device-status" :data-status="deviceStatus" :title="snapshot?.device_link.peer ?? undefined">
           <svg v-if="links.transport === 'ethernet_tcp'" class="ethernet-icon" viewBox="0 0 24 24" role="img" aria-label="以太网">
-            <path d="M12.5 5H23V21H11M13 8H20V16H18V18H14V16H12"/>
+            <path d="M12.5 5H23V21H9.5M12.5 8H20V16H18V18H14V16H11"/>
             <path d="M2 6V1.5H9V6M4.4 1.5V4M6.7 1.5V4M1 6H10V12L8 17H3L1 12ZM1 12H10M4 17V22.5H7V17M5.5 6V9"/>
           </svg>
           <svg v-else-if="links.transport === 'radio'" viewBox="0 0 20 20" aria-label="无线电"><path d="M10 9v9M7 18h6M7 5a4 4 0 0 0 0 7M13 5a4 4 0 0 1 0 7M4 2a9 9 0 0 0 0 13M16 2a9 9 0 0 1 0 13"/></svg>

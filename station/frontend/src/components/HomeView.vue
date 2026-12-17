@@ -288,7 +288,6 @@ const metrics = [
 .home-input-summary { margin-top:16px; }
 .home-input-summary > div { display:flex; justify-content:space-between; gap:12px; align-items:baseline; }
 .home-input-summary strong { font-weight:500; }
-.details-link,.status-links button { background:none; border:0; color:var(--violet); font-size:13px; padding:2px 0; }
 .details-link { margin-top:9px; }
 .status-links { display:flex; align-items:center; justify-content:space-between; padding:10px 16px; border-top:1px solid var(--line); flex-shrink:0; }
 .home-telemetry { display:grid; grid-template-columns:.93fr .88fr .88fr 1.72fr 1fr 1.08fr 1.14fr 1fr; align-items:center; min-width:0; border-top:1px solid var(--header-edge); background:var(--surface); }
