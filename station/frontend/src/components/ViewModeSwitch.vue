@@ -18,10 +18,10 @@ function beginDrag(event: PointerEvent) {
   const rail = event.currentTarget as HTMLElement
   const distance = rail.getBoundingClientRect().width / 2
   if (!distance) return
-  // 触屏往往等到松手才聚焦。按下即聚焦，拖动期间 Esc 也能撤销。
-  target.focus({ preventScroll: true })
-  // 由轨道捕获指针，松手后的 click 不会落回原来的单选按钮。
+  // 由轨道捕获指针，鼠标松手后的 click 不会落回原来的单选按钮。
   rail.setPointerCapture(event.pointerId)
+  // 触摸按下时焦点可能在别处。仅在拖动期间监听 Esc，不强制聚焦或显示键盘焦点框。
+  window.addEventListener('keydown', cancelOnEscape, true)
   const origin = props.mode === 'video' ? 0 : 1
   drag = { rail, id: event.pointerId, startX: event.clientX, origin, distance }
   preview.value = origin
@@ -33,8 +33,13 @@ function moveDrag(event: PointerEvent) {
   preview.value = Math.min(1, Math.max(0, drag.origin + offset))
 }
 
+function cancelOnEscape(event: KeyboardEvent) {
+  if (event.key === 'Escape') cancelDrag()
+}
+
 function cancelDrag(event?: PointerEvent) {
   if (!drag || (event && event.pointerId !== drag.id)) return
+  window.removeEventListener('keydown', cancelOnEscape, true)
   const { rail, id } = drag
   drag = null
   preview.value = null
@@ -73,9 +78,11 @@ onBeforeUnmount(() => {
   <div class="view-switch" role="radiogroup" aria-label="主画面"
        :class="{ dragging: preview !== null }" :style="{ '--thumb-x': center }"
        @pointerdown="beginDrag" @pointermove="moveDrag" @pointerup="endDrag"
-       @pointercancel="cancelDrag" @lostpointercapture="cancelDrag" @keydown.esc="cancelDrag()" @focusout="cancelDrag()">
+       @pointercancel="cancelDrag" @lostpointercapture="cancelDrag" @focusout="cancelDrag()">
+    <!-- 从圆片起手时只由拖动决定结果，阻止短拖后浏览器补点起点。另一侧仍可直接轻点。 -->
     <input v-for="(label, key) in labels" :key="key" type="radio" name="home-view-mode"
            :data-view-mode="key" :value="key" :aria-label="label" :title="label"
+           @touchstart="mode === key && $event.preventDefault()"
            :checked="mode === key" @change="emit('select', key)" />
     <!-- 两层共用同一路径，圆片只改变覆盖区的底色和图标颜色。滑过中间时两个图标都能辨认。 -->
     <svg v-for="layer in ['symbols', 'thumb']" :key="layer" :class="layer"

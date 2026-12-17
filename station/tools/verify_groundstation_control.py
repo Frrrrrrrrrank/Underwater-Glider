@@ -167,6 +167,7 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
                 if abs(position - expected) > 2:
                     raise AssertionError({'thumb': position, 'expected': expected})
                 if cancel == 'blur' and fraction == .5:
+                    await cdp.expect_view(origin, preview=True, focus_ring=False)
                     shot = await cdp.call('Page.captureScreenshot', format='png')
                     (output / 'view-drag-midpoint.png').write_bytes(base64.b64decode(shot['data']))
             if cancel == 'return':
@@ -260,6 +261,7 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
         await drag_view('video', 'map', cancel='blur')
         await drag_view('video', 'map', cancel='navigate')
         await drag_view('video', 'map', cancel='midpoint')
+        await cdp.expect_view('video', focus_ring=False)
         # 触屏轻点未选中图标走原生单选切换，点当前选项不应改变画面。
         for mode in ('map', 'map', 'video'):
             p = await cdp.view_point(mode)
@@ -268,6 +270,21 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
             await asyncio.sleep(.2)
             await cdp.expect_view(mode)
         results.append({'view_drag_interrupted_without_switch': True})
+        # 控件缩到一半后，两图标中心相距 18 px。短拖 10 px 已越过中点，
+        # 但浏览器可能仍对起点补发一次轻点。紧接着的主动点选也必须生效。
+        await cdp.evaluate("document.querySelector('.view-switch').style.zoom = '0.5'")
+        a, b = await cdp.view_point('video'), await cdp.view_point('map')
+        for kind, x in [('touchStart', a['x']), ('touchMove', a['x'] + .55 * (b['x'] - a['x']))]:
+            await cdp.call('Input.dispatchTouchEvent', type=kind, touchPoints=[{'x': x, 'y': a['y'], 'id': 5}])
+        await cdp.expect_view('video', preview=True)
+        await cdp.call('Input.dispatchTouchEvent', type='touchEnd', touchPoints=[])
+        await asyncio.sleep(.12)
+        await cdp.expect_view('map')
+        await cdp.call('Input.dispatchTouchEvent', type='touchStart', touchPoints=[{**a, 'id': 6}])
+        await cdp.call('Input.dispatchTouchEvent', type='touchEnd', touchPoints=[])
+        await cdp.expect_view('video')
+        await cdp.evaluate("document.querySelector('.view-switch').style.removeProperty('zoom')")
+        results.append({'short_touch_drag_and_next_tap': True})
         if link.rows():
             raise AssertionError("打开遥控页在接管前发送了命令")
         await acquire()
@@ -327,6 +344,7 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
         if not moving():
             raise AssertionError("拖回原处误结束网页点动")
         await drag_view('video', 'map')
+        await cdp.expect_view('map', focus_ring=False)
         await stopped("网页按住时切换主画面未停止")
         await cdp.call('Input.dispatchTouchEvent', type='touchEnd', touchPoints=[])
         await drag_view('map', 'video')

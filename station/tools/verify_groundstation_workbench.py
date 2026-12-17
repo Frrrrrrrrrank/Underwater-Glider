@@ -115,22 +115,25 @@ class DevTools:
         point = await self.evaluate("""(() => {
             const e = document.querySelector('[data-view-mode=""" + mode + """]');
             const r = e.getBoundingClientRect(), x = r.x + r.width / 2, y = r.y + r.height / 2;
-            return r.width >= 32 && r.height >= 32 && document.elementFromPoint(x, y) === e ? {x, y} : null;
+            // 核对原始尺寸，在缩放后的屏幕坐标上做命中测试。
+            return e.offsetWidth >= 32 && e.offsetHeight >= 32 && document.elementFromPoint(x, y) === e ? {x, y} : null;
         })()""")
         if not point:
             raise AssertionError("主画面选择区不可点击 " + mode)
         return point
 
-    async def expect_view(self, mode, *, preview=False):
+    async def expect_view(self, mode, *, preview=False, focus_ring=None):
         state = await self.evaluate("""(() => {
             const rail = document.querySelector('.view-switch');
             return {mode:rail.querySelector('input:checked')?.value, map:!!document.querySelector('.relative-track'),
                     preview:rail.classList.contains('dragging'),
+                    ring:getComputedStyle(rail).outlineStyle !== 'none',
                     center:parseFloat(getComputedStyle(rail).getPropertyValue('--thumb-x'))};
         })()""")
         if (state['mode'] != mode or state['map'] != (mode == 'map') or state['preview'] != preview
-                or not preview and state['center'] != (25 if mode == 'video' else 75)):
-            raise AssertionError({'expected_view': mode, 'dragging': preview, 'actual': state})
+                or (focus_ring is not None and state['ring'] != focus_ring)
+                or (not preview and state['center'] != (25 if mode == 'video' else 75))):
+            raise AssertionError({'expected_view': mode, 'dragging': preview, 'focus_ring': focus_ring, 'actual': state})
         return state['center']
 
 
@@ -278,7 +281,7 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
         for key, code, target in [('ArrowRight', 39, 'map'), ('ArrowLeft', 37, 'video')]:
             for kind in ('keyDown', 'keyUp'):
                 await cdp.call('Input.dispatchKeyEvent', type=kind, key=key, code=key, windowsVirtualKeyCode=code)
-            await cdp.expect_view(target)
+            await cdp.expect_view(target, focus_ring=True)
             if (await cdp.evaluate("document.activeElement.dataset.viewMode") != target
                     or await cdp.evaluate("getComputedStyle(document.querySelector('.view-switch .thumb')).transitionDuration") != '0s'):
                 raise AssertionError('键盘焦点或减少动态效果异常')
