@@ -53,8 +53,8 @@ let captured: HTMLElement | null = null
 const labels: Record<string, string> = { IDLE: '未接管', WAIT_CENTER: '等待回中', PREPARING: '准备接管', ACTIVE: '控制中', FINISHED: '已退出' }
 const status = computed(() => !state.value?.enabled ? '控制未启用' : connecting.value ? '正在连接' : labels[state.value.phase] ?? '—')
 const actions: { key: string; label: string; input: Partial<ManualInput> }[] = [
-  { key: 'forward', label: '推进前进', input: { forward: 1 } },
-  { key: 'reverse', label: '推进后退', input: { forward: -1 } },
+  { key: 'forward', label: '前进', input: { forward: 1 } },
+  { key: 'reverse', label: '后退', input: { forward: -1 } },
   { key: 'pitch-front', label: '俯仰轴向前', input: { button_y: true } },
   { key: 'pitch-back', label: '俯仰轴向后', input: { button_a: true } },
   { key: 'roll-positive', label: '横滚轴正向', input: { dpad_left: true } },
@@ -107,7 +107,7 @@ watch(active, value => { if (!value) finish() })
           <span>{{ current ? sourceName + ' · ' + maximum + '%' : '遥控' }}</span>
           <template v-if="current">
             <span v-if="!dock.visible && readout && !readout.stale" class="mini-command" data-testid="sent-compact">
-              已发　左 {{ readout.values[0] }}　右 {{ readout.values[1] }}　俯仰{{ readout.values[2] }}　横滚{{ readout.values[3] }}　舵 {{ readout.values[4] }}
+              已发　左 {{ readout.values[0] }}　右 {{ readout.values[1] }}　俯仰 {{ readout.values[2] }}　横滚 {{ readout.values[3] }}　舵 {{ readout.values[4] }}
             </span>
             <span v-else :class="{ warning: readout?.stale }">{{ receipt }}</span>
           </template>
@@ -136,8 +136,9 @@ watch(active, value => { if (!value) finish() })
             <button v-for="action in actions" :key="action.key" :data-testid="'jog-' + action.key" :disabled="!active"
               :class="{ held: held === action.key && active }" @pointerdown="press($event, action)" @pointerup="finish"
               @pointercancel="finish" @lostpointercapture="finish" @keydown.esc.stop.prevent="finishAndRelease">{{ action.label }}</button>
+            <p>按住移动，松开停止。尾舵松开后保持目标角。</p>
           </div>
-          <p v-if="source === 'browser' && state?.enabled">按住移动，松开停止。尾舵松开后保持目标角。</p>
+          <p v-if="source === 'browser' && state?.enabled && !current">按住移动，松开停止。尾舵松开后保持目标角。</p>
           <p v-else-if="source === 'gamepad'">左摇杆推进　Y/A 俯仰　十字键横滚　LT/RT 尾舵　B 回中　X 退出</p>
           <p v-if="state?.recording_error" class="warning">记录异常 · {{ state.recording_error }}</p>
         </template>
@@ -171,7 +172,9 @@ dd { margin-top:5px; font:600 18px/1.2 Consolas,'Microsoft YaHei',monospace; }
 select { color:inherit; border:1px solid #52425e; background:#151118; padding:4px; font:inherit; }
 p { margin:10px 0 0; }
 p.warning,.warning { color:var(--amber); }
-.jog-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:5px; margin-top:10px; user-select:none; }
+.jog-grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:5px; margin-top:10px; user-select:none; }
+.jog-grid [data-testid=jog-rudder-center] { grid-column:4; grid-row:3; }
+.jog-grid p { grid-column:1 / 4; grid-row:3; margin:0; align-self:center; }
 .manual-control:has(.jog-grid) { width:min(472px,calc(100vw - 26px)); }
 .jog-grid button { border:1px solid #43394b; background:#19151e; color:#f4eefa; min-height:37px; touch-action:none; }
 .jog-grid button.held { background:#573575; border-color:#c89bfa; }

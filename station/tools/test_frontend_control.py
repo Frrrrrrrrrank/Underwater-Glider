@@ -117,6 +117,47 @@ for(const change of [{phase:'PREPARING'},{source:'browser',owned:false},{device_
 }
 """)
 
+    def test_exit_notice_uses_event_identity_and_survives_brief_input_loss(self):
+        script = r"""
+(async () => {
+ const input=vue.ref({session:'s1',coreLive:true,device:'connected',telemetry:{},
+    controlIssue:'手柄输入样本过期',gamepadLost:false,controlEvent:1});
+ const now=vue.ref(100);
+ const notices=api.useNotices(input, now);
+ const change=async data=>{Object.assign(input.value,data);await vue.nextTick()};
+ assert.equal(notices.visible.value.length,1);
+ assert.equal(notices.visible.value[0].important,false);
+ assert.match(notices.visible.value[0].text,/退出接管/);
+ await change({gamepadLost:true});
+ assert.equal(notices.visible.value[0].important,true);
+ now.value+=4200;
+ assert.equal(notices.visible.value.length,1);
+ await change({gamepadLost:false});
+ assert.equal(notices.visible.value.length,0);
+ await change({gamepadLost:true,session:'s2'});
+ assert.equal(notices.visible.value.length,0);
+ await change({controlIssue:'窗口失焦，操控已退出',controlEvent:2});
+ assert.equal(notices.visible.value.length,1);
+ now.value+=4500;
+ await change({session:null});
+ await change({session:'s3'});
+ assert.equal(notices.visible.value.length,0);
+ await change({controlIssue:'释放失败',controlEvent:3});
+ notices.dismiss(notices.active.value[0].key);
+ await change({session:'s4'});
+ assert.equal(notices.visible.value.length,0);
+ await change({controlEvent:4});
+ assert.equal(notices.visible.value.length,1);
+})().catch(e=>{console.error(e);process.exitCode=1;});
+"""
+        result = subprocess.run(
+            [self.node, "-e", COMPOSABLE_RUNNER, str(self.esbuild),
+             str(FRONTEND_DIR / "src" / "composables" / "useNotices.ts")],
+            input=json.dumps({"script": script}), text=True, encoding="utf-8",
+            capture_output=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_owned_reacts_after_socket_opens_and_releases(self):
         script = r"""
 global.window = {setInterval: () => 1, clearInterval: () => {}};
@@ -146,6 +187,13 @@ FakeSocket.current.listeners.message({data:JSON.stringify({type:'control.hello',
 assert.equal(FakeSocket.current.readyState,1,'前一会话终态不能关闭新接管');
 FakeSocket.current.listeners.message({data:JSON.stringify({type:'control.state',data:{...state,phase:'ACTIVE',owned:true,occupied:true,source:'browser',control_id:'fixture',device_session_id:'fixture',lease_remaining_ms:400}})});
 assert.equal(controller.owned.value,true); assert.equal(controller.active.value,true);
+const repeated = age => FakeSocket.current.listeners.message({data:JSON.stringify({type:'control.state',
+  data:{...controller.state.value,sent_summary:{session_id:'fixture',control_id:'fixture',sent_id:'57',
+   age_ms:age,left_pct:0,right_pct:0,pitch_rpm:0,roll_rpm:0,rudder_deg:0}}})});
+repeated(290);
+const original=controller.sentAt.value;
+repeated(0);
+assert.equal(controller.sentAt.value,original,'同一包重复推送不得重置年龄');
 controller.setInput({forward:1}); assert.equal(FakeSocket.current.sent.at(-1).input.forward,1);
 controller.stopInput(); assert.equal(FakeSocket.current.sent.at(-1).input.forward,0);
 controller.release(); assert.equal(controller.active.value,false); assert.equal(FakeSocket.current.sent.at(-1).op,'release');

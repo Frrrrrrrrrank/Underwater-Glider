@@ -6,6 +6,7 @@ export interface BatterySummary { label: string; voltage: string; tone: MonitorT
 export interface MonitorRow { key: string; label: string; value: string; tone?: MonitorTone }
 export interface Position {
   north: number; east: number; aided: boolean; origin: number | null
+  gpsState: number | null; resetCount: number | null
   received: string; session: string | null; source: Topic; staleAfterMs: number
 }
 export interface NavigationSummary {
@@ -75,6 +76,9 @@ export function navigationSummary(telemetry: Record<string, TelemetrySample>): N
   const position: Position | null = estimateValid && sample ? {
     north: Number(sample.data[keys.en]) / scale, east: Number(sample.data[keys.ee]) / scale,
     aided, origin: (flags & 1) && uint(origin) && origin !== UNKNOWN_AGE ? origin : null,
+    gpsState: uint(stateCode) ? stateCode : null,
+    // UGEKF 不含重锚计数。只有坐标本身来自 UGPS 时才取该行的 reset_count。
+    resetCount: !extended && uint(sample.data.reset_count) ? sample.data.reset_count : null,
     received: sample.received_at, session: sample.session_id, source: topic, staleAfterMs: sample.stale_after_ms,
   } : null
   const estimate = !fresh ? '—' : !estimateValid ? '未锚定' : aided ? 'GPS 辅助' : '惯性推算'

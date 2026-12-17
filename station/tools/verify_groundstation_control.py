@@ -105,7 +105,7 @@ async def wait_for(predicate, label, timeout=5):
     raise AssertionError(label)
 
 
-async def verify(cdp_url, url, output, service, link, gamepad_values, server):
+async def verify(cdp_url, url, output, service, link, gamepad_values, server, server_thread):
     async with websockets.connect(cdp_url, max_size=20 * 1024 * 1024) as connection:
         cdp = DevTools(connection)
         await cdp.call("Page.enable")
@@ -154,6 +154,27 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server):
                 raise AssertionError({"missing_neutral_release": rows[-2:]})
             await stopped(label)
 
+        async def active_layout(name):
+            for width, height in ((1920, 1080), (1366, 768), (1280, 720)):
+                await cdp.call('Emulation.setDeviceMetricsOverride', width=width, height=height, deviceScaleFactor=1, mobile=False)
+                await asyncio.sleep(.18)
+                layout = await cdp.evaluate("""(() => {
+                    const rect = sel => document.querySelector(sel).getBoundingClientRect();
+                    const panel=rect('.manual-control'), exit=rect('.exit-control');
+                    const strip=rect('.home-telemetry'), right=rect('.operation-panel');
+                    const handle=document.querySelector('.handle');
+                    return {inside:panel.left>=0 && panel.right<=innerWidth && panel.bottom<=strip.top &&
+                                panel.bottom<=right.top+1 && strip.bottom<=innerHeight+1,
+                            exit: document.elementFromPoint(exit.x+5,exit.y+5)?.closest('.exit-control')!=null,
+                            text:handle.scrollWidth<=handle.clientWidth+1, handleWidth:handle.clientWidth,
+                            textWidth:handle.scrollWidth};
+                })()""")
+                if not layout['inside'] or not layout['exit'] or not layout['text']:
+                    raise AssertionError({name:layout, 'width': width})
+                shot = await cdp.call('Page.captureScreenshot', format='png')
+                (output / ('%s-%d.png' % (name, width))).write_bytes(base64.b64decode(shot['data']))
+            results.append({name: '1280/1366/1920'})
+
         for width, height in ((1280, 720), (1366, 768), (1920, 1080)):
             await cdp.call("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=1, mobile=False)
             await asyncio.sleep(.2)
@@ -170,6 +191,7 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server):
         if link.rows():
             raise AssertionError("打开遥控页在接管前发送了命令")
         await acquire()
+        await active_layout('active-jog')
         await mouse_down("forward")
         await wait_for(lambda: last_packet().get("thrustmotor1se_speed_rpm") == 20, "推进未按20%限幅")
         await mouse_up()
@@ -259,6 +281,7 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server):
             await cdp.evaluate("document.querySelector('[data-testid=remote-handle]').dispatchEvent(new MouseEvent('dblclick',{bubbles:true}))")
         await double_handle()
         await wait_for(lambda: cdp.evaluate("document.querySelector('[data-testid=sent-compact]')?.innerText.includes('+20%')"), "收起后丢失发出的指令")
+        await active_layout('active-compact')
         rect = await cdp.evaluate("""(() => { const r=document.querySelector('[data-testid=remote-handle]').getBoundingClientRect();
             return {x:r.left+30,y:r.top+15}; })()""")
         await cdp.call("Input.dispatchMouseEvent", type="mouseMoved", x=200, y=300)
@@ -290,6 +313,8 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server):
                 raise AssertionError({"lost_control_on_view": page, "state": state})
         if any(row['latched'] for row in link.rows()[start:]):
             raise AssertionError("站内操作发送了释放或中立锁存包")
+        await cdp.evaluate("document.querySelector('[data-home-tab=overview]').click()")
+        await wait_for(lambda: cdp.evaluate("document.querySelector('[data-testid=home-gamepad-summary]')?.innerText.includes('接管手柄 0')"), '主页把预览槽位误当成接管槽位')
         results.append({"keep_id_and_slot_on_navigation": True, "hover_and_pin": True})
         gamepad_values["connected"] = False
         await finished("手柄拔出未退出")
@@ -299,8 +324,8 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server):
         if service.snapshot()["occupied"] or moving():
             raise AssertionError("手柄重连自动恢复控制")
         results.append({"gamepad_disconnect_no_resume": True, "all_outputs": "memory_only"})
-        await wait_for(lambda: cdp.evaluate("!document.querySelector('.notice-bar')"), "手柄恢复后异常未消失")
-        for stop in ('button_x', 'blur', 'hidden', 'exit'):
+        await wait_for(lambda: cdp.evaluate("!document.querySelector('.notice-warning')"), "手柄恢复后异常未消失")
+        for stop in ('short_drop', 'button_x', 'blur', 'hidden', 'device_change', 'exit'):
             if not await cdp.evaluate("document.querySelector('.manual-control').dataset.pinned === 'true'"):
                 await cdp.evaluate("document.querySelector('[data-home-tab=manual]').click()")
             await wait_for(lambda: cdp.evaluate("document.querySelector('[data-testid=control-acquire]')?.disabled===false"), "手柄按钮未恢复")
@@ -308,7 +333,13 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server):
             await wait_for(lambda: service.snapshot()['phase'] == 'ACTIVE', '手柄未接管 ' + stop)
             gamepad_values['forward'] = 1
             await wait_for(moving, '手柄未开始推进 ' + stop)
-            if stop == 'button_x':
+            if stop == 'short_drop':
+                gamepad_values['connected'] = False
+                await asyncio.sleep(.09)
+                gamepad_values['connected'] = True
+            elif stop == 'device_change':
+                service.store.set_link(LinkStatus.CONNECTED, session_id='different-device', peer='SECOND FIXTURE')
+            elif stop == 'button_x':
                 gamepad_values['button_x'] = True
             elif stop == 'blur':
                 await cdp.evaluate("window.dispatchEvent(new Event('blur'))")
@@ -318,6 +349,11 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server):
                 await double_handle()
                 await cdp.evaluate("document.querySelector('[data-testid=control-exit]').click()")
             await finished('未能退出手柄接管 ' + stop)
+            if stop == 'device_change':
+                await asyncio.sleep(.25)
+                service.store.set_link(LinkStatus.CONNECTED, session_id=SESSION, peer='IN-MEMORY FIXTURE')
+            if stop == 'short_drop':
+                await wait_for(lambda: cdp.evaluate("[...document.querySelectorAll('.notice-bar')].some(e=>e.innerText.includes('中断')&&e.innerText.includes('已退出接管'))"),'手柄瞬断丢失退出原因')
             gamepad_values.update(forward=0, button_x=False)
             await cdp.evaluate("delete document.hidden; document.dispatchEvent(new Event('visibilitychange'))")
             await asyncio.sleep(.26)
@@ -327,7 +363,8 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server):
                 if not await cdp.evaluate("document.querySelector('.notice-bar')?.innerText.includes('窗口失焦')"):
                     raise AssertionError('未说明失焦退出原因')
                 await wait_for(lambda: cdp.evaluate("!document.querySelector('.notice-bar')"), '普通退出提醒未消失', timeout=6)
-        results.append({'gamepad_exit_x_blur_hidden_exited': True, 'brief_notice_expires': True})
+        results.append({'gamepad_exit_x_blur_hidden_exited': True, 'brief_notice_expires': True,
+                        'short_disconnect_and_device_change': True, 'actual_slot_on_home': True})
         # 单次用户意图只允许一个动作。夹具通过独立的设备反馈推进，不用发送结果伪造成功。
         async def press(test):
             await cdp.evaluate("document.querySelector('[data-testid=" + test + "]').click()")
@@ -389,9 +426,31 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server):
         await capture('calibration-cancelled')
         results.append({'confirmation_and_pid_recheck': True, 'unchanged_report_not_ack': True,
                         'stale_cancel_from_diagnostic': True, 'late_cancel_hold': True})
+        gamepad_values['wrm'] = {}
+        await check("document.querySelector('[data-testid=start-calibration]')?.disabled===false", '解除校准保持后未就绪')
+        for end in ('reload','offline'):
+            await cdp.evaluate("document.querySelector('[data-home-tab=manual]').click()")
+            await check("!!document.querySelector('.control-options select')", '未打开输入选择框')
+            await cdp.evaluate("(() => {const e=document.querySelector('.control-options select'); e.value='gamepad'; e.dispatchEvent(new Event('change',{bubbles:true}));})()")
+            await check("document.querySelector('[data-testid=control-acquire]')?.disabled===false", '重新接管未就绪')
+            await press('control-acquire')
+            await wait_for(lambda: service.snapshot()['phase']=='ACTIVE', '退出试验接管失败')
+            gamepad_values['forward'] = 1
+            await wait_for(moving, '退出试验手柄未推进')
+            if end == 'reload':
+                await cdp.call('Page.reload')
+            else:
+                server.should_exit = True
+            await finished('刷新或后台退出未释放接管 ' + end)
+            gamepad_values['forward'] = 0
+            if end == 'reload':
+                await check("document.querySelector('[data-testid=workbench]')?.dataset.coreLive==='true' && !document.querySelector('.exit-control')", '刷新后恢复了旧接管')
+        results.append({'reload_no_resume': True, 'backend_stop_while_controlling': True})
         # 先由服务器关闭各控制和状态连接，再关闭测试浏览器，避免强行中断 TCP。
-        server.should_exit = True
         await check("document.querySelector('[data-testid=workbench]').dataset.coreLive === 'false'", '后台退出后仍显示在线')
+        await asyncio.to_thread(server_thread.join, 5)
+        if server_thread.is_alive() or server.server_state.tasks or server.server_state.connections:
+            raise AssertionError("测试后台仍有连接或任务未退出")
         print(json.dumps(results, ensure_ascii=False, indent=2))
         try:
             await cdp.call("Browser.close")
@@ -462,7 +521,7 @@ def main():
             if not cdp_url:
                 raise RuntimeError("Edge 调试页未启动")
             asyncio.run(verify(cdp_url, "http://127.0.0.1:%d" % port, args.output,
-                               app.state.manual_control, link, values, server))
+                               app.state.manual_control, link, values, server, server_thread))
         except Exception:
             print(json.dumps({"control_state": app.state.manual_control.snapshot(),
                               "recent_events": link.events[-8:], "recent_packets": link.rows()[-6:]},

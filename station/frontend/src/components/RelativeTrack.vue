@@ -37,13 +37,15 @@ onUnmounted(() => resize?.disconnect())
           <circle r="2.6" :fill="plot.end.aided ? '#dbc0ff' : '#aaa5ad'" />
         </g>
       </g>
+      <g class="map-keys">
       <g transform="translate(17 25)">
         <path d="M0 18V0L-4 6M0 0L4 6M0 18H17L12 14M17 18L12 22" stroke="#b8afc6" fill="none" />
         <text x="-4" y="-5">北</text><text x="21" y="22">东</text>
       </g>
-      <g :transform="'translate(18 ' + (height-18) + ')'">
+      <g transform="translate(18 87)" data-testid="track-scale">
         <path :d="'M0 -5V0H' + plot.grid + 'V-5'" stroke="#b1a7bf" fill="none" />
         <text :x="plot.grid / 2" y="-8" text-anchor="middle">{{ plot.metres }} m</text>
+      </g>
       </g>
     </svg>
     <span class="map-key">相对轨迹 · 无底图<span v-if="track.live">　{{ plot.end?.aided ? 'GPS 辅助' : '惯性推算' }}</span></span>
@@ -54,7 +56,8 @@ onUnmounted(() => resize?.disconnect())
 <style scoped>
 .relative-track { position:absolute; inset:0; background:#09090c; overflow:hidden; pointer-events:none; }
 text { font-size:11px; fill:#c2b9cf; paint-order:stroke; stroke:#09090c; stroke-width:3px; }
-.map-key { position:absolute; left:72px; top:18px; font-size:12px; color:#d4cddf; }
+.map-key { position:absolute; left:calc(72px + var(--map-offset, 0px)); top:18px; font-size:12px; color:#d4cddf; }
+.map-keys { transform:translateX(var(--map-offset, 0px)); }
 .map-key span, p { color:#aba4b5; }
 p { position:absolute; inset:50% 0 auto; text-align:center; background:#09090cc9; padding:6px; }
 </style>

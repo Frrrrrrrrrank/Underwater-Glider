@@ -56,6 +56,7 @@ button { transition:background-color .12s, color .12s, border-color .12s; }
 .main-workspace:not(.home-workspace) { padding-top:max(0px, calc(var(--remote-height) - var(--heading-height))); }
 .main-workspace.home-workspace { padding:0; }
 .left-pinned .main-workspace { margin-left:var(--nav-width); }
+.left-visible:not(.left-pinned) .main-workspace { --map-offset:var(--nav-width); }
 .workspace-heading { display:flex; align-items:center; gap:15px; min-width:0; }
 .home-workspace .workspace-heading { padding-inline:17px; }
 .workspace-heading h2 { font-size:16px; font-weight:550; flex-shrink:0; }

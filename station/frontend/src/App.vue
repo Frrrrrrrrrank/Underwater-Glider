@@ -39,6 +39,10 @@ const remote = ref<InstanceType<typeof ManualControlPanel>>()
 const remoteHeight = ref(0)
 const deviceSession = computed(() => snapshot.value?.device_link.session_id ?? null)
 const gamepadConnected = computed(() => gamepad.value?.slots.some(s => s.index === manual.slot.value && s.fresh) ?? false)
+const controllingSlot = computed(() => {
+  const state = manual.state.value
+  return state?.occupied && state.source === 'gamepad' ? state.slot : null
+})
 const left = useDock(true)
 const mode = ref<'video' | 'map'>('video')
 const navigation = computed(() => navigationSummary(telemetry.value))
@@ -181,7 +185,8 @@ onUnmounted(() => {
 const allNotices = ref(false)
 const { active: notices, visible: visibleNotices, dismiss, restore } = useNotices(computed(() => ({
   session: deviceSession.value, coreLive: coreLive.value, error: errorMessage.value, device: deviceStatus.value,
-  telemetry: telemetry.value, controlIssue: manual.issue.value, gamepadLost: !gamepadConnected.value,
+  telemetry: telemetry.value, controlIssue: manual.issue.value, controlEvent: manual.issueId.value,
+  gamepadLost: manual.issueSlot.value !== null && !gamepad.value?.slots.some(s => s.index === manual.issueSlot.value && s.fresh),
   recording: control.value?.recording_error ?? null,
   calibration: calibrationAlert.value,
 })), now)
@@ -326,7 +331,8 @@ function timeLabel(value: string | null | undefined) {
           <span v-if="page !== 'home'" class="time-label">更新 {{ timeLabel(lastEventAt) }}</span>
         </div>
         <HomeView v-show="page === 'home'" :telemetry="telemetry" :core-live="coreLive" :device-status="deviceStatus"
-                  :gamepad="gamepad" :gamepad-issue="gamepadIssue" :gamepad-slot="selectedGamepadSlot"
+                  :gamepad="gamepad" :gamepad-issue="gamepadIssue" :gamepad-slot="controllingSlot ?? selectedGamepadSlot"
+                  :slot-in-control="controllingSlot !== null"
                   :mode="mode" :navigation="navigation" :track="track" :active-page="page === 'home'"
                   :can-start="canStart" :can-cancel="canCancel" :calibrating="calibrating" :calibration-hint="calibrationHint"
                   :awaiting-result="!!calibration && ['pending','unconfirmed','cancelling','cancel_unconfirmed'].includes(calibration.phase)"

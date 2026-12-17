@@ -5,11 +5,11 @@ import { batterySummary } from '../domain/monitoring'
 
 interface NoticeState {
   session: string | null; coreLive: boolean; error: string | null; device: string
-  telemetry: Record<string, TelemetrySample>; controlIssue: string | null; gamepadLost: boolean
+  telemetry: Record<string, TelemetrySample>; controlIssue: string | null; controlEvent: number; gamepadLost: boolean
   recording: string | null
   calibration: string | null
 }
-interface Notice { key: string; text: string; important: boolean; since: number; hidden: boolean }
+interface Notice { key: string; text: string; important: boolean; since: number; hidden: boolean; recovered?: boolean }
 
 export function collectNotices(state: NoticeState) {
   const notices: Pick<Notice, 'key' | 'text' | 'important'>[] = []
@@ -22,8 +22,11 @@ export function collectNotices(state: NoticeState) {
   }
   if (state.controlIssue) {
     const lost = /手柄断开|采集失败|手柄输入样本过期/.test(state.controlIssue)
-    if (lost && state.gamepadLost) add('gamepad', '手柄信号中断，已退出接管')
-    if (!lost) add('manual/' + state.controlIssue, state.controlIssue, /发送失败|释放失败/.test(state.controlIssue))
+    const failed = /发送失败|释放失败/.test(state.controlIssue)
+    // 退出属于这次操作。设备重连不创建新事件，预览已经恢复也要交代刚才为什么退出。
+    const text = !lost || failed ? state.controlIssue : state.gamepadLost
+      ? '手柄信号中断，已退出接管' : '手柄输入曾中断，已退出接管'
+    notices.push({ key: 'exit/' + state.controlEvent, text, important: failed || (lost && state.gamepadLost) })
   }
   if (state.recording) add('record', '记录异常 · ' + state.recording)
   if (state.calibration) add('calibration/' + state.calibration, state.calibration)
@@ -51,6 +54,11 @@ export function useNotices(input: Ref<NoticeState>, now: Ref<number>) {
     const previous = new Map(notices.value.map(n => [n.key, n]))
     notices.value = changes.map(item => {
       const old = previous.get(item.key)
+      if (old && item.key.startsWith('exit/')) {
+        // 预览与控制回报最多相差数拍。已恢复或已过提示期的事件不能因以后拔出手柄再次报警。
+        if (old.recovered || (!old.important && now.value - old.since >= 4000)) return old
+        if (old.important && !item.important) return { ...old, ...item, recovered: true }
+      }
       return { ...item, since: old?.since ?? now.value, hidden: old?.hidden ?? false }
     })
   }, { immediate: true })

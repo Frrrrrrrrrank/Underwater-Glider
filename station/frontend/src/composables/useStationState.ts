@@ -144,7 +144,23 @@ export function useStationState() {
     })
     connection.addEventListener('close', () => { if (socket === connection) { socket = null; scheduleReconnect() } })
   }
+  function closePageStream() {
+    // 刷新整页时 Vue 不一定卸载。先结束只读推送，避免旧连接在后台继续写已销毁的页面。
+    initialRequest?.abort()
+    if (reconnectTimer !== null) window.clearTimeout(reconnectTimer)
+    reconnectTimer = null
+    const current = socket
+    socket = null
+    current?.close(1000, 'pagehide')
+    coreConnection.value = 'offline'
+  }
+  function resumePage(event: PageTransitionEvent) {
+    // 浏览器从往返缓存恢复时只恢复遥测，遥控仍需操作者重新接管。
+    if (event.persisted && !disposed && socket === null) connectWebSocket()
+  }
   onMounted(() => {
+    window.addEventListener('pagehide', closePageStream)
+    window.addEventListener('pageshow', resumePage)
     recordEvent('工作台已打开')
     void fetchInitialState()
     connectWebSocket()
@@ -162,10 +178,10 @@ export function useStationState() {
   })
   onUnmounted(() => {
     disposed = true
-    initialRequest?.abort()
-    if (reconnectTimer !== null) window.clearTimeout(reconnectTimer)
+    window.removeEventListener('pagehide', closePageStream)
+    window.removeEventListener('pageshow', resumePage)
+    closePageStream()
     if (clockTimer !== null) window.clearInterval(clockTimer)
-    socket?.close()
   })
   return { snapshot, coreConnection, coreLive, deviceStatus, lastEventAt, errorMessage, telemetry, allFresh, missingTopics, events, now, gamepad, gamepadIssue }
 }

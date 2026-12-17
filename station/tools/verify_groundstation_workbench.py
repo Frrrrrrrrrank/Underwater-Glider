@@ -477,6 +477,18 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
             raise AssertionError('本次 EKF 轨迹缺失或仪表未避让侧栏')
         screenshot = await cdp.call('Page.captureScreenshot', format='png')
         (output / 'map-1280-test-fixture.png').write_bytes(base64.b64decode(screenshot['data']))
+        store.set_link(LinkStatus.DISCONNECTED)
+        await asyncio.sleep(.4)
+        if not await cdp.evaluate("""(() => {
+            const map=document.querySelector('.relative-track');
+            const scale=map.querySelector('[data-testid=track-scale]').getBoundingClientRect();
+            const warning=document.querySelector('.notice-bar')?.getBoundingClientRect();
+            return !map.querySelector('[data-testid=track-position]') && map.innerText.includes('历史轨迹')
+                && [...map.querySelectorAll('path')].some(p=>p.getAttribute('d').split('L').length>10)
+                && warning && scale.bottom<warning.top;
+        })()"""):
+            raise AssertionError('断线后轨迹或比例尺不可见，或仍显示当前位置')
+        store.set_link(LinkStatus.CONNECTED, peer='LOCAL TEST FIXTURE', session_id='browser-verification-only')
         fixture_mode['monitor_case'] = 'gps_history'
         await asyncio.sleep(.45)
         if not await cdp.evaluate("document.querySelector('.position-pair.subdued')?.innerText.includes('11.80')"):

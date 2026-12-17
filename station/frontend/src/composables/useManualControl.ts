@@ -4,6 +4,8 @@ import { neutralInput, parseControl, type ControlSnapshot, type ManualInput } fr
 export function useManualControl(coreLive: Ref<boolean>, deviceSession: Ref<string | null>, advertised: Ref<ControlSnapshot | null>) {
   const local = shallowRef<ControlSnapshot | null>(null)
   const issue = ref<string | null>(null)
+  const issueId = ref(0)
+  const issueSlot = ref<number | null>(null)
   const connecting = ref(false)
   const source = ref<'browser' | 'gamepad'>('browser')
   const slot = ref(0)
@@ -46,6 +48,8 @@ export function useManualControl(coreLive: Ref<boolean>, deviceSession: Ref<stri
     sentAt.value = null
     // 共享的输入状态机对两种来源都可能给出“手柄输入样本过期”，按本次实际来源解释。
     if (source.value === 'browser' && reason === '手柄输入样本过期') reason = '网页点动输入超时，已退出接管'
+    if (reason) issueId.value++
+    issueSlot.value = reason && source.value === 'gamepad' ? slot.value : null
     issue.value = reason?.replaceAll('核心', '后台').replace('执行 calibstop', '点击「取消校准」') ?? null
   }
   function acquire() {
@@ -124,5 +128,5 @@ export function useManualControl(coreLive: Ref<boolean>, deviceSession: Ref<stri
     window.removeEventListener('pagehide', loseFocus)
     document.removeEventListener('visibilitychange', visibility)
   })
-  return { state, issue, sentAt, connecting, source, slot, maximum, owned, active, acquire, release, setInput, stopInput }
+  return { state, issue, issueId, issueSlot, sentAt, connecting, source, slot, maximum, owned, active, acquire, release, setInput, stopInput }
 }

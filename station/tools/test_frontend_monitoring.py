@@ -58,11 +58,36 @@ for(let i=0;i<4300;i++)track=update(track,pos(3000+10*i,{east:i/100}));
 assert.ok(track.points.length < 4096 && track.points.at(-1).east === 42.99);
 """, module="track.ts")
 
+    def test_same_origin_recovery_breaks_path_and_disconnect_preserves_history(self):
+        self.run_frontend("""
+const step = (t, gpsState, north, extra={}) => ({
+  session:'s1', origin:1, gpsState, north, east:0, source:'ugekf', resetCount:null, aided:gpsState===2,
+  received:new Date(t).toISOString(), staleAfterMs:500, ...extra});
+let t=api.emptyTrack();
+const push = (...args) => { t=api.appendPosition(t,'s1',step(...args)); return t.points.at(-1).start; };
+push(0,3,0);
+assert.equal(push(200,1,25),true);
+assert.equal(push(400,2,25.3),false);
+assert.equal(push(600,4,25.4),false);
+assert.equal(push(800,2,25.8),true);
+assert.equal(push(1000,2,50.8),true);
+assert.equal(push(1200,2,51),false);
+assert.equal(push(1400,2,51.1,{source:'ugps',resetCount:4}),true);
+assert.equal(push(1600,2,51.3,{source:'ugps',resetCount:4}),false);
+assert.equal(push(1800,2,51.6,{source:'ugps',resetCount:5}),true);
+const offline=api.appendPosition(t,null,null);
+assert.equal(offline.live,false);
+assert.equal(offline.points,t.points);
+assert.equal(api.appendPosition(offline,'s2',null).points.length,0);
+""", module="track.ts")
+
     def test_position_for_plot_and_strip_is_estimate_only(self):
         self.run_frontend("""
 const sample={fresh:true,received_at:'2026-01-01T00:00:01Z',session_id:'one',stale_after_ms:500,age_ms:250,
   data:{gps_flags:167,gps_origin_id:9,gps_state:2,gps_fuse_age_ms:4750,fl:3,gps_n:999,gps_e:777,pN:12,pE:-5}};
 const read=() => api.navigationSummary({ugekf:sample}).position;
+assert.equal(read().gpsState,2);
+assert.equal(read().resetCount,null);
 assert.deepEqual([read().north,read().east,read().aided,read().origin],[12,-5,true,9]);
 sample.age_ms++;assert.equal(read().aided,false);
 sample.invalid_fields={pE:'invalid'};assert.equal(read(),null);

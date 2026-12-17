@@ -18,6 +18,7 @@ const props = defineProps<{
   gamepad: GamepadPreview | null
   gamepadIssue: string | null
   gamepadSlot: number
+  slotInControl: boolean
   mode: 'video' | 'map'
   track: Track
   navigation: NavigationSummary
@@ -155,7 +156,7 @@ const metrics = [
               <div><dt>控制来源</dt><dd class="unavailable" title="当前遥测未提供控制来源">—</dd></div>
             </dl>
             <div class="home-input-summary" data-testid="home-gamepad-summary">
-              <div><span>手柄 {{ gamepadSlot }}</span><strong :class="inputSlot?.fresh ? 'tone-ok' : 'tone-muted'" :title="gamepadIssue ?? undefined">{{ inputSlot ? gamepadStatusLabel[inputSlot.status] : '输入不可用' }}</strong></div>
+              <div><span>{{ slotInControl ? '接管手柄' : '预览手柄' }} {{ gamepadSlot }}</span><strong :class="inputSlot?.fresh ? 'tone-ok' : 'tone-muted'" :title="gamepadIssue ?? undefined">{{ inputSlot ? gamepadStatusLabel[inputSlot.status] : '输入不可用' }}</strong></div>
               <button class="details-link" data-testid="home-gamepad-link" @click="emit('navigate', 'gamepad')">手柄输入 ↗</button>
             </div>
           </div>
