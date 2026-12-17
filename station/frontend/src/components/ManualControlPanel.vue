@@ -6,7 +6,7 @@ import { useDock } from '../composables/useDock'
 
 const props = defineProps<{
   controller: ReturnType<typeof useManualControl>
-  coreLive: boolean; deviceSession: string | null; now: number; gamepadConnected: boolean
+  coreLive: boolean; deviceSession: string | null; now: number; gamepadConnected: boolean; calibrating: boolean
 }>()
 const emit = defineEmits<{ reserve: [height: number] }>()
 const { state, issue, sentAt, connecting, source, slot, maximum, owned, active, acquire, release, setInput, stopInput } = props.controller
@@ -23,7 +23,7 @@ const receipt = computed(() => {
 const sourceName = computed(() => source.value === 'gamepad' ? '手柄 ' + slot.value : '网页点动')
 const commandLabels = ['左推进', '右推进', '俯仰轴', '横滚轴', '尾舵目标']
 const canAcquire = computed(() => !!state.value?.enabled && props.coreLive && !!props.deviceSession
-  && !state.value.occupied && !connecting.value && (source.value !== 'gamepad' || props.gamepadConnected))
+  && !props.calibrating && !state.value.occupied && !connecting.value && (source.value !== 'gamepad' || props.gamepadConnected))
 function setCollapsed(collapsed: boolean) {
   if (collapsed) dock.collapse()
   else dock.pin()
@@ -94,7 +94,7 @@ watch(active, value => { if (!value) finish() })
         <path d="M8 6h8q3 0 4 4l1.5 7q-.7 4-4.5 1l-2.5-3H9.5L7 18q-3.5 3-4.5-1L4 10Q5 6 8 6zM6.5 10.7h4m-2-2v4M15 11h.2m2-2h.2"/>
       </svg>
       <span :class="{ 'connected-text': source === 'gamepad' && gamepadConnected && current }">{{ current ? sourceName : '遥控' }}</span>
-      <strong>{{ active ? '接管中' : current ? status : !state?.enabled ? '只读观测' : state.occupied ? '其他窗口接管' : '待接管' }}</strong>
+      <strong>{{ active ? '接管中' : current ? status : !state?.enabled ? '只读观测' : state.occupied ? '其他窗口接管' : calibrating ? '不可接管' : '待接管' }}</strong>
     </button>
     <div v-show="current || dock.visible" ref="floating" id="remote-float" data-testid="manual-control"
          class="manual-control" :class="{ pinned: dock.pinned }" :data-pinned="dock.pinned"
@@ -129,6 +129,7 @@ watch(active, value => { if (!value) finish() })
           </div>
           <p v-if="!state?.enabled">要启用遥控，请先退出后台，再运行 URGC-Control.cmd。</p>
           <p v-else-if="!coreLive || !deviceSession">等待设备连接</p>
+          <p v-else-if="calibrating">请等待双轴校准结束或取消校准。</p>
           <p v-else-if="source === 'gamepad' && !gamepadConnected && !current">请连接手柄 {{ slot }}，或选择已连接的槽位。</p>
           <p v-if="issue" class="warning">{{ issue }}</p>
           <div v-if="source === 'browser' && current" class="jog-grid" @contextmenu.prevent>

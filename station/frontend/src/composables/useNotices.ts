@@ -7,6 +7,7 @@ interface NoticeState {
   session: string | null; coreLive: boolean; error: string | null; device: string
   telemetry: Record<string, TelemetrySample>; controlIssue: string | null; gamepadLost: boolean
   recording: string | null
+  calibration: string | null
 }
 interface Notice { key: string; text: string; important: boolean; since: number; hidden: boolean }
 
@@ -25,6 +26,7 @@ export function collectNotices(state: NoticeState) {
     if (!lost) add('manual/' + state.controlIssue, state.controlIssue, /发送失败|释放失败/.test(state.controlIssue))
   }
   if (state.recording) add('record', '记录异常 · ' + state.recording)
+  if (state.calibration) add('calibration/' + state.calibration, state.calibration)
   if (state.coreLive && state.device === 'connected') {
     const samples = state.telemetry
     const battery = batterySummary(samples.ugbat)

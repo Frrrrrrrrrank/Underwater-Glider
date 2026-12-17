@@ -22,11 +22,23 @@ const props = defineProps<{
   track: Track
   navigation: NavigationSummary
   activePage: boolean
+  canStart: boolean
+  canCancel: boolean
+  calibrating: boolean
+  confirming: boolean
+  awaitingResult: boolean
+  calibrationHint: string
 }>()
-const emit = defineEmits<{ navigate: [page: 'monitor' | 'diagnostic' | 'gamepad']; finishInput: [] }>()
+const emit = defineEmits<{ navigate: [page: 'monitor' | 'diagnostic' | 'gamepad']; finishInput: []
+  askCalibration: []; cancelCalibration: [] }>()
 const right = useDock(true)
 watch(() => props.activePage, active => { if (!active) right.closeTemporary() })
 const position = computed(() => props.navigation.position)
+const referenceLost = computed(() => {
+  const sample = props.telemetry.ugwrm
+  return sample?.fresh && sample.data.calib_state === 4 && sample.data.roll_valid === 0 &&
+    sample.data.home_state === 3 && sample.data.roll_home_state === 6
+})
 const axes = computed(() => ({
   stroke_percent: travelDisplay(props.telemetry.ugwrm, 'stroke_percent'),
   roll_percent: travelDisplay(props.telemetry.ugwrm, 'roll_percent'),
@@ -118,7 +130,8 @@ const metrics = [
         <svg viewBox="0 0 16 16"><path d="M10 3L5 8L10 13"/></svg>
       </button>
       <aside v-show="right.visible" class="operation-panel" aria-label="机器人状态" id="status-side" :data-pinned="right.pinned"
-             @pointerenter="right.enter" @pointerleave="right.leave" @focusout="right.focusOut" @keydown.esc="right.closeTemporary">
+                 @pointerenter="right.enter" @pointerleave="!confirming && right.leave($event)"
+                 @focusout="!confirming && right.focusOut($event)" @keydown.esc="right.closeTemporary">
         <nav class="status-tabs" aria-label="状态分组">
           <button class="rail-toggle" data-testid="right-pin" :title="right.pinned ? '收起状态侧栏' : '固定状态侧栏'"
                   :aria-label="right.pinned ? '收起状态侧栏' : '固定状态侧栏'" @click="$event.detail < 2 && right.togglePinned()" @dblclick.stop>
@@ -147,19 +160,29 @@ const metrics = [
             </div>
           </div>
           <div v-else-if="selected === 'calibration'" data-testid="home-calibration-panel">
-            <h4 :class="{ 'tone-warn': homingActive }">双轴校准</h4>
-            <dl class="home-details">
-              <div><dt>总状态</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="calib_state" /></dd></div>
-              <div><dt>失败原因</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="calib_fail" /></dd></div>
+            <div class="calibration-heading">
+              <h4 :class="{ 'tone-warn': homingActive }">双轴校准</h4>
+              <button v-if="canCancel" data-testid="cancel-calibration" class="cancel-calibration"
+                      @click="emit('cancelCalibration')">取消校准</button>
+              <button v-else-if="!calibrating" data-testid="start-calibration" :disabled="!canStart"
+                      @click="emit('askCalibration')">开始校准</button>
+            </div>
+            <p v-if="calibrationHint" data-testid="calibration-hint" class="calibration-hint"
+               :class="{ 'tone-warn': calibrating }">{{ calibrationHint }}</p>
+            <p v-if="referenceLost" class="calibration-hint tone-warn">已取消，横滚参考失效。请重新校准。</p>
+            <dl class="home-details calibration-details">
+              <div><dt>{{ awaitingResult ? '最近回报' : '艇端状态' }}</dt><dd data-testid="calibration-report"><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="calib_state" /></dd></div>
+              <div v-if="telemetry.ugwrm?.data.calib_fail && telemetry.ugwrm.data.calib_fail !== 3"><dt>结束原因</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="calib_fail" /></dd></div>
               <div><dt>俯仰轴阶段</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="home_state" /></dd></div>
-              <div><dt>俯仰轴故障</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="home_fail" /></dd></div>
+              <div v-if="telemetry.ugwrm?.data.home_fail"><dt>俯仰轴故障</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="home_fail" /></dd></div>
               <div><dt>横滚轴阶段</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="roll_home_state" /></dd></div>
-              <div><dt>横滚轴故障</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="roll_home_fail" /></dd></div>
+              <div v-if="telemetry.ugwrm?.data.roll_home_fail"><dt>横滚轴故障</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="roll_home_fail" /></dd></div>
               <div><dt>俯仰轴位置</dt><dd :class="{ 'tone-warn': axes.stroke_percent.outside }">{{ axes.stroke_percent.label }} %</dd></div>
-              <div><dt>横滚轴位置（估算）</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="roll_percent" /> %</dd></div>
-              <div v-if="axes.roll_percent.outside || axes.stroke_percent.outside" class="tone-warn">位置超出标定范围，请检查参考</div>
-              <div><dt>校准控制保持</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="calib_hold" /></dd></div>
+              <div><dt>横滚轴位置（估算）</dt><dd :class="{ 'tone-warn': axes.roll_percent.outside }">{{ axes.roll_percent.label }} %</dd></div>
+              <div><dt>校准保持</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="calib_hold" /></dd></div>
             </dl>
+            <p v-if="axes.roll_percent.outside || axes.stroke_percent.outside" class="calibration-hint tone-warn">位置超出标定范围，请检查参考。</p>
+            <p v-if="telemetry.ugwrm?.fresh && telemetry.ugwrm.data.calib_hold === 1 && !calibrating && !calibrationHint.includes('回中')" class="calibration-hint">校准保持中，请回中后重新接管。</p>
           </div>
           <NavigationStatus v-else-if="selected === 'navigation'" :telemetry="telemetry" />
           <RdssStatus v-else-if="selected === 'rdss'" :sample="telemetry.ugrds" />
@@ -241,6 +264,13 @@ const metrics = [
 .operation-content { min-height:0; flex:1; padding:16px; overflow-y:auto; scrollbar-width:thin; scrollbar-color:#52485d #09080a; }
 .operation-content h4 { font-size:18px; font-weight:550; margin:0 0 10px; }
 .operation-content h4 small { font-size:12px; color:#aea4b9; margin-left:7px; }
+.calibration-heading { display:flex; align-items:center; justify-content:space-between; margin-bottom:10px; }
+.calibration-heading h4 { margin:0; }
+.calibration-heading button { color:#eadfff; border:1px solid #9978b9; background:#23172e; padding:6px 14px; }
+.calibration-heading button:enabled:hover { background:#382549; }
+.calibration-heading .cancel-calibration { color:#ffd29b; border-color:#d89f58; background:#2a1c12; }
+.calibration-hint { color:#c0b5ce; font-size:13px; line-height:1.6; margin:6px 0; }
+.home-details.calibration-details > div { padding-block:clamp(6px,1vh,10px); }
 .home-details > div { display:flex; justify-content:space-between; align-items:baseline; gap:8px; padding:10px 0; border-bottom:1px solid #25202b; }
 .home-details dt,.home-input-summary span { color:#b6aebe; font-size:13px; flex-shrink:0; }
 .home-details dd { font-size:14px; text-align:right; overflow-wrap:anywhere; }

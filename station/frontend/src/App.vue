@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, shallowRef, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { useStationState } from './composables/useStationState'
 import { definition, estimateReady, fieldIssue, formatField, topics, travelDisplay, type Topic } from './domain/fields'
 import DataValue from './components/DataValue.vue'
@@ -8,7 +8,7 @@ import DiagnosticView from './components/DiagnosticView.vue'
 import RecordingView from './components/RecordingView.vue'
 import HomeView from './components/HomeView.vue'
 import GamepadView from './components/GamepadView.vue'
-import { parseControl } from './domain/control'
+import { parseControl, type CalibrationStatus } from './domain/control'
 import { batterySummary, navigationSummary } from './domain/monitoring'
 import { appendPosition, emptyTrack } from './domain/track'
 import { useManualControl } from './composables/useManualControl'
@@ -48,11 +48,142 @@ watch([deviceSession, () => navigation.value.position], ([session, position]) =>
 }, { immediate: true })
 const pitchAxis = computed(() => travelDisplay(telemetry.value.ugwrm, 'stroke_percent'))
 const rollAxis = computed(() => travelDisplay(telemetry.value.ugwrm, 'roll_percent'))
+// 一次性校准不借用接管连接。确认框保留当时的设备与操作版本，换设备或状态变化就作废。
+const confirmDialog = ref<HTMLDialogElement>()
+const confirmation = ref<{ session: string; revision: string } | null>(null)
+const submitting = ref<'start' | 'cancel' | null>(null)
+const calibrationIssue = ref<string | null>(null)
+const receipt = shallowRef<{ previous: string; status: CalibrationStatus } | null>(null)
+const calibration = computed(() => {
+  const announced = control.value?.calibration
+  if (!announced || announced.device_session_id !== deviceSession.value) return null
+  // 响应可能比下一帧状态先到。期间立即锁住重复开始，并让取消入口可见。
+  return receipt.value?.previous === announced.revision ? receipt.value.status : announced
+})
+const calibrationOnline = computed(() => !!deviceSession.value && coreLive.value && deviceStatus.value === 'connected'
+  && control.value?.enabled && snapshot.value?.state.capabilities.worm_calibration === true && calibration.value?.enabled)
+const canStart = computed(() => !!(calibrationOnline.value && calibration.value?.can_start && !submitting.value
+  && !manual.connecting.value && !manual.owned.value && telemetry.value.ugctl?.fresh && telemetry.value.ugwrm?.fresh))
+const canCancel = computed(() => !!(calibrationOnline.value && calibration.value?.can_cancel && !submitting.value))
+const calibrating = computed(() => !!calibration.value?.busy || !!submitting.value)
+const calibrationText = computed(() => {
+  const c = calibration.value
+  if (submitting.value) return submitting.value === 'start' ? '正在请求校准' : '正在请求取消'
+  if (!coreLive.value || deviceStatus.value !== 'connected') return '等待设备连接'
+  if (c?.busy && (!c.fresh || !telemetry.value.ugwrm?.fresh)) return '遥测超时，校准状态未知'
+  if (c?.phase === 'pending') return '已请求，等待艇端回报'
+  if (c?.phase === 'cancelling') return '已请求取消，等待艇端回报'
+  if (c?.phase === 'unconfirmed') return '本次校准请求未确认'
+  if (c?.phase === 'cancel_unconfirmed') return '取消未确认，请核对艇端状态'
+  if (c?.phase === 'running') return '双轴校准中'
+  return ''
+})
+const calibrationHint = computed(() => {
+  if (calibrationIssue.value) return calibrationIssue.value
+  if (calibration.value?.phase === 'running' && calibration.value.fresh && coreLive.value && telemetry.value.ugwrm?.fresh)
+    return '两轴正在校准，断网不会停止动作。'
+  if (calibrationText.value) return calibrationText.value
+  if (!control.value?.enabled) return '只读模式。校准请用 URGC-Control.cmd 启动后台。'
+  if (!calibrationOnline.value) return '当前后台不支持双轴校准'
+  if (manual.connecting.value || manual.owned.value) return '请先退出遥控接管'
+  return calibration.value?.reason || (canStart.value ? '' : '等待新的控制和双轴遥测')
+})
+const calibrationAlert = computed(() => {
+  if (calibrationIssue.value) return calibrationIssue.value
+  const c = calibration.value
+  if (c?.busy && (!coreLive.value || !c.fresh || !telemetry.value.ugwrm?.fresh))
+    return '校准状态未知。断网不会停止校准，晚到的取消可能使横滚参考失效。'
+  if (c?.phase === 'unconfirmed' || c?.phase === 'cancel_unconfirmed') return calibrationText.value
+  if (c?.request_id && c.phase === 'reported' && c.fresh && telemetry.value.ugwrm?.fresh) {
+    const row = telemetry.value.ugwrm.data
+    if (row.calib_state === 3) return '双轴校准失败，请查看双轴页的故障原因'
+    if (row.calib_state === 4 && row.roll_valid === 0 && row.roll_home_state === 6 && row.home_state === 3)
+      return '校准已取消，横滚参考失效，请重新校准'
+  }
+  return null
+})
+let pendingSocket: WebSocket | null = null
+let requestTimer: number | undefined
+function dismissConfirmation() {
+  confirmation.value = null
+  confirmDialog.value?.close()
+}
+function askCalibration() {
+  if (!canStart.value || !deviceSession.value || !calibration.value) return
+  confirmation.value = { session: deviceSession.value, revision: calibration.value.revision }
+  confirmDialog.value?.showModal()
+}
+function sendCalibration(action: 'start' | 'cancel') {
+  const intent = action === 'start' ? confirmation.value : calibration.value && deviceSession.value
+    ? { session: deviceSession.value, revision: calibration.value.revision } : null
+  dismissConfirmation()
+  if (!intent || pendingSocket || !(action === 'start' ? canStart.value : canCancel.value)) return
+  const request = crypto.randomUUID().replaceAll('-', '')
+  const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/api/v1/ws/control')
+  pendingSocket = ws
+  calibrationIssue.value = null
+  submitting.value = action
+  let sent = false
+  function finish(message?: string) {
+    if (pendingSocket !== ws) return
+    window.clearTimeout(requestTimer)
+    pendingSocket = null
+    submitting.value = null
+    calibrationIssue.value = message || null
+    ws.close()
+  }
+  const interrupted = () => finish(sent ? '未收到请求回执，请核对艇端状态' : '控制连接失败，校准请求未发送')
+  requestTimer = window.setTimeout(interrupted, 1800)
+  ws.addEventListener('error', interrupted)
+  ws.addEventListener('close', interrupted)
+  ws.addEventListener('message', event => {
+    if (pendingSocket !== ws) return
+    try {
+      const envelope = JSON.parse(String(event.data))
+      if (envelope.type === 'control.state') return
+      const c = parseControl(envelope.data)?.calibration
+      if (!sent && envelope.type === 'control.hello') {
+        if (!c?.enabled || !calibrationOnline.value || document.hidden || !document.hasFocus()
+            || deviceSession.value !== intent.session || c.device_session_id !== intent.session
+            || c.revision !== intent.revision || !(action === 'start' ? c.can_start : c.can_cancel)) {
+          finish('校准条件已变化，未发送请求')
+          return
+        }
+        ws.send(JSON.stringify({ op: 'calibration', action, seq: 1, device_session_id: intent.session,
+          revision: intent.revision, request_id: request, ...(action === 'start' ? { confirmed: true } : {}) }))
+        sent = true
+      } else if (sent && envelope.type === 'calibration.result' && envelope.request_id === request) {
+        if (typeof envelope.error === 'string' && envelope.error) { finish(envelope.error); return }
+        if (!c || c.device_session_id !== intent.session || c.request_id !== request) { interrupted(); return }
+        receipt.value = { previous: intent.revision, status: c }
+        finish()
+      } else interrupted()
+    } catch { interrupted() }
+  })
+}
+watch([deviceSession, () => control.value?.calibration?.revision, canStart, calibrating], ([session, revision], old) => {
+  if (confirmation.value && (!canStart.value || confirmation.value.session !== session ||
+      confirmation.value.revision !== revision)) dismissConfirmation()
+  if (receipt.value && receipt.value.previous !== revision) receipt.value = null
+  if (session !== old[0]) {
+    if (old[0] && old[3])
+      calibrationIssue.value = '连接已变化，上次校准结果未知，请核对艇端状态'
+    else if (session && calibration.value?.fresh) calibrationIssue.value = null
+  } else if (revision !== old[1] && calibration.value?.fresh) calibrationIssue.value = null
+})
+onMounted(() => window.addEventListener('blur', dismissConfirmation))
+onUnmounted(() => {
+  window.removeEventListener('blur', dismissConfirmation)
+  window.clearTimeout(requestTimer)
+  pendingSocket?.close()
+  pendingSocket = null
+})
 const allNotices = ref(false)
 const { active: notices, visible: visibleNotices, dismiss, restore } = useNotices(computed(() => ({
   session: deviceSession.value, coreLive: coreLive.value, error: errorMessage.value, device: deviceStatus.value,
   telemetry: telemetry.value, controlIssue: manual.issue.value, gamepadLost: !gamepadConnected.value,
   recording: control.value?.recording_error ?? null,
+  calibration: calibrationAlert.value,
 })), now)
 watch(() => notices.value.length, count => { if (!count) allNotices.value = false })
 function showNotices() {
@@ -124,6 +255,10 @@ function timeLabel(value: string | null | undefined) {
     <header class="topbar">
       <div class="brand" title="UnderwaterRobotGroundControl"><img src="/Redbird.png?v=2" alt="Redbird" /><div><h1>URGC</h1><span>UnderwaterRobotGroundControl</span></div></div>
       <div class="topbar-status">
+        <div v-if="calibrating" class="calibration-live" data-testid="calibration-live" role="status">
+          <span>{{ calibrationText }}</span>
+          <button v-if="canCancel" data-testid="cancel-anywhere" @click="sendCalibration('cancel')">取消校准</button>
+        </div>
         <span class="status-label" :class="{ 'connected-text': coreLive, 'tone-warn': !coreLive && coreConnection !== 'connecting' }" data-testid="core-status">
           <i></i>{{ coreLabel }}
         </span>
@@ -140,9 +275,20 @@ function timeLabel(value: string | null | undefined) {
           <svg viewBox="0 0 22 20" aria-label="电池"><path d="M1 5H18V15H1ZM21 8V12M5 10H9M7 8V12M12 10H15"/></svg>{{ battery.voltage }}
         </span>
         <ManualControlPanel ref="remote" :controller="manual" :core-live="coreLive" :device-session="deviceSession"
-                            :now="now" :gamepad-connected="gamepadConnected" @reserve="remoteHeight = $event" />
+                            :now="now" :gamepad-connected="gamepadConnected" :calibrating="calibrating" @reserve="remoteHeight = $event" />
       </div>
     </header>
+    <dialog class="calibration-dialog" ref="confirmDialog" data-testid="confirm-dialog"
+            aria-labelledby="calibration-title" @cancel.prevent="dismissConfirmation">
+      <h2 id="calibration-title">开始双轴校准？</h2>
+      <p class="calibration-peer">{{ snapshot?.device_link.peer || '当前设备' }}</p>
+      <p>俯仰轴和横滚轴都会移动。请确认行程内无人、无障碍物。</p>
+      <p>断网或关闭网页不会停止校准。如需中止，请在连接时点击「取消校准」，并核对艇端回报。</p>
+      <div>
+        <button autofocus data-testid="calibration-back" @click="dismissConfirmation">返回</button>
+        <button class="confirm-start" data-testid="confirm-start" :disabled="!canStart || !confirmation" @click="sendCalibration('start')">确认开始</button>
+      </div>
+    </dialog>
     <div class="workspace" :class="{ 'left-pinned': left.pinned, 'left-visible': left.visible }"
          :style="{ '--remote-height': remoteHeight + 'px' }">
       <aside v-show="left.visible" id="task-nav" class="navigation" :data-pinned="left.pinned"
@@ -182,6 +328,9 @@ function timeLabel(value: string | null | undefined) {
         <HomeView v-show="page === 'home'" :telemetry="telemetry" :core-live="coreLive" :device-status="deviceStatus"
                   :gamepad="gamepad" :gamepad-issue="gamepadIssue" :gamepad-slot="selectedGamepadSlot"
                   :mode="mode" :navigation="navigation" :track="track" :active-page="page === 'home'"
+                  :can-start="canStart" :can-cancel="canCancel" :calibrating="calibrating" :calibration-hint="calibrationHint"
+                  :awaiting-result="!!calibration && ['pending','unconfirmed','cancelling','cancel_unconfirmed'].includes(calibration.phase)"
+                  :confirming="!!confirmation" @ask-calibration="askCalibration" @cancel-calibration="sendCalibration('cancel')"
                   @navigate="changeView" @finish-input="remote?.finish()" />
         <GamepadView v-if="page === 'gamepad'" :gamepad="gamepad" :issue="gamepadIssue" :selected-slot="selectedGamepadSlot"
                      @select-slot="selectedGamepadSlot = $event" @control="showRemote(selectedGamepadSlot)" />

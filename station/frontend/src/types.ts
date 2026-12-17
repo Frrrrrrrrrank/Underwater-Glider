@@ -40,6 +40,7 @@ export interface TelemetrySample {
 export interface CapabilityState {
   observe: boolean
   realtime_control: boolean
+  worm_calibration?: boolean
   parameter_write: boolean
   autonomous_mission: boolean
   intermittent_command: boolean

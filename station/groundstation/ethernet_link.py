@@ -17,6 +17,8 @@ from .session_recorder import SessionRecorder, disabled_recording_snapshot
 try:
     from ..raw_telemetry import UGRAW_RENEW_S
     from ..ugcp_protocol import (
+        MSG_WORM_CALIB,
+        pack_worm_calib_payload,
         MSG_STREAM_CONTROL,
         MSG_CONTROL21_STREAM,
         MSG_CONTROL19_LATCHED,
@@ -35,6 +37,8 @@ try:
 except ImportError:
     from raw_telemetry import UGRAW_RENEW_S
     from ugcp_protocol import (
+        MSG_WORM_CALIB,
+        pack_worm_calib_payload,
         MSG_STREAM_CONTROL,
         MSG_CONTROL21_STREAM,
         MSG_CONTROL19_LATCHED,
@@ -61,7 +65,7 @@ class EthernetRealtimeLink:
     """监听板端 TCP 客户端并把有效遥测发布到 StateStore。
 
     本类是 socket 的唯一所有者。遥测分级订阅兼容旧固件；手动控制服务使用
-    同一发送锁、帧序号与连接身份提交直控目标，不提供PID/参数/校准命令。
+    同一发送锁、帧序号与连接身份提交直控目标和一次性双轴校准。不开通 PID 或参数写入。
     """
 
     def __init__(
@@ -343,6 +347,44 @@ class EthernetRealtimeLink:
                     except Exception as exc:
                         event["recording_error"] = str(exc) or type(exc).__name__
                         LOGGER.error("控制记录失败：%s", event["recording_error"])
+        return event
+
+    def send_worm_calibration(self, session_id: str, action: str, request_id: str, *, guard) -> dict:
+        """只写一帧 0x06。等待发送锁期间艇端可能已经完成，必须在锁内再判一次。"""
+        if action not in ("start", "cancel") or not request_id or not callable(guard):
+            raise ValueError("双轴校准请求无效")
+        event = {"type": "calibration.command", "session_id": session_id,
+                 "request_id": request_id, "action": action, "host_iso": utc_now_iso(),
+                 "message_type": MSG_WORM_CALIB, "sequence": None, "success": False,
+                 "send_start_ns": None, "send_end_ns": None, "error": None}
+        with self._send_lock:
+            connection = self._connection
+            if (not session_id or connection is None or self._connection_session != session_id
+                    or self._stop_event.is_set()):
+                event["error"] = "设备连接已变化"
+                return event
+            if not guard():
+                event["error"] = "双轴状态已变化，未发送"
+                return event
+            event["sequence"] = self._sequence.next()
+            payload = pack_worm_calib_payload(action == "start")
+            frame = build_frame(MSG_WORM_CALIB, payload, event["sequence"])
+            try:
+                event["send_start_ns"] = time.monotonic_ns()
+                connection.sendall(frame)
+                event["success"] = True
+                self._store.mark_tx()
+            except OSError as exc:
+                # 不能确定对端已收到几个字节，关闭这次连接，禁止重发。
+                event["error"] = str(exc) or type(exc).__name__
+                self._close_socket(connection)
+            finally:
+                event["send_end_ns"] = time.monotonic_ns()
+                try:
+                    self.record_control(session_id, event)
+                except Exception as exc:
+                    event["recording_error"] = str(exc) or type(exc).__name__
+                    LOGGER.error("双轴校准记录失败：%s", event["recording_error"])
         return event
 
     def _renew_raw_subscription(self, connection: socket.socket, now: Optional[float] = None) -> None:

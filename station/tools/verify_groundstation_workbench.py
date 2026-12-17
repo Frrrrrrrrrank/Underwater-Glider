@@ -323,6 +323,8 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
                             raise AssertionError({'home_panel_clipped': panel_bounds, 'panel': panel,
                                                   'width': width, 'height': height})
                         if action == 'calibration' and width == 1366:
+                            if not await cdp.evaluate("document.querySelector('[data-testid=start-calibration]')?.disabled && document.querySelector('[data-testid=calibration-hint]').innerText.includes('只读')"):
+                                raise AssertionError('默认只读模式错误开放了校准')
                             screenshot = await cdp.call('Page.captureScreenshot', format='png')
                             (output / 'home-homing-test-fixture.png').write_bytes(base64.b64decode(screenshot['data']))
                         if action in ('navigation', 'rdss'):

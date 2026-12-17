@@ -79,6 +79,8 @@ def create_app(
     async def public_state(snapshot):
         snapshot["gamepad"] = input_preview.snapshot()
         snapshot["control"] = await asyncio.to_thread(manual_control.snapshot)
+        if snapshot["control"]["calibration"]["enabled"]:
+            snapshot["state"]["capabilities"]["worm_calibration"] = True
         if manual_control.enabled:
             snapshot["backend"]["mode"] = "manual_control"
             snapshot["state"]["command_capability"] = "manual"
@@ -237,20 +239,27 @@ def create_app(
             await websocket.send_json({"type": "control.hello", "data": await asyncio.to_thread(manual_control.snapshot, owner)})
             while True:
                 error = None
+                calibration = False
                 try:
                     text = await asyncio.wait_for(websocket.receive_text(), timeout=0.2)
                     if len(text) > 8192:
                         await websocket.close(code=1009)
                         return
                     message = json.loads(text)
+                    calibration = isinstance(message, dict) and message.get("op") == "calibration"
                     await asyncio.to_thread(manual_control.handle, owner, message)
                 except asyncio.TimeoutError:
                     pass
                 except (ValueError, ControlError) as exc:
                     error = str(exc) or "控制消息格式错误"
-                    await asyncio.to_thread(manual_control.release, owner, error)
-                await websocket.send_json({"type": "control.state",
-                    "data": await asyncio.to_thread(manual_control.snapshot, owner), "error": error})
+                    if not calibration:
+                        await asyncio.to_thread(manual_control.release, owner, error)
+                result = {"type": "control.state", "error": error,
+                          "data": await asyncio.to_thread(manual_control.snapshot, owner)}
+                if calibration:
+                    # 等待请求期间也会有周期性的 control.state；只有本条与动作一一对应。
+                    result.update(type="calibration.result", request_id=message.get("request_id"))
+                await websocket.send_json(result)
         except WebSocketDisconnect:
             return
         finally:

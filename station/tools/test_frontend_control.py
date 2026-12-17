@@ -83,6 +83,23 @@ for (const packet of [null, [], {value: NaN}, {value: Infinity}, {value: true}, 
 assert.equal(api.parseControl({...fixture, last_command: {...command, error: 3}}), null);
 """)
 
+    def test_calibration_requires_an_explicit_consistent_capability(self):
+        self.run_frontend("""
+const status={enabled:true,device_session_id:'device-test',revision:'b'.repeat(32),request_id:null,
+  phase:'reported',fresh:true,busy:false,can_start:true,can_cancel:false,reason:null};
+const parse = c => api.parseControl({...fixture,calibration:c});
+assert.equal(parse(status).calibration.can_start,true);
+for (const value of [undefined,null, 'active', {}, {...status,can_start:1}, {...status,can_cancel:true},
+  {...status,enabled:false}, {...status,fresh:false}, {...status,busy:true}, {...status,device_session_id:null},
+  {...status,phase:'done'}, {...status,revision:'fake'}, {...status,request_id:1}]) {
+  assert.equal(parse(value).calibration,null);
+  assert.equal(parse(value).phase,fixture.phase);
+}
+const running={...status,busy:true,phase:'running',can_start:false,can_cancel:true,fresh:false};
+assert.equal(parse(running).calibration.can_cancel,true);
+assert.equal(parse({...running,phase:'cancelling'}).calibration,null);
+""")
+
     def test_written_summary_rejects_stale_failure_and_other_session(self):
         self.run_frontend("""
 const sent={control_id:'test',session_id:'device-test',sent_id:'123',age_ms:42,

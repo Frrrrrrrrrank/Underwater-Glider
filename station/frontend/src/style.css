@@ -34,6 +34,19 @@ h1, h2, p, dl, dd, ol, pre { margin: 0; }
 .status-label i { width:6px; height:6px; border-radius:50%; background:currentColor; flex-shrink:0; }
 .status-label svg,.navigation svg,.edge-toggle svg,.rail-toggle svg { width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:1.6; stroke-linecap:round; stroke-linejoin:round; flex-shrink:0; }
 .connected-text { color:var(--violet); animation:connected 3.4s ease-in-out infinite; }
+.calibration-live { display:flex; align-items:center; gap:12px; color:#ffcf93; }
+.calibration-live button { border:1px solid #d89f58; background:#2a1c12; padding:6px 12px; color:#ffe0b5; }
+.calibration-live button:hover { background:#533318; }
+.calibration-dialog { width:min(440px,90vw); margin:auto; padding:24px; background:#111014; color:var(--text); border:1px solid #655a72; }
+.calibration-dialog::backdrop { background:#020104b8; }
+.calibration-dialog h2 { margin:0; font-size:20px; font-weight:600; }
+.calibration-dialog p { margin:14px 0 0; font-size:14px; line-height:1.65; }
+.calibration-dialog .calibration-peer { color:#bcafce; margin-top:4px; font:14px Consolas,monospace; overflow-wrap:anywhere; }
+.calibration-dialog div { margin-top:24px; display:flex; justify-content:flex-end; gap:24px; }
+.calibration-dialog button { padding:8px 20px; border:1px solid #685c70; background:#1d1921; }
+.calibration-dialog .confirm-start { color:#211909; background:#f2c38b; border-color:#f2c38b; font-weight:600; }
+@media(max-width:1200px) { .topbar:has(.calibration-live) .brand div > span { display:none; } }
+@media(max-width:980px) { .calibration-live span { max-width:130px; white-space:normal; font-size:12px; } }
 .voltage.tone-ok { color:#f2eff8 !important; }
 @keyframes connected { 0%,100% { color:#aa8acb } 50% { color:#e4d3ff } }
 @keyframes reveal { from { opacity:.3; transform:translateY(-4px); } }

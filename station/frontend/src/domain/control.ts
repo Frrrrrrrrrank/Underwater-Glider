@@ -7,12 +7,34 @@ export interface SentSummary {
   control_id: string; session_id: string; sent_id: string; age_ms: number
   left_pct: number; right_pct: number; pitch_rpm: number; roll_rpm: number; rudder_deg: number
 }
+export interface CalibrationStatus {
+  enabled: boolean; device_session_id: string | null; revision: string; request_id: string | null
+  phase: 'idle' | 'pending' | 'running' | 'cancelling' | 'unconfirmed' | 'cancel_unconfirmed' | 'reported'
+  fresh: boolean; busy: boolean; can_start: boolean; can_cancel: boolean; reason: string | null
+}
+
+// 老后台或未知字段不能赋予动作权限。其余控制和只读遥测仍然可用。
+function calibrationStatus(raw: unknown): CalibrationStatus | null {
+  if (!raw || typeof raw !== 'object') return null
+  const c = raw as CalibrationStatus
+  const id = (v: unknown) => typeof v === 'string' && /^[0-9a-f]{32}$/.test(v)
+  if (!id(c.revision) || (c.request_id !== null && !id(c.request_id))
+      || (c.device_session_id !== null && typeof c.device_session_id !== 'string')
+      || (c.reason !== null && typeof c.reason !== 'string')
+      || !['idle','pending','running','cancelling','unconfirmed','cancel_unconfirmed','reported'].includes(c.phase)
+      || ![c.enabled,c.fresh,c.busy,c.can_start,c.can_cancel].every(v => typeof v === 'boolean')
+      || ((c.can_start || c.can_cancel) && (!c.enabled || !c.device_session_id))
+      || (c.can_start && (!c.fresh || c.busy || c.reason !== null))
+      || (c.can_cancel && (!c.busy || c.phase === 'cancelling'))) return null
+  return c
+}
 export interface ControlSnapshot {
   enabled: boolean; phase: string; reason: string | null; source: string | null
   slot: number; occupied: boolean; owned: boolean; control_id: string | null
   device_session_id: string | null; lease_remaining_ms: number
   recording_error?: string | null
   sent_summary?: SentSummary | null
+  calibration?: CalibrationStatus | null
   last_command: { success: boolean; error: string | null; packet: Record<string, number>; host_iso?: string } | null
 }
 export const neutralInput = (): ManualInput => ({ left_x: 0, forward: 0, left_trigger: 0, right_trigger: 0,
@@ -34,6 +56,7 @@ export function parseControl(value: unknown): ControlSnapshot | null {
       || (command.error !== null && typeof command.error !== 'string')) return null
   }
   // 旧后台没有摘要。可选只读字段异常时丢弃该字段，不能借此推断已发送。
+  const state = { ...value as ControlSnapshot, calibration: calibrationStatus(item.calibration) }
   const sent = item.sent_summary as Partial<SentSummary> | null | undefined
   if (sent != null && (typeof sent !== 'object' || typeof sent.sent_id !== 'string' || !sent.sent_id
       || typeof sent.control_id !== 'string' || typeof sent.session_id !== 'string'
@@ -41,9 +64,9 @@ export function parseControl(value: unknown): ControlSnapshot | null {
       || ![sent.left_pct, sent.right_pct].every(n => Number.isInteger(n) && Math.abs(n!) <= 100)
       || !Number.isInteger(sent.pitch_rpm) || !Number.isInteger(sent.roll_rpm)
       || !Number.isFinite(sent.rudder_deg) || Math.abs(sent.rudder_deg!) > 45)) {
-    return { ...value as ControlSnapshot, sent_summary: null }
+    return { ...state, sent_summary: null }
   }
-  return value as ControlSnapshot
+  return state
 }
 
 // 同一控制包再次出现在快照里也不能让年龄归零。只在本机拥有本次接管时读出。

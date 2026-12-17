@@ -44,10 +44,12 @@ export function useManualControl(coreLive: Ref<boolean>, deviceSession: Ref<stri
     current?.close()
     local.value = null
     sentAt.value = null
-    issue.value = reason?.replaceAll('核心', '后台') ?? null
+    // 共享的输入状态机对两种来源都可能给出“手柄输入样本过期”，按本次实际来源解释。
+    if (source.value === 'browser' && reason === '手柄输入样本过期') reason = '网页点动输入超时，已退出接管'
+    issue.value = reason?.replaceAll('核心', '后台').replace('执行 calibstop', '点击「取消校准」') ?? null
   }
   function acquire() {
-    if (!coreLive.value || !deviceSession.value || !advertised.value?.enabled || connecting.value || owned.value) return
+    if (!coreLive.value || !deviceSession.value || !advertised.value?.enabled || advertised.value.calibration?.busy || connecting.value || owned.value) return
     release()
     issue.value = null
     local.value = null

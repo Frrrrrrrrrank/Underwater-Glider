@@ -91,15 +91,22 @@ class StateStore:
         with self._condition:
             return self._generation, self._public_snapshot_locked()
 
-    def control_observation(self) -> tuple:
-        """控制服务一次读取连接身份和两类反馈，保留原接收时刻及各主题代数。"""
+    def control_observation(self, *, calibration: bool = False) -> tuple:
+        """原子读取连接及两类反馈。校准只用本连接收到的行，老化后撤掉可用时间戳。"""
         with self._condition:
             states = []
+            now = self._clock() if calibration else None
             for topic in ("ugctl", "ugwrm"):
                 sample = self._telemetry.get(topic)
+                if calibration and sample and (sample.session_id != self._device_link.session_id
+                                               or sample.source != "ethernet_tcp"):
+                    sample = None
+                stamp = sample.received_monotonic_s if sample else None
+                if calibration and sample and not 0 <= now - stamp <= min(500, sample.stale_after_ms) / 1000:
+                    stamp = None
                 states.append((self._topic_generations.get(topic, 0),
                                deepcopy(dict(sample.data)) if sample else None,
-                               sample.received_monotonic_s if sample else None))
+                               stamp))
             return self._device_link.to_public_dict(), states[0], states[1]
 
     def wait_for_change(self, after_generation: int, timeout_s: float) -> WaitResult:

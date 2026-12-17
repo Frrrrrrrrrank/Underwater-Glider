@@ -34,6 +34,7 @@ class MemoryLink:
         self.lock = threading.Lock()
         self.commands = []
         self.events = []
+        self.calibrations = []
 
     def start(self):
         pass
@@ -63,6 +64,13 @@ class MemoryLink:
     def rows(self):
         with self.lock:
             return deepcopy(self.commands)
+
+    def send_worm_calibration(self, session_id, action, request_id, *, guard):
+        if session_id != SESSION or not guard():
+            return {'success': False, 'error': '夹具拒绝发送'}
+        with self.lock:
+            self.calibrations.append((action, request_id))
+        return {'success': True, 'session_id': session_id, 'action': action, 'request_id': request_id}
 
 
 class SyntheticGamepad:
@@ -97,7 +105,7 @@ async def wait_for(predicate, label, timeout=5):
     raise AssertionError(label)
 
 
-async def verify(cdp_url, url, output, service, link, gamepad_values):
+async def verify(cdp_url, url, output, service, link, gamepad_values, server):
     async with websockets.connect(cdp_url, max_size=20 * 1024 * 1024) as connection:
         cdp = DevTools(connection)
         await cdp.call("Page.enable")
@@ -226,6 +234,9 @@ async def verify(cdp_url, url, output, service, link, gamepad_values):
         await mouse_up()
         results.append({"browser_pause_lease_expired": True})
 
+        # 后台先释放，冻结过的页面另需一拍处理控制回报并恢复选择框。
+        await wait_for(lambda: cdp.evaluate("!!document.querySelector('.control-options select')"),
+                       "页面恢复后未回到未接管状态")
         # 手柄输入仍来自核心托管的采样器；这里只替换采样设备。
         await cdp.evaluate("(() => {const e=document.querySelector('.control-options select'); e.value='gamepad'; e.dispatchEvent(new Event('change',{bubbles:true}));})()")
         await wait_for(lambda: cdp.evaluate("!document.querySelector('[data-testid=control-acquire]').disabled"), "手柄接管未就绪")
@@ -239,6 +250,8 @@ async def verify(cdp_url, url, output, service, link, gamepad_values):
         start = len(link.rows())
         await cdp.evaluate("document.querySelector('[data-home-tab=calibration]').click()")
         await asyncio.sleep(.3)
+        if not await cdp.evaluate("document.querySelector('[data-testid=start-calibration]')?.disabled && document.querySelector('[data-testid=calibration-hint]')?.textContent.includes('退出遥控')"):
+            raise AssertionError('手柄接管期间校准入口未锁定')
         shot = await cdp.call("Page.captureScreenshot", format="png")
         (output / "active-gamepad-1280.png").write_bytes(base64.b64decode(shot["data"]))
 
@@ -315,10 +328,75 @@ async def verify(cdp_url, url, output, service, link, gamepad_values):
                     raise AssertionError('未说明失焦退出原因')
                 await wait_for(lambda: cdp.evaluate("!document.querySelector('.notice-bar')"), '普通退出提醒未消失', timeout=6)
         results.append({'gamepad_exit_x_blur_hidden_exited': True, 'brief_notice_expires': True})
+        # 单次用户意图只允许一个动作。夹具通过独立的设备反馈推进，不用发送结果伪造成功。
+        async def press(test):
+            await cdp.evaluate("document.querySelector('[data-testid=" + test + "]').click()")
+
+        async def check(expression, label):
+            try:
+                await wait_for(lambda: cdp.evaluate(expression), label)
+            except AssertionError:
+                raise AssertionError({label: await cdp.evaluate('document.body.innerText'),
+                                     'requests': link.calibrations, 'status': service.snapshot()['calibration']})
+
+        async def capture(name):
+            await asyncio.sleep(.25)
+            shot = await cdp.call('Page.captureScreenshot', format='png')
+            (output / (name + '-1280.png')).write_bytes(base64.b64decode(shot['data']))
+
+        await cdp.evaluate("document.querySelector('[data-home-tab=calibration]').click()")
+        await check("document.querySelector('[data-testid=start-calibration]')?.disabled === false", '校准未就绪')
+        await press('start-calibration')
+        await check("document.querySelector('dialog').open && document.activeElement.dataset.testid==='calibration-back'", '确认框没有默认聚焦返回')
+        await capture('calibration-confirm')
+        await press('calibration-back')
+        await asyncio.sleep(.15)
+        if link.calibrations or await cdp.evaluate("document.querySelector('dialog').open"):
+            raise AssertionError('确认前发送了校准动作或返回未关闭弹窗')
+        await press('start-calibration')
+        gamepad_values['pid'] = True
+        await check("!document.querySelector('dialog').open && document.querySelector('[data-testid=start-calibration]').disabled", 'PID 接管后旧对话框仍能提交')
+        gamepad_values['pid'] = False
+        await check("document.querySelector('[data-testid=start-calibration]')?.disabled === false", 'PID 解除后未恢复入口')
+        await press('start-calibration')
+        await cdp.evaluate("(() => {const b=document.querySelector('[data-testid=confirm-start]'); b.click(); b.click();})()")
+        await check("document.querySelector('[data-testid=calibration-live]')?.innerText.includes('已请求')", '没有等待艇端反馈')
+        if len(link.calibrations) != 1 or link.calibrations[0][0] != 'start' or service.snapshot()['occupied']:
+            raise AssertionError(('重复开始或取得了接管权', link.calibrations))
+        await check("document.querySelector('[data-testid=calibration-hint]')?.innerText.includes('未确认')", '沿用旧终态被当成校准成功')
+        if await cdp.evaluate("!!document.querySelector('[data-testid=cancel-anywhere]')"):
+            raise AssertionError('未观测到运行且仍在上次终态，错误保留了取消')
+        await press('start-calibration')
+        await press('confirm-start')
+        await wait_for(lambda: len(link.calibrations) == 2, '新请求没有写出')
+        gamepad_values['wrm'] = dict(calib_state=1, home_state=1, roll_home_state=1, roll_valid=0)
+        await check("document.querySelector('[data-testid=calibration-live]')?.innerText.includes('双轴校准中')", '未显示校准中')
+        await capture('calibration-running')
+        await cdp.evaluate("document.querySelector('[data-home-tab=manual]').click()")
+        await check("document.querySelector('[data-testid=control-acquire]')?.disabled", '校准中仍可以手动接管')
+        await cdp.evaluate("document.querySelector('.close-remote').click()")
+        await cdp.evaluate("[...document.querySelectorAll('.navigation nav button')].find(b=>b.textContent.trim()==='遥测诊断').click()")
+        gamepad_values['pause_wrm'] = True
+        await check("document.querySelector('[data-testid=calibration-live]')?.innerText.includes('状态未知') && !!document.querySelector('[data-testid=cancel-anywhere]')", '停流后校准状态或取消入口错误')
+        await press('cancel-anywhere')
+        await wait_for(lambda: len(link.calibrations) == 3, '跨页取消没有写出')
+        await asyncio.sleep(.3)
+        if [r[0] for r in link.calibrations] != ['start','start','cancel'] or service.snapshot()['calibration']['phase'] != 'cancelling':
+            raise AssertionError('取消写出被当成停止或次数不正确')
+        gamepad_values.update(wrm=dict(calib_state=4, calib_fail=3, calib_hold=1, roll_valid=0), pause_wrm=False)
+        await cdp.evaluate("[...document.querySelectorAll('.navigation nav button')].find(b=>b.textContent.trim()==='主页').click()")
+        await check("!document.querySelector('[data-testid=calibration-live]') && document.querySelector('[data-testid=home-calibration-panel]').innerText.includes('横滚参考失效') && document.querySelector('[data-testid=start-calibration]')?.disabled", '晚到取消与保持处理错误')
+        await capture('calibration-cancelled')
+        results.append({'confirmation_and_pid_recheck': True, 'unchanged_report_not_ack': True,
+                        'stale_cancel_from_diagnostic': True, 'late_cancel_hold': True})
+        # 先由服务器关闭各控制和状态连接，再关闭测试浏览器，避免强行中断 TCP。
+        server.should_exit = True
+        await check("document.querySelector('[data-testid=workbench]').dataset.coreLive === 'false'", '后台退出后仍显示在线')
         print(json.dumps(results, ensure_ascii=False, indent=2))
-        await cdp.call('Page.navigate', url='about:blank')
-        await asyncio.sleep(.35)
-        await cdp.call("Browser.close")
+        try:
+            await cdp.call("Browser.close")
+        except websockets.exceptions.ConnectionClosed:
+            pass
 
 
 def main():
@@ -338,9 +416,12 @@ def main():
         while not stopped.wait(.04):
             sequence += 1
             common = {"seq": sequence, "t_ms": sequence * 40}
-            store.publish_telemetry("ugctl", {**common, "schema": 2, "mode": 0, "armed": 0}, session_id=SESSION)
-            store.publish_telemetry("ugwrm", {**common, "schema": 3, "calib_state": 2, "calib_hold": 0,
-                                              "home_state": 3, "data_fresh": 1}, session_id=SESSION)
+            store.publish_telemetry("ugctl", {**common, "schema": 2, "mode": int(values.get('pid', False)), "armed": 0}, session_id=SESSION)
+            if not values.get('pause_wrm'):
+                store.publish_telemetry("ugwrm", {**common, "schema": 3, "calib_state": 2, "calib_hold": 0,
+                    "calib_fail": 0, "home_state": 3, "home_fail": 0, "data_fresh": 1, "roll_home_state": 6,
+                    "roll_home_fail": 0, "roll_valid": 1, "roll_percent": 50, "stroke_percent": .27,
+                    "ref_kind": 2, "span_valid": 1, **values.get('wrm', {})}, session_id=SESSION)
             store.publish_telemetry("ugekf", {**common, "fl": 2, "status": 4, "roll_deg": 0,
                                               "pitch_deg": 0, "yaw_deg": 0}, session_id=SESSION)
 
@@ -381,7 +462,7 @@ def main():
             if not cdp_url:
                 raise RuntimeError("Edge 调试页未启动")
             asyncio.run(verify(cdp_url, "http://127.0.0.1:%d" % port, args.output,
-                               app.state.manual_control, link, values))
+                               app.state.manual_control, link, values, server))
         except Exception:
             print(json.dumps({"control_state": app.state.manual_control.snapshot(),
                               "recent_events": link.events[-8:], "recent_packets": link.rows()[-6:]},
