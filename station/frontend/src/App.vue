@@ -84,8 +84,11 @@ const calibrationText = computed(() => {
 })
 const calibrationHint = computed(() => {
   if (calibrationIssue.value) return calibrationIssue.value
-  if (calibration.value?.phase === 'running' && calibration.value.fresh && coreLive.value && telemetry.value.ugwrm?.fresh)
+  if (calibration.value?.phase === 'running' && calibration.value.fresh && coreLive.value && telemetry.value.ugwrm?.fresh) {
+    if (!control.value?.enabled)
+      return '只读模式无法取消。断网不会停止两轴。退出后台，用 URGC-Control.cmd 重启。重连后确认仍在校准再取消。'
     return '两轴正在校准，断网不会停止动作。'
+  }
   if (calibrationText.value) return calibrationText.value
   if (!control.value?.enabled) return '只读模式。校准请用 URGC-Control.cmd 启动后台。'
   if (!calibrationOnline.value) return '当前后台不支持双轴校准'
@@ -102,7 +105,7 @@ const calibrationAlert = computed(() => {
     const row = telemetry.value.ugwrm.data
     if (row.calib_state === 3) return '双轴校准失败，请查看双轴页的故障原因'
     if (row.calib_state === 4 && row.roll_valid === 0 && row.roll_home_state === 6 && row.home_state === 3)
-      return '校准已取消，横滚参考失效，请重新校准'
+      return '校准已取消，横滚参考失效'
   }
   return null
 })
@@ -147,7 +150,8 @@ function sendCalibration(action: 'start' | 'cancel') {
       if (envelope.type === 'control.state') return
       const c = parseControl(envelope.data)?.calibration
       if (!sent && envelope.type === 'control.hello') {
-        if (!c?.enabled || !calibrationOnline.value || document.hidden || !document.hasFocus()
+        // 开始前必须仍在本页。操作者已点下的取消不因切窗而撤销，仍须匹配设备、版本和取消资格。
+        if (!c?.enabled || !calibrationOnline.value || (action === 'start' && (document.hidden || !document.hasFocus()))
             || deviceSession.value !== intent.session || c.device_session_id !== intent.session
             || c.revision !== intent.revision || !(action === 'start' ? c.can_start : c.can_cancel)) {
           finish('校准条件已变化，未发送请求')

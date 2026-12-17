@@ -170,7 +170,9 @@ const metrics = [
             </div>
             <p v-if="calibrationHint" data-testid="calibration-hint" class="calibration-hint"
                :class="{ 'tone-warn': calibrating }">{{ calibrationHint }}</p>
-            <p v-if="referenceLost" class="calibration-hint tone-warn">已取消，横滚参考失效。请重新校准。</p>
+            <p v-if="referenceLost" class="calibration-hint tone-warn">
+              已取消，横滚参考失效。{{ telemetry.ugwrm.data.calib_hold === 1 ? '解除保持并退出接管后再校准。' : '请重新校准。' }}
+            </p>
             <dl class="home-details calibration-details">
               <div><dt>{{ awaitingResult ? '最近回报' : '艇端状态' }}</dt><dd data-testid="calibration-report"><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="calib_state" /></dd></div>
               <div v-if="telemetry.ugwrm?.data.calib_fail && telemetry.ugwrm.data.calib_fail !== 3"><dt>结束原因</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="calib_fail" /></dd></div>

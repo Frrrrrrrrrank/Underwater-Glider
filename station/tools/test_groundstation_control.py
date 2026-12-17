@@ -481,7 +481,7 @@ class CalibrationTests(unittest.TestCase):
     def test_running_and_stale_cancel_single_write_then_terminal(self):
         self.link._send_stream_mask(self.socket, 13)
         self.send()
-        status = self.publish(calib_state=1, home_state=1, roll_home_state=1, roll_valid=0)
+        status = self.publish(calib_state=1, calib_hold=1, home_state=1, roll_home_state=1, roll_valid=0)
         self.assertEqual(status['phase'], 'running')
         self.clock.now += .7
         self.assertFalse(self.state()['fresh'])
@@ -514,6 +514,39 @@ class CalibrationTests(unittest.TestCase):
             self.fixture.acquire()
         self.assertEqual(len(self.socket.frames), 2)
 
+    def test_cancel_before_first_running_report_invalidates_old_reference(self):
+        # 5 Hz 回报可能只看见取消后的总状态。两分轴仍为完成不能盖掉取消。
+        self.assertTrue(self.send()['can_cancel'])
+        self.assertEqual(self.send('cancel', 2)['phase'], 'cancelling')
+        status = self.publish(calib_state=4, calib_fail=3, calib_hold=1, roll_valid=0,
+                              home_state=3, roll_home_state=6)
+        self.assertEqual(status['phase'], 'reported')
+        self.assertFalse(status['busy'])
+        self.assertFalse(status['can_cancel'])
+        self.assertFalse(status['can_start'])
+        self.assertEqual(status['request_id'], '%032x' % 2)
+        self.assertEqual([frame[2] for frame in self.socket.frames], [b'\x01', b'\x00'])
+
+    def test_explicit_cancel_retry_only_after_new_running_report(self):
+        running = dict(calib_state=1, calib_hold=1, home_state=1, roll_home_state=1, roll_valid=0)
+        self.send()
+        self.publish(**running)
+        self.send('cancel', 2)
+        self.clock.now += 1.1
+        self.service.tick()
+        self.assertEqual(self.state()['phase'], 'cancel_unconfirmed')
+        self.assertFalse(self.state()['can_cancel'])
+        with self.assertRaises(ControlError):
+            self.send('cancel', 3)
+        fresh = self.publish(**running)
+        self.assertTrue(fresh['busy'])
+        self.assertTrue(fresh['can_cancel'])
+        self.assertEqual(len(self.socket.frames), 2)
+        self.assertEqual(self.send('cancel', 4)['phase'], 'cancelling')
+        with self.assertRaises(ControlError):
+            self.send('cancel', 4)
+        self.assertEqual([frame[2] for frame in self.socket.frames], [b'\x01', b'\x00', b'\x00'])
+
     def test_quick_failure_requires_neutral_reacquire_for_hold(self):
         self.send()
         failure = dict(calib_state=3, calib_fail=1, home_state=4, home_fail=1, calib_hold=1, roll_valid=0)
@@ -535,7 +568,7 @@ class CalibrationTests(unittest.TestCase):
 
     def test_finish_between_click_and_send_suppresses_late_cancel(self):
         self.send()
-        self.publish(calib_state=1, home_state=2, roll_home_state=2, roll_valid=0)
+        self.publish(calib_state=1, calib_hold=1, home_state=2, roll_home_state=2, roll_valid=0)
         sender = self.link.send_worm_calibration
         def late(*args, **kw):
             # 等待发送锁时刚好完成。只推送数据，不提前触发服务的观察函数。

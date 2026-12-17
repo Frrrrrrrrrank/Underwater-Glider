@@ -381,6 +381,19 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
             shot = await cdp.call('Page.captureScreenshot', format='png')
             (output / (name + '-1280.png')).write_bytes(base64.b64decode(shot['data']))
 
+        async def click_then_switch(test):
+            # 在同一个浏览器任务中完成点击和切出。控制握手的响应一定在失焦后才处理。
+            await cdp.evaluate("""(() => {
+                document.querySelector('[data-testid=""" + test + """]').click();
+                Object.defineProperty(document,'hasFocus',{configurable:true,value:()=>false});
+                Object.defineProperty(document,'hidden',{configurable:true,value:true});
+                window.dispatchEvent(new Event('blur'));
+                document.dispatchEvent(new Event('visibilitychange'));
+            })()""")
+
+        async def return_to_page():
+            await cdp.evaluate("delete document.hidden; delete document.hasFocus; document.dispatchEvent(new Event('visibilitychange'))")
+
         await cdp.evaluate("document.querySelector('[data-home-tab=calibration]').click()")
         await check("document.querySelector('[data-testid=start-calibration]')?.disabled === false", '校准未就绪')
         await press('start-calibration')
@@ -396,6 +409,12 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
         gamepad_values['pid'] = False
         await check("document.querySelector('[data-testid=start-calibration]')?.disabled === false", 'PID 解除后未恢复入口')
         await press('start-calibration')
+        await click_then_switch('confirm-start')
+        await check("document.querySelector('[data-testid=calibration-hint]')?.innerText.includes('未发送请求')", '开始握手期间失焦仍发送')
+        await return_to_page()
+        if link.calibrations:
+            raise AssertionError('失焦导致的取消确认不应写出开始包')
+        await press('start-calibration')
         await cdp.evaluate("(() => {const b=document.querySelector('[data-testid=confirm-start]'); b.click(); b.click();})()")
         await check("document.querySelector('[data-testid=calibration-live]')?.innerText.includes('已请求')", '没有等待艇端反馈')
         if len(link.calibrations) != 1 or link.calibrations[0][0] != 'start' or service.snapshot()['occupied']:
@@ -406,7 +425,8 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
         await press('start-calibration')
         await press('confirm-start')
         await wait_for(lambda: len(link.calibrations) == 2, '新请求没有写出')
-        gamepad_values['wrm'] = dict(calib_state=1, home_state=1, roll_home_state=1, roll_valid=0)
+        running_wrm = dict(calib_state=1, calib_hold=1, home_state=1, roll_home_state=1, roll_valid=0)
+        gamepad_values['wrm'] = running_wrm
         await check("document.querySelector('[data-testid=calibration-live]')?.innerText.includes('双轴校准中')", '未显示校准中')
         await capture('calibration-running')
         await cdp.evaluate("document.querySelector('[data-home-tab=manual]').click()")
@@ -415,19 +435,39 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
         await cdp.evaluate("[...document.querySelectorAll('.navigation nav button')].find(b=>b.textContent.trim()==='遥测诊断').click()")
         gamepad_values['pause_wrm'] = True
         await check("document.querySelector('[data-testid=calibration-live]')?.innerText.includes('状态未知') && !!document.querySelector('[data-testid=cancel-anywhere]')", '停流后校准状态或取消入口错误')
-        await press('cancel-anywhere')
+        await click_then_switch('cancel-anywhere')
         await wait_for(lambda: len(link.calibrations) == 3, '跨页取消没有写出')
+        await return_to_page()
         await asyncio.sleep(.3)
         if [r[0] for r in link.calibrations] != ['start','start','cancel'] or service.snapshot()['calibration']['phase'] != 'cancelling':
             raise AssertionError('取消写出被当成停止或次数不正确')
         gamepad_values.update(wrm=dict(calib_state=4, calib_fail=3, calib_hold=1, roll_valid=0), pause_wrm=False)
         await cdp.evaluate("[...document.querySelectorAll('.navigation nav button')].find(b=>b.textContent.trim()==='主页').click()")
-        await check("!document.querySelector('[data-testid=calibration-live]') && document.querySelector('[data-testid=home-calibration-panel]').innerText.includes('横滚参考失效') && document.querySelector('[data-testid=start-calibration]')?.disabled", '晚到取消与保持处理错误')
+        await check("""!document.querySelector('[data-testid=calibration-live]')
+            && document.querySelector('[data-testid=home-calibration-panel]').innerText.includes('横滚参考失效。解除保持并退出接管后再校准')
+            && document.querySelector('[data-testid=start-calibration]')?.disabled""", '晚到取消与保持处理错误')
         await capture('calibration-cancelled')
         results.append({'confirmation_and_pid_recheck': True, 'unchanged_report_not_ack': True,
+                        'focus_loss_blocks_start_but_keeps_explicit_cancel': True,
                         'stale_cancel_from_diagnostic': True, 'late_cancel_hold': True})
         gamepad_values['wrm'] = {}
         await check("document.querySelector('[data-testid=start-calibration]')?.disabled===false", '解除校准保持后未就绪')
+        await press('start-calibration')
+        await press('confirm-start')
+        await wait_for(lambda: len(link.calibrations) == 4, '自然完成用例未写出开始')
+        gamepad_values['wrm'] = running_wrm
+        await check("document.querySelector('[data-testid=calibration-live]')?.innerText.includes('双轴校准中')", '运行中保持位为 1 时状态错误')
+        gamepad_values['wrm'] = dict(calib_hold=1)
+        await check("""!document.querySelector('[data-testid=calibration-live],[data-testid=cancel-anywhere],[data-testid=cancel-calibration]')
+            && document.querySelector('[data-testid=calibration-report]')?.innerText.includes('完成')
+            && document.querySelector('[data-testid=calibration-hint]')?.innerText.includes('回中后重新接管')
+            && document.querySelector('[data-testid=start-calibration]')?.disabled""", '自然完成后未保留保持或误开放操作')
+        await capture('calibration-complete')
+        if [r[0] for r in link.calibrations] != ['start','start','cancel','start'] or service.snapshot()['occupied']:
+            raise AssertionError('自然完成后出现额外命令或自动接管')
+        results.append({'natural_completion_with_hold': True})
+        gamepad_values['wrm'] = {}
+        await check("document.querySelector('[data-testid=start-calibration]')?.disabled===false", '保持解除后未恢复校准入口')
         for end in ('reload','offline'):
             await cdp.evaluate("document.querySelector('[data-home-tab=manual]').click()")
             await check("!!document.querySelector('.control-options select')", '未打开输入选择框')

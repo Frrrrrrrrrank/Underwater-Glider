@@ -50,7 +50,13 @@ export function useManualControl(coreLive: Ref<boolean>, deviceSession: Ref<stri
     if (source.value === 'browser' && reason === '手柄输入样本过期') reason = '网页点动输入超时，已退出接管'
     if (reason) issueId.value++
     issueSlot.value = reason && source.value === 'gamepad' ? slot.value : null
-    issue.value = reason?.replaceAll('核心', '后台').replace('执行 calibstop', '点击「取消校准」') ?? null
+    // 旧协议只有俯仰回零状态，页面上没有双轴取消入口。
+    issue.value = reason?.replaceAll('核心', '后台')
+      .replace('蜗杆正在回零；请先执行 calibstop，观察结束后重新进入',
+        '俯仰轴正在回零。当前协议不支持网页取消，请核对设备状态后再接管。')
+      .replace('双轴正在校准；请先执行 calibstop，观察结束后重新进入', advertised.value?.calibration?.can_cancel
+        ? '双轴正在校准。需要中止时点击「取消校准」，待艇端确认结束后再接管。'
+        : '双轴正在校准。请在「双轴」查看状态，确认结束后再接管。') ?? null
   }
   function acquire() {
     if (!coreLive.value || !deviceSession.value || !advertised.value?.enabled || advertised.value.calibration?.busy || connecting.value || owned.value) return

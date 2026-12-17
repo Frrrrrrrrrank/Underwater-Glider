@@ -505,6 +505,25 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
             raise AssertionError('超行程的原始位置未保留或未警示')
         screenshot = await cdp.call('Page.captureScreenshot', format='png')
         (output / 'travel-warning-1280-test-fixture.png').write_bytes(base64.b64decode(screenshot['data']))
+        await cdp.evaluate("document.querySelector('[data-home-tab=calibration]').click()")
+        if not await cdp.evaluate("""(() => {
+            const warnings=[...document.querySelectorAll('[data-testid=home-calibration-panel] .tone-warn')];
+            return ['-52.96','103.00'].every(value=>warnings.some(e=>e.textContent.includes(value)));
+        })()"""):
+            raise AssertionError('双轴侧栏未对两轴越界的原值同时标色')
+        fixture_mode['monitor_case'] = 'readonly_running'
+        await asyncio.sleep(.45)
+        if not await cdp.evaluate("""(() => {
+            const hint=document.querySelector('[data-testid=calibration-hint]')?.innerText || '';
+            return hint.includes('只读模式无法取消') && hint.includes('断网不会停止') && hint.includes('URGC-Control.cmd')
+              && !document.querySelector('[data-testid=cancel-anywhere],[data-testid=cancel-calibration]')
+              && document.querySelector('[data-testid=calibration-live]')?.innerText.includes('校准中');
+        })()"""):
+            raise AssertionError('正在校准时只读模式缺少停止说明，或错误授予取消权限')
+        screenshot = await cdp.call('Page.captureScreenshot', format='png')
+        (output / 'calibration-readonly-running-1280.png').write_bytes(base64.b64decode(screenshot['data']))
+        results.append({'readonly_running_guidance': True, 'both_axis_warnings_in_side_panel': True})
+        await cdp.evaluate("document.querySelector('[data-home-tab=overview]').click()")
         for mode, expected in (('low_battery', '电池低压预警'), ('critical_battery', '电池严重低压'), ('battery_invalid', '电池采样无效')):
             fixture_mode['monitor_case'] = mode
             await asyncio.sleep(4.4 if mode == 'low_battery' else .4)
@@ -788,6 +807,9 @@ def main():
                 ekf.update(gps_origin_id=4, pN=21*t, pE=10*math.sin(2*math.pi*t)*math.sin(math.pi*t)+8*t)
             elif monitor_case == 'travel_outside':
                 wrm.update(roll_percent=-52.96, stroke_percent=103)
+            elif monitor_case == 'readonly_running':
+                ctl.update(mode=0, armed=0, output_valid=0)
+                wrm.update(calib_state=1, calib_hold=1, home_state=1, roll_home_state=1, roll_valid=0)
             elif monitor_case == 'low_battery':
                 bat.update(state=2, filtered_mv=21900)
             elif monitor_case == 'critical_battery':

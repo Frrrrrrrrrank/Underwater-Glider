@@ -197,6 +197,16 @@ assert.equal(controller.sentAt.value,original,'同一包重复推送不得重置
 controller.setInput({forward:1}); assert.equal(FakeSocket.current.sent.at(-1).input.forward,1);
 controller.stopInput(); assert.equal(FakeSocket.current.sent.at(-1).input.forward,0);
 controller.release(); assert.equal(controller.active.value,false); assert.equal(FakeSocket.current.sent.at(-1).op,'release');
+controller.release('蜗杆正在回零；请先执行 calibstop，观察结束后重新进入');
+assert.match(controller.issue.value,/不支持网页取消/);
+assert.doesNotMatch(controller.issue.value,/点击|calibstop/);
+state.calibration={can_cancel:true};
+controller.release('双轴正在校准；请先执行 calibstop，观察结束后重新进入；停止\/释放发送失败');
+assert.match(controller.issue.value,/点击「取消校准」/);
+assert.match(controller.issue.value,/释放发送失败/);
+state.calibration={can_cancel:false};
+controller.release('双轴正在校准；请先执行 calibstop，观察结束后重新进入');
+assert.doesNotMatch(controller.issue.value,/点击|calibstop/);
 app.unmount();
 """
         result = subprocess.run(
