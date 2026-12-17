@@ -117,6 +117,37 @@ for(const change of [{phase:'PREPARING'},{source:'browser',owned:false},{device_
 }
 """)
 
+    def test_axis_notice_persists_until_recovery_and_each_direction_is_distinct(self):
+        script = """
+(async () => {
+ const data = {stroke_percent:103,roll_percent:-5,ref_kind:2,span_valid:1,data_fresh:1,roll_valid:1};
+ const input = vue.ref({session:'s1',coreLive:true,device:'connected',telemetry:{ugwrm:{fresh:true,data}}});
+ const now = vue.ref(0);
+ const notices = api.useNotices(input, now);
+ const change = async patch => {Object.assign(input.value.telemetry.ugwrm.data,patch);await vue.nextTick()};
+ const shown = () => notices.visible.value.map(n=>n.text);
+ now.value+=5000;
+ assert.deepEqual(shown(), ['横滚轴低于标定下限 5.00%']);
+ notices.dismiss(notices.visible.value[0].key);
+ await change({roll_percent:-52.96, stroke_percent:105});
+ assert.deepEqual(shown(), ['俯仰轴高于标定上限 5.00%']);
+ assert.equal(notices.active.value.length, 2);
+ await change({stroke_percent:104.99});
+ assert.deepEqual(shown(), []);
+ await change({roll_percent:105});
+ assert.deepEqual(shown(), ['横滚轴高于标定上限 5.00%']);
+ notices.dismiss(notices.visible.value[0].key);
+ await change({roll_percent:100});
+ assert.equal(notices.active.value.length, 0);
+ await change({roll_percent:109.25});
+ assert.deepEqual(shown(), ['横滚轴高于标定上限 9.25%']);
+ input.value.telemetry.ugwrm.fresh=false;
+ await vue.nextTick();
+ assert.ok(shown().every(text => !text.includes('标定')));
+})().catch(e=>{console.error(e);process.exitCode=1;});
+"""
+        self.run_notice_checks(script)
+
     def test_exit_notice_uses_event_identity_and_survives_brief_input_loss(self):
         script = r"""
 (async () => {
@@ -150,6 +181,9 @@ for(const change of [{phase:'PREPARING'},{source:'browser',owned:false},{device_
  assert.equal(notices.visible.value.length,1);
 })().catch(e=>{console.error(e);process.exitCode=1;});
 """
+        self.run_notice_checks(script)
+
+    def run_notice_checks(self, script):
         result = subprocess.run(
             [self.node, "-e", COMPOSABLE_RUNNER, str(self.esbuild),
              str(FRONTEND_DIR / "src" / "composables" / "useNotices.ts")],
@@ -198,15 +232,16 @@ controller.setInput({forward:1}); assert.equal(FakeSocket.current.sent.at(-1).in
 controller.stopInput(); assert.equal(FakeSocket.current.sent.at(-1).input.forward,0);
 controller.release(); assert.equal(controller.active.value,false); assert.equal(FakeSocket.current.sent.at(-1).op,'release');
 controller.release('蜗杆正在回零；请先执行 calibstop，观察结束后重新进入');
-assert.match(controller.issue.value,/不支持网页取消/);
+assert.match(controller.issue.value,/网页无法取消/);
+assert.doesNotMatch(controller.issue.value,/。/);
 assert.doesNotMatch(controller.issue.value,/点击|calibstop/);
 state.calibration={can_cancel:true};
 controller.release('双轴正在校准；请先执行 calibstop，观察结束后重新进入；停止\/释放发送失败');
-assert.match(controller.issue.value,/点击「取消校准」/);
+assert.match(controller.issue.value,/可在「双轴」取消/);
 assert.match(controller.issue.value,/释放发送失败/);
 state.calibration={can_cancel:false};
 controller.release('双轴正在校准；请先执行 calibstop，观察结束后重新进入');
-assert.doesNotMatch(controller.issue.value,/点击|calibstop/);
+assert.doesNotMatch(controller.issue.value,/点击|calibstop|可在「双轴」取消|。/);
 app.unmount();
 """
         result = subprocess.run(

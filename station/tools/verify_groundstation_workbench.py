@@ -147,9 +147,9 @@ class LocalFixtureGamepad:
         return self.running
 
     def snapshot(self, index):
-        if index == 3:
-            return GamepadSnapshot(index=index, error="本地测试：此槽位无手柄")
         mode = self.fixture_mode.get('gamepad', 'pressed')
+        if index == 3 or (mode == 'only_first' and index != 0):
+            return GamepadSnapshot(index=index, error="手柄未连接")
         sampled_at = time.monotonic() - (1.0 if mode == 'stale' and index == 0 else 0.0)
         values = {}
         if index == 0 and mode != 'released':
@@ -500,17 +500,45 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
         await cdp.evaluate("document.querySelector('[data-view-mode=video]').click()")
         fixture_mode['monitor_case'] = 'travel_outside'
         await asyncio.sleep(.45)
-        if not await cdp.evaluate("""document.querySelector('[data-testid=home-metric-roll_percent] .tone-warn')?.innerText.includes('-52.96')
-                && document.querySelector('[data-testid=home-metric-stroke_percent] .tone-warn')?.innerText.includes('103.00')"""):
-            raise AssertionError('超行程的原始位置未保留或未警示')
+        if not await cdp.evaluate("""(() => {
+            const text=document.querySelector('.notices')?.innerText || '';
+            const pitch=document.querySelector('[data-testid=home-metric-stroke_percent]');
+            const track=document.querySelector('[data-testid=pitch-track]');
+            return document.querySelector('[data-testid=home-metric-roll_percent] .tone-warn')?.innerText.includes('-52.96')
+                && pitch.innerText.includes('103.00') && !pitch.querySelector('.tone-warn')
+                && track.textContent.includes('103.00%') && !track.querySelector('i') && !track.classList.contains('tone-warn')
+                && text.includes('横滚轴低于标定下限 52.96%') && !text.includes('俯仰轴');
+        })()"""):
+            raise AssertionError('103% 应保留原值且不报警，横滚 −52.96% 应单独报警')
         screenshot = await cdp.call('Page.captureScreenshot', format='png')
         (output / 'travel-warning-1280-test-fixture.png').write_bytes(base64.b64decode(screenshot['data']))
         await cdp.evaluate("document.querySelector('[data-home-tab=calibration]').click()")
+        fixture_mode['monitor_case'] = 'travel_alarm_threshold'
+        await asyncio.sleep(.45)
         if not await cdp.evaluate("""(() => {
-            const warnings=[...document.querySelectorAll('[data-testid=home-calibration-panel] .tone-warn')];
-            return ['-52.96','103.00'].every(value=>warnings.some(e=>e.textContent.includes(value)));
+            const warnings=[...document.querySelectorAll('[data-testid=home-calibration-panel] dd.tone-warn')];
+            const text=document.querySelector('.notices')?.innerText || '';
+            return ['-5.00','105.00'].every(value=>warnings.some(e=>e.textContent.includes(value)))
+                && text.includes('横滚轴低于标定下限 5.00%') && text.includes('俯仰轴高于标定上限 5.00%')
+                && document.querySelectorAll('.worm-track.tone-warn').length===2
+                && !document.querySelector('.worm-track i')
+                && document.querySelectorAll('.home-metric .tone-warn').length===2;
         })()"""):
-            raise AssertionError('双轴侧栏未对两轴越界的原值同时标色')
+            raise AssertionError('−5% 和 105% 必须在侧栏、底栏、监控页与提醒中同时报警')
+        screenshot = await cdp.call('Page.captureScreenshot', format='png')
+        (output / 'travel-threshold-1280.png').write_bytes(base64.b64decode(screenshot['data']))
+        await cdp.evaluate("[...document.querySelectorAll('nav button')].find(b=>b.textContent.trim()==='运行监控').click()")
+        await asyncio.sleep(.25)
+        if not await cdp.evaluate("""[...document.querySelectorAll('.worm-track .outside-text')].every(e =>
+                e.offsetWidth>0 && e.scrollWidth<=e.clientWidth && e.innerText.includes('5.00%'))"""):
+            raise AssertionError('运行监控的越界值被截断')
+        await cdp.evaluate("[...document.querySelectorAll('nav button')].find(b=>b.textContent.trim()==='主页').click()")
+        fixture_mode['monitor_case'] = 'travel_below_threshold'
+        await asyncio.sleep(.45)
+        if await cdp.evaluate("""!!document.querySelector('.worm-track.tone-warn, .worm-track i, .home-metric .tone-warn')
+                || (document.querySelector('.notices')?.innerText || '').includes('标定')"""):
+            raise AssertionError('两轴回到距端点 4.99% 时仍显示报警或端点指针')
+        results.append({'travel_threshold_inclusive': True, 'no_clamped_pointers': True})
         fixture_mode['monitor_case'] = 'readonly_running'
         await asyncio.sleep(.45)
         if not await cdp.evaluate("""(() => {
@@ -625,7 +653,12 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
         await select_gamepad(1)
         if await read_intent() != released:
             raise AssertionError('选择中立槽位后仍显示其他槽位运动意图')
-        await select_gamepad(3)
+        if await cdp.evaluate("!!document.querySelector('[data-testid=gamepad-slot-3]') || document.querySelector('.gamepad-slots').innerText.includes('手柄 0')"):
+            raise AssertionError('仍显示不存在的手柄或内部编号')
+        fixture_mode['gamepad'] = 'only_first'
+        await asyncio.sleep(.4)
+        if not await cdp.evaluate("!!document.querySelector('[data-testid=preview-connected]') && !document.querySelector('.gamepad-slots')"):
+            raise AssertionError('仅剩一只其他手柄时未提供手动选择')
         if any(value is not None for value in (await read_intent()).values()):
             raise AssertionError('未连接槽位被显示成可用中立输入')
         # 切换页面不应偷偷选择另一只手柄。
@@ -635,7 +668,11 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
         await asyncio.sleep(.1)
         if any(value is not None for value in (await read_intent()).values()):
             raise AssertionError('切换页面意外自动选择了已连接槽位')
-        await select_gamepad(0)
+        await cdp.evaluate("document.querySelector('[data-testid=preview-connected]').click()")
+        await asyncio.sleep(.15)
+        if await read_intent() != pressed:
+            raise AssertionError('无法显式切回唯一已连接手柄')
+        fixture_mode['gamepad'] = 'pressed'
         store.set_link(LinkStatus.DISCONNECTED, peer='LOCAL TEST FIXTURE')
         await asyncio.sleep(.4)
         if await read_intent() != pressed:
@@ -807,6 +844,10 @@ def main():
                 ekf.update(gps_origin_id=4, pN=21*t, pE=10*math.sin(2*math.pi*t)*math.sin(math.pi*t)+8*t)
             elif monitor_case == 'travel_outside':
                 wrm.update(roll_percent=-52.96, stroke_percent=103)
+            elif monitor_case == 'travel_alarm_threshold':
+                wrm.update(roll_percent=-5, stroke_percent=105)
+            elif monitor_case == 'travel_below_threshold':
+                wrm.update(roll_percent=-4.99, stroke_percent=104.99)
             elif monitor_case == 'readonly_running':
                 ctl.update(mode=0, armed=0, output_valid=0)
                 wrm.update(calib_state=1, calib_hold=1, home_state=1, roll_home_state=1, roll_valid=0)

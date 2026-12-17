@@ -233,6 +233,46 @@ for (const key of ['stroke_percent', 'mm_from_front']) {
 }
 """)
 
+    def test_axis_warning_at_five_percent_not_at_the_scale_edge(self):
+        self.run_frontend("""
+for (const key of ['stroke_percent','roll_percent']) {
+  for (const value of [-52.96,-5,-4.999,-4.99,0,50,100,103,104.99,104.999,105,110.2]) {
+    fixture.data[key] = value;
+    const axis = api.travelDisplay(fixture, key);
+    assert.equal(axis.value, value);
+    assert.equal(axis.pointer, value < 0 || value > 100 ? null : value);
+    assert.equal(axis.label, value.toFixed(2));
+    const expected = value <= -5 ? '低于标定下限 ' + (-value).toFixed(2) + '%'
+      : value >= 105 ? '高于标定上限 ' + (value - 100).toFixed(2) + '%' : null;
+    assert.equal(axis.alarm, expected, key + '=' + value);
+  }
+  for (const bad of [undefined, null, NaN, Infinity, '-5']) {
+    fixture.data[key] = bad;
+    const axis = api.travelDisplay(fixture, key);
+    assert.equal(axis.alarm, null);
+    assert.equal(axis.pointer, null);
+    assert.equal(axis.label, '—');
+  }
+}
+""")
+
+    def test_axis_alarm_uses_each_calibrated_reference_independently(self):
+        self.run_frontend("""
+Object.assign(fixture.data, {stroke_percent:105, roll_percent:-5});
+const alarms = () => ['stroke_percent','roll_percent'].map(key => !!api.travelDisplay(fixture, key).alarm);
+assert.deepEqual(alarms(), [true, true]);
+for (const [key, value] of [['ref_kind',1], ['span_valid',0], ['data_fresh',0], ['roll_valid',0]]) {
+  const before = fixture.data[key];
+  fixture.data[key] = value;
+  assert.deepEqual(alarms(), key === 'roll_valid' ? [true,false] : [false,true]);
+  fixture.data[key] = before;
+}
+fixture.invalid_fields = {roll_percent:'roll_reference_invalid'};
+assert.deepEqual(alarms(), [true,false]);
+fixture.fresh = false;
+assert.deepEqual(alarms(), [false,false]);
+""")
+
     def test_roll_validity_does_not_depend_on_pitch_driver_feedback(self):
         self.run_frontend("""
 fixture.data.ref_kind = 1;
@@ -325,11 +365,11 @@ assert.equal(api.formatField('ugwrm', 'ref_kind', 2), '校准参考');
         cases = []
         for flag, reason, label in (
             (1, None, None), (1.0, None, None),
-            (0, "roll_reference_invalid", "roll 参考未建立"),
-            (None, "roll_validity_not_reported", "roll 参考有效性未知"),
-            (True, "roll_validity_not_reported", "roll 参考有效性未知"),
-            (False, "roll_validity_not_reported", "roll 参考有效性未知"),
-            ("1", "roll_validity_not_reported", "roll 参考有效性未知"),
+            (0, "roll_reference_invalid", "横滚轴参考未建立"),
+            (None, "roll_validity_not_reported", "横滚轴参考有效性未知"),
+            (True, "roll_validity_not_reported", "横滚轴参考有效性未知"),
+            (False, "roll_validity_not_reported", "横滚轴参考有效性未知"),
+            ("1", "roll_validity_not_reported", "横滚轴参考有效性未知"),
         ):
             cases.append(self.quality_case("ugwrm", {**base, "roll_valid": flag}, {
                 "roll_percent": (reason, label),

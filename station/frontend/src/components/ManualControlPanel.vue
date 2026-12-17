@@ -6,6 +6,7 @@ import { useDock } from '../composables/useDock'
 
 const props = defineProps<{
   controller: ReturnType<typeof useManualControl>
+  connectedGamepads: number[]
   coreLive: boolean; deviceSession: string | null; now: number; gamepadConnected: boolean; calibrating: boolean
 }>()
 const emit = defineEmits<{ reserve: [height: number] }>()
@@ -20,7 +21,7 @@ const receipt = computed(() => {
   if (readout.value) return '已发 · ' + (readout.value.age / 1000).toFixed(1) + ' 秒前'
   return '暂无发送记录'
 })
-const sourceName = computed(() => source.value === 'gamepad' ? '手柄 ' + slot.value : '网页点动')
+const sourceName = computed(() => source.value === 'gamepad' ? '手柄' : '网页点动')
 const commandLabels = ['左推进', '右推进', '俯仰轴', '横滚轴', '尾舵目标']
 const canAcquire = computed(() => !!state.value?.enabled && props.coreLive && !!props.deviceSession
   && !props.calibrating && !state.value.occupied && !connecting.value && (source.value !== 'gamepad' || props.gamepadConnected))
@@ -123,22 +124,31 @@ watch(active, value => { if (!value) finish() })
         <template v-if="dock.pinned">
           <div v-if="!current" class="control-options">
             <label>输入<select v-model="source"><option value="browser">网页点动</option><option value="gamepad">手柄</option></select></label>
-            <label v-if="source === 'gamepad'">槽位<select v-model.number="slot"><option v-for="index in 4" :key="index" :value="index - 1">{{ index - 1 }}</option></select></label>
+            <template v-if="source === 'gamepad'">
+              <label v-if="connectedGamepads.length > 1">控制手柄
+                <select v-model.number="slot" data-testid="control-gamepad">
+                  <option v-if="!connectedGamepads.includes(slot)" :value="slot" disabled>未连接</option>
+                  <option v-for="index in connectedGamepads" :key="index" :value="index">手柄 {{ index + 1 }}</option>
+                </select>
+              </label>
+              <button v-else-if="connectedGamepads.length === 1 && !connectedGamepads.includes(slot)"
+                      data-testid="select-connected" @click="slot = connectedGamepads[0]">选用已连接的手柄</button>
+            </template>
             <label>推进上限<select v-model.number="maximum"><option :value="20">20%</option><option :value="50">50%</option><option :value="100">100%</option></select></label>
             <button data-testid="control-acquire" :disabled="!canAcquire" @click="acquire">接管</button>
           </div>
-          <p v-if="!state?.enabled">要启用遥控，请先退出后台，再运行 URGC-Control.cmd。</p>
+          <p v-if="!state?.enabled">用 URGC-Control.cmd 重启后台可启用遥控</p>
           <p v-else-if="!coreLive || !deviceSession">等待设备连接</p>
-          <p v-else-if="calibrating">请等待双轴校准结束或取消校准。</p>
-          <p v-else-if="source === 'gamepad' && !gamepadConnected && !current">请连接手柄 {{ slot }}，或选择已连接的槽位。</p>
+          <p v-else-if="calibrating">双轴校准结束后可接管</p>
+          <p v-else-if="source === 'gamepad' && !gamepadConnected && !current">{{ !connectedGamepads.length ? '手柄未连接' : connectedGamepads.includes(slot) ? '等待手柄输入' : '未选择控制手柄' }}</p>
           <p v-if="issue" class="warning">{{ issue }}</p>
           <div v-if="source === 'browser' && current" class="jog-grid" @contextmenu.prevent>
             <button v-for="action in actions" :key="action.key" :data-testid="'jog-' + action.key" :disabled="!active"
               :class="{ held: held === action.key && active }" @pointerdown="press($event, action)" @pointerup="finish"
               @pointercancel="finish" @lostpointercapture="finish" @keydown.esc.stop.prevent="finishAndRelease">{{ action.label }}</button>
-            <p>按住移动，松开停止。尾舵松开后保持目标角。</p>
+            <p>推进和双轴松开即停，尾舵保持目标角</p>
           </div>
-          <p v-if="source === 'browser' && state?.enabled && !current">按住移动，松开停止。尾舵松开后保持目标角。</p>
+          <p v-if="source === 'browser' && state?.enabled && !current">推进和双轴按住点动，松开即停　尾舵松开后保持目标角</p>
           <p v-else-if="source === 'gamepad'">左摇杆推进　Y/A 俯仰　十字键横滚　LT/RT 尾舵　B 回中　X 退出</p>
           <p v-if="state?.recording_error" class="warning">记录异常 · {{ state.recording_error }}</p>
         </template>

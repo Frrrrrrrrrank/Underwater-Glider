@@ -41,7 +41,9 @@ export function collectNotices(state: NoticeState) {
     if (samples.ugekf?.fresh && !estimateReady(samples.ugekf)) add('estimate', '姿态估计未就绪')
     for (const key of ['stroke_percent', 'roll_percent'] as const) {
       const axis = travelDisplay(samples.ugwrm, key)
-      if (axis.outside) add(key, (key === 'roll_percent' ? '横滚轴' : '俯仰轴') + '位置 ' + axis.label + '%，超出标定范围')
+      // 同侧越界只更新幅度。若跳到另一端，须独立提醒，不能沿用已收起的报警。
+      if (axis.alarm && axis.value !== null)
+        add(key + (axis.value < 0 ? '/low' : '/high'), (key === 'roll_percent' ? '横滚轴' : '俯仰轴') + axis.alarm)
     }
   }
   return notices

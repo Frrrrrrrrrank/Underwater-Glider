@@ -7,7 +7,7 @@ const binary = { 0: '否', 1: '是' }
 export const topics: { key: Topic; label: string; description: string }[] = [
   { key: 'ugekf', label: '状态估计', description: 'UGEKF · 姿态、深度与估计质量' },
   { key: 'ugctl', label: 'PID 状态', description: 'UGCTL · 目标、反馈与输出指令' },
-  { key: 'ugwrm', label: '双轴与总线', description: 'UGWRM · pitch / roll 位置与校准' },
+  { key: 'ugwrm', label: '双轴与总线', description: 'UGWRM · 俯仰轴与横滚轴的位置和校准' },
   { key: 'ugbat', label: '电池', description: 'UGBAT · 总压、采样与告警' },
   { key: 'ugrds', label: '北斗', description: 'UGRDS · 信号、短信与缓存坐标' },
   { key: 'ugps', label: '定位', description: 'UGPS · GPS 观测与融合诊断' },
@@ -62,15 +62,15 @@ export const fields: Record<Topic, FieldDefinition[]> = {
     field('pulse_min', '最小原始脉冲', 'pulse'), field('pulse_max', '最大原始脉冲', 'pulse'), field('span_pulses', '行程跨度', 'pulse'),
     field('moving', '电机运动', '', 0, binary), field('alarm', '驱动器报警', '', 0, binary),
     field('home_state', '俯仰轴校准阶段', '', 0, { 0: '未校准', 1: '趋近前限位', 2: '慢速退出', 3: '完成', 4: '失败' }),
-    field('home_fail', 'pitch 失败原因', '', 0, { 0: '无', 1: '趋近超时', 2: '退出超时', 3: '反馈过期', 4: '已取消', 5: '端点超出脉冲范围', 6: '两端限位同时触发', 7: 'roll 失败，联合停止' }), field('pulse_home', 'pitch 零点脉冲', 'pulse'),
+    field('home_fail', '俯仰轴校准失败原因', '', 0, { 0: '无', 1: '趋近超时', 2: '退出超时', 3: '反馈过期', 4: '已取消', 5: '端点超出脉冲范围', 6: '两端限位同时触发', 7: '横滚轴校准失败，双轴停止' }), field('pulse_home', '俯仰轴零点脉冲', 'pulse'),
     field('cmd_rpm', '电机指令转速', 'rpm'), field('fb_rpm', '电机反馈转速', 'rpm'), field('status_word', '驱动状态字'), field('err', '驱动错误码'), field('err_sub', '驱动错误子码'),
     field('input_ports', '驱动输入位图'), field('limit_bits', '限位输入位图'), field('poll_ok', '总线轮询成功次数'), field('poll_fail', '总线轮询失败次数'),
     field('overrun', '串口溢出次数'), field('enable_resync', '使能重同步次数'), field('last_error', '最近总线错误码'),
-    field('roll_pulse', 'roll 软件计数', 'pulse'), field('roll_pulse_min', 'roll PB3 零端', 'pulse'),
-    field('roll_pulse_max', 'roll PB5 满端', 'pulse'), field('roll_span_pulses', 'roll 实测跨度', 'pulse'),
+    field('roll_pulse', '横滚轴软件计数', 'pulse'), field('roll_pulse_min', '横滚轴 PB3 零端', 'pulse'),
+    field('roll_pulse_max', '横滚轴 PB5 满端', 'pulse'), field('roll_span_pulses', '横滚轴实测跨度', 'pulse'),
     field('roll_percent', '横滚轴位置（估算）', '%', 2), field('roll_valid', '横滚轴参考有效', '', 0, binary),
     field('roll_home_state', '横滚轴校准阶段', '', 0, { 0: '未校准', 1: '趋近 PB3', 2: '退出 PB3', 3: '趋近 PB5', 4: '退出 PB5', 5: '返回 50%', 6: '完成', 7: '失败' }),
-    field('roll_home_fail', 'roll 失败原因', '', 0, { 0: '无', 1: '寻端超时', 2: '退出超时', 3: '回中超时', 4: '两端限位冲突', 5: '驱动停止或启动失败', 6: '跨度无效', 7: '已取消', 8: '另一轴失败' }),
+    field('roll_home_fail', '横滚轴校准失败原因', '', 0, { 0: '无', 1: '寻端超时', 2: '退出超时', 3: '回中超时', 4: '两端限位冲突', 5: '驱动停止或启动失败', 6: '跨度无效', 7: '已取消', 8: '俯仰轴校准失败' }),
     field('calib_state', '双轴校准状态', '', 0, { 0: '未校准', 1: '校准中', 2: '双轴完成', 3: '失败', 4: '已取消' }),
     field('calib_fail', '双轴校准结束原因', '', 0, { 0: '无', 1: '俯仰轴失败', 2: '横滚轴失败', 3: '已取消', 4: 'PID 接管' }), field('calib_hold', '校准保持', '', 0, binary),
   ],
@@ -131,7 +131,7 @@ export const invalidReasonLabels: Record<string, string> = {
   pid_off: 'PID 已关闭', pid_mode_unknown: 'PID 模式未知', pid_feedback_inactive: 'PID 反馈未更新',
   worm_not_calibrated: '行程未校准', worm_reference_invalid: '校准参考未建立',
   worm_span_validity_not_reported: '行程参考有效性未知', worm_feedback_validity_not_reported: '驱动反馈状态未知',
-  roll_reference_invalid: 'roll 参考未建立', roll_validity_not_reported: 'roll 参考有效性未知',
+  roll_reference_invalid: '横滚轴参考未建立', roll_validity_not_reported: '横滚轴参考有效性未知',
   battery_initializing: '电池采样初始化', battery_invalid: '电池采样无效', battery_sample_stale: '电池采样过期', battery_validity_not_reported: '电池有效性未知',
   rdss_no_cached_fix: '无缓存定位', rdss_no_target: '无目标坐标',
   gps_not_reported: '未上报定位扩展', gps_origin_unavailable: '定位原点未建立', gps_not_anchored: '位置未锚定',
@@ -164,8 +164,8 @@ export function fieldIssue(sample: TelemetrySample | undefined, topic: Topic, ke
     if ((flags & 2) === 0) return '估计未就绪'
   }
   if (topic === 'ugwrm' && key === 'roll_percent') {
-    if (sample.data.roll_valid !== 0 && sample.data.roll_valid !== 1) return 'roll 参考有效性未知'
-    if (sample.data.roll_valid !== 1) return 'roll 参考未建立'
+    if (sample.data.roll_valid !== 0 && sample.data.roll_valid !== 1) return invalidReasonLabels.roll_validity_not_reported
+    if (sample.data.roll_valid !== 1) return invalidReasonLabels.roll_reference_invalid
   }
   if (topic === 'ugwrm' && ['stroke_percent', 'mm_from_front'].includes(key)) {
     if (sample.data.ref_kind !== 2) return sample.data.ref_kind === 1 ? '行程未校准' : '校准参考未建立'
@@ -199,11 +199,16 @@ export function numeric(sample: TelemetrySample | undefined, topic: Topic, key: 
   const value = sample?.data[key]
   return typeof value === 'number' && Number.isFinite(value) ? value : null
 }
-// 保留越过参考区间的原值。将指针夹在端点会让操作者误以为轴恰好在限位处。
+// 标定下限为 0%，上限为 100%。越过刻度立即撤下指针，偏离达到全行程的 5% 才报警。
+// 使用未舍入的有效读数，不把越界值夹回端点，也不从一根轴的状态推定另一根轴有效。
+const travelAlarmPercent = 5
 export function travelDisplay(sample: TelemetrySample | undefined, key: 'stroke_percent' | 'roll_percent') {
   const value = numeric(sample, 'ugwrm', key)
   const outside = value !== null && (value < 0 || value > 100)
-  return { value, outside, pointer: outside ? null : value, label: value === null ? '—' : value.toFixed(2) }
+  const alarm = value !== null && value <= -travelAlarmPercent ? '低于标定下限 ' + (-value).toFixed(2) + '%'
+    : value !== null && value >= 100 + travelAlarmPercent ? '高于标定上限 ' + (value - 100).toFixed(2) + '%'
+    : null
+  return { value, outside, alarm, pointer: outside ? null : value, label: value === null ? '—' : value.toFixed(2) }
 }
 export function formatField(topic: Topic, key: string, value: unknown): string {
   if (value === null || value === undefined) return '—'

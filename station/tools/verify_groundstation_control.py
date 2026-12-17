@@ -88,7 +88,7 @@ class SyntheticGamepad:
 
     def snapshot(self, index):
         return GamepadSnapshot(index=index, sample_time=time.monotonic(),
-                               connected=self.values.get("connected", True),
+                               connected=self.values.get("connected", True) and index in self.values.get("indices", (0,)),
                                forward=self.values.get("forward", 0),
                                button_x=self.values.get("button_x", False))
 
@@ -262,6 +262,22 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
         # 手柄输入仍来自核心托管的采样器；这里只替换采样设备。
         await cdp.evaluate("(() => {const e=document.querySelector('.control-options select'); e.value='gamepad'; e.dispatchEvent(new Event('change',{bubbles:true}));})()")
         await wait_for(lambda: cdp.evaluate("!document.querySelector('[data-testid=control-acquire]').disabled"), "手柄接管未就绪")
+        if await cdp.evaluate("!!document.querySelector('[data-testid=control-gamepad],[data-testid=select-connected]')"):
+            raise AssertionError("单手柄出现多余的选择器")
+        gamepad_values["indices"] = (2,)
+        await wait_for(lambda: cdp.evaluate("!!document.querySelector('[data-testid=select-connected]') && document.querySelector('[data-testid=control-acquire]').disabled"), '仅剩另一手柄时自动换了控制源')
+        await cdp.evaluate("document.querySelector('[data-testid=select-connected]').click()")
+        await wait_for(lambda: cdp.evaluate("!document.querySelector('[data-testid=control-acquire]').disabled"), '未能显式选择唯一可用的手柄')
+        if service.snapshot()['occupied']:
+            raise AssertionError('选择手柄不应自行发起接管')
+        gamepad_values["indices"] = (0, 2)
+        await wait_for(lambda: cdp.evaluate("""(() => {
+          const select=document.querySelector('[data-testid=control-gamepad]');
+          return select?.value==='2' && [...select.options].map(o=>o.text).join(',')==='手柄 1,手柄 3';
+        })()"""), '显示编号与实际 XInput 槽位不一致')
+        await cdp.evaluate("(() => {const e=document.querySelector('[data-testid=control-gamepad]'); e.value='0'; e.dispatchEvent(new Event('change',{bubbles:true}));})()")
+        gamepad_values["indices"] = (0,)
+        await wait_for(lambda: cdp.evaluate("!document.querySelector('[data-testid=control-gamepad]') && !document.querySelector('[data-testid=control-acquire]').disabled"), '仅有一只已选手柄时仍显示编号')
         await cdp.evaluate("document.querySelector('[data-testid=control-acquire]').click()")
         await wait_for(lambda: service.snapshot()["phase"] == "ACTIVE", "合成手柄未接管")
         gamepad_values["forward"] = 1
@@ -272,7 +288,7 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
         start = len(link.rows())
         await cdp.evaluate("document.querySelector('[data-home-tab=calibration]').click()")
         await asyncio.sleep(.3)
-        if not await cdp.evaluate("document.querySelector('[data-testid=start-calibration]')?.disabled && document.querySelector('[data-testid=calibration-hint]')?.textContent.includes('退出遥控')"):
+        if not await cdp.evaluate("document.querySelector('[data-testid=start-calibration]')?.disabled && document.querySelector('[data-testid=calibration-hint]')?.textContent.includes('退出接管')"):
             raise AssertionError('手柄接管期间校准入口未锁定')
         shot = await cdp.call("Page.captureScreenshot", format="png")
         (output / "active-gamepad-1280.png").write_bytes(base64.b64decode(shot["data"]))
@@ -306,7 +322,13 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
         for page in ('手柄输入', '运行监控', '遥测诊断', '会话记录', '主页'):
             await cdp.evaluate("[...document.querySelectorAll('.navigation nav button')].find(b=>b.textContent.trim()==='" + page + "').click()")
             if page == '手柄输入':
-                await cdp.evaluate("document.querySelectorAll('.gamepad-slots button')[1].click()")
+                if await cdp.evaluate("""!!document.querySelector('.gamepad-slots') ||
+                        /手柄 *[0-9]|槽位/.test(document.querySelector('.manual-heading').innerText)"""):
+                    raise AssertionError('单手柄仍显示内部编号')
+                gamepad_values["indices"] = (0, 2)
+                await wait_for(lambda: cdp.evaluate("""document.querySelector('[data-testid=gamepad-slot-0]')?.innerText.includes('手柄 1 · 接管中')
+                    && document.querySelector('[data-testid=gamepad-slot-2]')?.innerText.includes('手柄 3')"""), '预览页没有标明正在接管的手柄')
+                await cdp.evaluate("document.querySelector('[data-testid=gamepad-slot-2]').click()")
             await asyncio.sleep(.3)
             state = service.snapshot()
             if state["control_id"] != gamepad_id or state["slot"] != 0 or state["phase"] != "ACTIVE" or not moving():
@@ -314,12 +336,18 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
         if any(row['latched'] for row in link.rows()[start:]):
             raise AssertionError("站内操作发送了释放或中立锁存包")
         await cdp.evaluate("document.querySelector('[data-home-tab=overview]').click()")
-        await wait_for(lambda: cdp.evaluate("document.querySelector('[data-testid=home-gamepad-summary]')?.innerText.includes('接管手柄 0')"), '主页把预览槽位误当成接管槽位')
+        await wait_for(lambda: cdp.evaluate("""(() => {
+            const row = document.querySelector('[data-testid=home-gamepad-summary]');
+            return row?.dataset.slot==='0' && row.querySelector('span').innerText==='接管手柄';
+        })()"""), '主页把预览手柄误当成接管手柄，或泄漏了内部编号')
+        results.append({'single_gamepad_no_index': True, 'choose_input_before_takeover': True})
         results.append({"keep_id_and_slot_on_navigation": True, "hover_and_pin": True})
-        gamepad_values["connected"] = False
+        gamepad_values["indices"] = (2,)
         await finished("手柄拔出未退出")
         await wait_for(lambda: cdp.evaluate("document.querySelector('[data-testid=station-notice]')?.innerText.includes('手柄信号中断')"), "手柄断开原因未保留")
-        gamepad_values.update(connected=True, forward=0)
+        if service.snapshot()["occupied"] or moving():
+            raise AssertionError("控制手柄拔出后自动改用剩余手柄")
+        gamepad_values.update(connected=True, forward=0, indices=(0,))
         await asyncio.sleep(.3)
         if service.snapshot()["occupied"] or moving():
             raise AssertionError("手柄重连自动恢复控制")
@@ -351,7 +379,7 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
             await finished('未能退出手柄接管 ' + stop)
             if stop == 'device_change':
                 await asyncio.sleep(.25)
-                service.store.set_link(LinkStatus.CONNECTED, session_id=SESSION, peer='IN-MEMORY FIXTURE')
+                service.store.set_link(LinkStatus.CONNECTED, session_id=SESSION, peer='离线模拟设备')
             if stop == 'short_drop':
                 await wait_for(lambda: cdp.evaluate("[...document.querySelectorAll('.notice-bar')].some(e=>e.innerText.includes('中断')&&e.innerText.includes('已退出接管'))"),'手柄瞬断丢失退出原因')
             gamepad_values.update(forward=0, button_x=False)
@@ -398,6 +426,11 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
         await check("document.querySelector('[data-testid=start-calibration]')?.disabled === false", '校准未就绪')
         await press('start-calibration')
         await check("document.querySelector('dialog').open && document.activeElement.dataset.testid==='calibration-back'", '确认框没有默认聚焦返回')
+        await check("""(() => {
+            const dialog=document.querySelector('dialog');
+            return ['Calibration Process','离线模拟设备','俯仰轴和横滚轴将移动','断网或关闭网页不会停止校准','取消校准','核对艇端状态'].every(t=>dialog.innerText.includes(t))
+                && !/。|无人|障碍物|FIXTURE/.test(dialog.innerText);
+        })()""", '校准提示缺少操作对象或后果，或出现已删文案')
         await capture('calibration-confirm')
         await press('calibration-back')
         await asyncio.sleep(.15)
@@ -416,7 +449,11 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
             raise AssertionError('失焦导致的取消确认不应写出开始包')
         await press('start-calibration')
         await cdp.evaluate("(() => {const b=document.querySelector('[data-testid=confirm-start]'); b.click(); b.click();})()")
-        await check("document.querySelector('[data-testid=calibration-live]')?.innerText.includes('已请求')", '没有等待艇端反馈')
+        await check("""document.querySelector('[data-testid=calibration-live]')?.innerText.includes('指令已下发，等待状态更新')
+            && document.querySelector('[data-testid=calibration-hint]')?.innerText==='指令已下发，等待状态更新'
+            && document.querySelector('[data-testid=calibration-report]').previousElementSibling.innerText==='上次回报'
+            && document.querySelector('.topbar').scrollWidth<=document.querySelector('.topbar').clientWidth""", '未区分指令下发与艇端执行，或提示超出顶栏')
+        await capture('calibration-pending')
         if len(link.calibrations) != 1 or link.calibrations[0][0] != 'start' or service.snapshot()['occupied']:
             raise AssertionError(('重复开始或取得了接管权', link.calibrations))
         await check("document.querySelector('[data-testid=calibration-hint]')?.innerText.includes('未确认')", '沿用旧终态被当成校准成功')
@@ -444,7 +481,8 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
         gamepad_values.update(wrm=dict(calib_state=4, calib_fail=3, calib_hold=1, roll_valid=0), pause_wrm=False)
         await cdp.evaluate("[...document.querySelectorAll('.navigation nav button')].find(b=>b.textContent.trim()==='主页').click()")
         await check("""!document.querySelector('[data-testid=calibration-live]')
-            && document.querySelector('[data-testid=home-calibration-panel]').innerText.includes('横滚参考失效。解除保持并退出接管后再校准')
+            && document.querySelector('[data-testid=home-calibration-panel]').textContent.includes('横滚参考失效解除保持并退出接管后重新校准')
+            && !document.querySelector('[data-testid=home-calibration-panel]').innerText.includes('。')
             && document.querySelector('[data-testid=start-calibration]')?.disabled""", '晚到取消与保持处理错误')
         await capture('calibration-cancelled')
         results.append({'confirmation_and_pid_recheck': True, 'unchanged_report_not_ack': True,
@@ -507,7 +545,7 @@ def main():
         parser.error("未找到 Edge")
     args.output.mkdir(parents=True, exist_ok=True)
     store, link, values = StateStore(), MemoryLink(), {}
-    store.set_link(LinkStatus.CONNECTED, peer="IN-MEMORY FIXTURE", session_id=SESSION)
+    store.set_link(LinkStatus.CONNECTED, peer="离线模拟设备", session_id=SESSION)
     stopped = threading.Event()
 
     def publish():

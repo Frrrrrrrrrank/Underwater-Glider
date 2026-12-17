@@ -38,6 +38,9 @@ const manual = useManualControl(coreLive, computed(() => snapshot.value?.device_
 const remote = ref<InstanceType<typeof ManualControlPanel>>()
 const remoteHeight = ref(0)
 const deviceSession = computed(() => snapshot.value?.device_link.session_id ?? null)
+// 只列出插入的手柄。内部槽位始终保持 XInput 的 0～3，显示名称从 1 起。
+// 只剩一个手柄时也不能替换已选择的输入，必须由操作者选用。
+const connectedGamepads = computed(() => (gamepad.value?.slots ?? []).filter(s => s.connected).map(s => s.index))
 const gamepadConnected = computed(() => gamepad.value?.slots.some(s => s.index === manual.slot.value && s.fresh) ?? false)
 const controllingSlot = computed(() => {
   const state = manual.state.value
@@ -72,38 +75,40 @@ const canCancel = computed(() => !!(calibrationOnline.value && calibration.value
 const calibrating = computed(() => !!calibration.value?.busy || !!submitting.value)
 const calibrationText = computed(() => {
   const c = calibration.value
-  if (submitting.value) return submitting.value === 'start' ? '正在请求校准' : '正在请求取消'
+  if (submitting.value) return submitting.value === 'start' ? '正在发送校准指令' : '正在发送取消指令'
   if (!coreLive.value || deviceStatus.value !== 'connected') return '等待设备连接'
   if (c?.busy && (!c.fresh || !telemetry.value.ugwrm?.fresh)) return '遥测超时，校准状态未知'
-  if (c?.phase === 'pending') return '已请求，等待艇端回报'
-  if (c?.phase === 'cancelling') return '已请求取消，等待艇端回报'
-  if (c?.phase === 'unconfirmed') return '本次校准请求未确认'
-  if (c?.phase === 'cancel_unconfirmed') return '取消未确认，请核对艇端状态'
+  // pending 只确认了地面站写出。看到艇端运行回报后才显示“校准中”。
+  if (c?.phase === 'pending') return '指令已下发，等待状态更新'
+  if (c?.phase === 'cancelling') return '取消指令已下发，等待状态更新'
+  if (c?.phase === 'unconfirmed') return '校准启动未确认'
+  if (c?.phase === 'cancel_unconfirmed') return '取消未确认，核对艇端状态'
   if (c?.phase === 'running') return '双轴校准中'
   return ''
 })
 const calibrationHint = computed(() => {
   if (calibrationIssue.value) return calibrationIssue.value
+  if (submitting.value) return calibrationText.value
   if (calibration.value?.phase === 'running' && calibration.value.fresh && coreLive.value && telemetry.value.ugwrm?.fresh) {
     if (!control.value?.enabled)
-      return '只读模式无法取消。断网不会停止两轴。退出后台，用 URGC-Control.cmd 重启。重连后确认仍在校准再取消。'
-    return '两轴正在校准，断网不会停止动作。'
+      return '只读模式无法取消，断网不会停止校准\n用 URGC-Control.cmd 重启后台\n重连后若仍在校准，点「取消校准」'
+    return '断网或关闭网页不会停止校准'
   }
   if (calibrationText.value) return calibrationText.value
-  if (!control.value?.enabled) return '只读模式。校准请用 URGC-Control.cmd 启动后台。'
+  if (!control.value?.enabled) return '只读模式\n用 URGC-Control.cmd 重启后台可校准'
   if (!calibrationOnline.value) return '当前后台不支持双轴校准'
-  if (manual.connecting.value || manual.owned.value) return '请先退出遥控接管'
+  if (manual.connecting.value || manual.owned.value) return '退出接管后可校准'
   return calibration.value?.reason || (canStart.value ? '' : '等待新的控制和双轴遥测')
 })
 const calibrationAlert = computed(() => {
   if (calibrationIssue.value) return calibrationIssue.value
   const c = calibration.value
   if (c?.busy && (!coreLive.value || !c.fresh || !telemetry.value.ugwrm?.fresh))
-    return '校准状态未知。断网不会停止校准，晚到的取消可能使横滚参考失效。'
+    return '校准状态未知，断网不会停止校准\n取消指令晚到可能使横滚参考失效'
   if (c?.phase === 'unconfirmed' || c?.phase === 'cancel_unconfirmed') return calibrationText.value
   if (c?.request_id && c.phase === 'reported' && c.fresh && telemetry.value.ugwrm?.fresh) {
     const row = telemetry.value.ugwrm.data
-    if (row.calib_state === 3) return '双轴校准失败，请查看双轴页的故障原因'
+    if (row.calib_state === 3) return '校准失败，见「双轴」故障原因'
     if (row.calib_state === 4 && row.roll_valid === 0 && row.roll_home_state === 6 && row.home_state === 3)
       return '校准已取消，横滚参考失效'
   }
@@ -139,7 +144,7 @@ function sendCalibration(action: 'start' | 'cancel') {
     calibrationIssue.value = message || null
     ws.close()
   }
-  const interrupted = () => finish(sent ? '未收到请求回执，请核对艇端状态' : '控制连接失败，校准请求未发送')
+  const interrupted = () => finish(sent ? '未收到回执，核对艇端状态' : '控制连接失败，指令未发送')
   requestTimer = window.setTimeout(interrupted, 1800)
   ws.addEventListener('error', interrupted)
   ws.addEventListener('close', interrupted)
@@ -175,7 +180,7 @@ watch([deviceSession, () => control.value?.calibration?.revision, canStart, cali
   if (receipt.value && receipt.value.previous !== revision) receipt.value = null
   if (session !== old[0]) {
     if (old[0] && old[3])
-      calibrationIssue.value = '连接已变化，上次校准结果未知，请核对艇端状态'
+      calibrationIssue.value = '设备连接已变化，上次校准结果未知'
     else if (session && calibration.value?.fresh) calibrationIssue.value = null
   } else if (revision !== old[1] && calibration.value?.fresh) calibrationIssue.value = null
 })
@@ -284,15 +289,17 @@ function timeLabel(value: string | null | undefined) {
           <svg viewBox="0 0 22 20" aria-label="电池"><path d="M1 5H18V15H1ZM21 8V12M5 10H9M7 8V12M12 10H15"/></svg>{{ battery.voltage }}
         </span>
         <ManualControlPanel ref="remote" :controller="manual" :core-live="coreLive" :device-session="deviceSession"
-                            :now="now" :gamepad-connected="gamepadConnected" :calibrating="calibrating" @reserve="remoteHeight = $event" />
+                            :now="now" :gamepad-connected="gamepadConnected" :connected-gamepads="connectedGamepads"
+                            :calibrating="calibrating" @reserve="remoteHeight = $event" />
       </div>
     </header>
     <dialog class="calibration-dialog" ref="confirmDialog" data-testid="confirm-dialog"
             aria-labelledby="calibration-title" @cancel.prevent="dismissConfirmation">
       <h2 id="calibration-title">开始双轴校准？</h2>
-      <p class="calibration-peer">{{ snapshot?.device_link.peer || '当前设备' }}</p>
-      <p>俯仰轴和横滚轴都会移动。请确认行程内无人、无障碍物。</p>
-      <p>断网或关闭网页不会停止校准。如需中止，请在连接时点击「取消校准」，并核对艇端回报。</p>
+      <p class="calibration-subtitle" lang="en">Calibration Process</p>
+      <p v-if="snapshot?.device_link.peer" class="calibration-peer">设备　{{ snapshot.device_link.peer }}</p>
+      <p>俯仰轴和横滚轴将移动<br><strong>断网或关闭网页不会停止校准</strong></p>
+      <p>中止时保持连接，点「取消校准」并核对艇端状态</p>
       <div>
         <button autofocus data-testid="calibration-back" @click="dismissConfirmation">返回</button>
         <button class="confirm-start" data-testid="confirm-start" :disabled="!canStart || !confirmation" @click="sendCalibration('start')">确认开始</button>
@@ -339,10 +346,11 @@ function timeLabel(value: string | null | undefined) {
                   :slot-in-control="controllingSlot !== null"
                   :mode="mode" :navigation="navigation" :track="track" :active-page="page === 'home'"
                   :can-start="canStart" :can-cancel="canCancel" :calibrating="calibrating" :calibration-hint="calibrationHint"
-                  :awaiting-result="!!calibration && ['pending','unconfirmed','cancelling','cancel_unconfirmed'].includes(calibration.phase)"
+                  :awaiting-result="!!submitting || (!!calibration && ['pending','unconfirmed','cancelling','cancel_unconfirmed'].includes(calibration.phase))"
                   :confirming="!!confirmation" @ask-calibration="askCalibration" @cancel-calibration="sendCalibration('cancel')"
                   @navigate="changeView" @finish-input="remote?.finish()" />
         <GamepadView v-if="page === 'gamepad'" :gamepad="gamepad" :issue="gamepadIssue" :selected-slot="selectedGamepadSlot"
+                     :connected-gamepads="connectedGamepads" :controlling-slot="controllingSlot"
                      @select-slot="selectedGamepadSlot = $event" @control="showRemote(selectedGamepadSlot)" />
         <div v-show="page === 'monitor'" class="monitor-grid">
           <section class="panel measurements-panel">
@@ -355,10 +363,10 @@ function timeLabel(value: string | null | undefined) {
             <header class="panel-heading"><h2>双轴与浮力系统</h2><span class="panel-meta">俯仰轴参考 <DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="ref_kind" /></span></header>
             <div class="panel-scroll"><table class="data-table paired-table"><tbody><tr v-for="(row, index) in actuatorRows" :key="index"><template v-for="key in row.keys" :key="key"><th>{{ definition(row.topic, key).label }}<small v-if="definition(row.topic, key).unit"> {{ definition(row.topic, key).unit }}</small></th><td class="numeric"><DataValue :sample="telemetry[row.topic]" :topic="row.topic" :field="key" /></td></template></tr></tbody></table>
             <div v-for="item in [{ axis: pitchAxis, key: 'pitch' }, { axis: rollAxis, key: 'roll' }]" :key="item.key"
-                 class="worm-track" :class="{ 'tone-warn': item.axis.outside }" :data-testid="item.key + '-track'">
+                 class="worm-track" :class="{ 'tone-warn': !!item.axis.alarm }" :data-testid="item.key + '-track'">
               <span>{{ item.key === 'pitch' ? '前端' : '零端' }} 0%</span>
               <div><i v-if="item.axis.pointer !== null" :style="{ left: item.axis.pointer + '%' }"></i>
-                <span v-if="item.axis.outside" class="outside-text">{{ item.axis.label }}% · 超出标定范围</span>
+                <span v-if="item.axis.outside" class="outside-text">{{ item.axis.label }}% · {{ item.axis.alarm ?? '刻度外' }}</span>
               </div>
               <span>{{ item.key === 'pitch' ? '后端' : '满端' }} 100%</span>
             </div>

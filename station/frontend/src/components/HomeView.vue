@@ -155,8 +155,8 @@ const metrics = [
               <div><dt>双轴校准</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="calib_state" /></dd></div>
               <div><dt>控制来源</dt><dd class="unavailable" title="当前遥测未提供控制来源">—</dd></div>
             </dl>
-            <div class="home-input-summary" data-testid="home-gamepad-summary">
-              <div><span>{{ slotInControl ? '接管手柄' : '预览手柄' }} {{ gamepadSlot }}</span><strong :class="inputSlot?.fresh ? 'tone-ok' : 'tone-muted'" :title="gamepadIssue ?? undefined">{{ inputSlot ? gamepadStatusLabel[inputSlot.status] : '输入不可用' }}</strong></div>
+            <div class="home-input-summary" data-testid="home-gamepad-summary" :data-slot="gamepadSlot">
+              <div><span>{{ slotInControl ? '接管手柄' : '预览手柄' }}</span><strong :class="inputSlot?.fresh ? 'tone-ok' : 'tone-muted'" :title="gamepadIssue ?? undefined">{{ inputSlot ? gamepadStatusLabel[inputSlot.status] : '输入不可用' }}</strong></div>
               <button class="details-link" data-testid="home-gamepad-link" @click="emit('navigate', 'gamepad')">手柄输入 ↗</button>
             </div>
           </div>
@@ -171,21 +171,21 @@ const metrics = [
             <p v-if="calibrationHint" data-testid="calibration-hint" class="calibration-hint"
                :class="{ 'tone-warn': calibrating }">{{ calibrationHint }}</p>
             <p v-if="referenceLost" class="calibration-hint tone-warn">
-              已取消，横滚参考失效。{{ telemetry.ugwrm.data.calib_hold === 1 ? '解除保持并退出接管后再校准。' : '请重新校准。' }}
+              横滚参考失效<br>{{ telemetry.ugwrm.data.calib_hold === 1 ? '解除保持并退出接管后重新校准' : '需要重新校准' }}
             </p>
-            <dl class="home-details calibration-details">
-              <div><dt>{{ awaitingResult ? '最近回报' : '艇端状态' }}</dt><dd data-testid="calibration-report"><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="calib_state" /></dd></div>
-              <div v-if="telemetry.ugwrm?.data.calib_fail && telemetry.ugwrm.data.calib_fail !== 3"><dt>结束原因</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="calib_fail" /></dd></div>
-              <div><dt>俯仰轴阶段</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="home_state" /></dd></div>
-              <div v-if="telemetry.ugwrm?.data.home_fail"><dt>俯仰轴故障</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="home_fail" /></dd></div>
-              <div><dt>横滚轴阶段</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="roll_home_state" /></dd></div>
-              <div v-if="telemetry.ugwrm?.data.roll_home_fail"><dt>横滚轴故障</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="roll_home_fail" /></dd></div>
-              <div><dt>俯仰轴位置</dt><dd :class="{ 'tone-warn': axes.stroke_percent.outside }">{{ axes.stroke_percent.label }} %</dd></div>
-              <div><dt>横滚轴位置（估算）</dt><dd :class="{ 'tone-warn': axes.roll_percent.outside }">{{ axes.roll_percent.label }} %</dd></div>
+            <dl class="home-details calibration-details" :class="{ 'awaiting-result': awaitingResult }">
+              <div class="reported-state"><dt>{{ awaitingResult ? '上次回报' : '艇端状态' }}</dt><dd data-testid="calibration-report"><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="calib_state" /></dd></div>
+              <div v-if="telemetry.ugwrm?.data.calib_fail && telemetry.ugwrm.data.calib_fail !== 3" class="reported-state"><dt>{{ awaitingResult ? '上次结束原因' : '结束原因' }}</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="calib_fail" /></dd></div>
+              <div class="reported-state"><dt>{{ awaitingResult ? '上次俯仰阶段' : '俯仰轴阶段' }}</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="home_state" /></dd></div>
+              <div v-if="telemetry.ugwrm?.data.home_fail" class="reported-state"><dt>{{ awaitingResult ? '上次俯仰故障' : '俯仰轴故障' }}</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="home_fail" /></dd></div>
+              <div class="reported-state"><dt>{{ awaitingResult ? '上次横滚阶段' : '横滚轴阶段' }}</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="roll_home_state" /></dd></div>
+              <div v-if="telemetry.ugwrm?.data.roll_home_fail" class="reported-state"><dt>{{ awaitingResult ? '上次横滚故障' : '横滚轴故障' }}</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="roll_home_fail" /></dd></div>
+              <div><dt>俯仰轴位置</dt><dd :class="{ 'tone-warn': !!axes.stroke_percent.alarm }">{{ axes.stroke_percent.label }} %</dd></div>
+              <div><dt>横滚轴位置（估算）</dt><dd :class="{ 'tone-warn': !!axes.roll_percent.alarm }">{{ axes.roll_percent.label }} %</dd></div>
               <div><dt>校准保持</dt><dd><DataValue :sample="telemetry.ugwrm" topic="ugwrm" field="calib_hold" /></dd></div>
             </dl>
-            <p v-if="axes.roll_percent.outside || axes.stroke_percent.outside" class="calibration-hint tone-warn">位置超出标定范围，请检查参考。</p>
-            <p v-if="telemetry.ugwrm?.fresh && telemetry.ugwrm.data.calib_hold === 1 && !calibrating && !calibrationHint.includes('回中')" class="calibration-hint">校准保持中，请回中后重新接管。</p>
+            <p v-if="axes.stroke_percent.alarm" class="calibration-hint tone-warn">俯仰轴{{ axes.stroke_percent.alarm }}</p>
+            <p v-if="axes.roll_percent.alarm" class="calibration-hint tone-warn">横滚轴{{ axes.roll_percent.alarm }}</p>
           </div>
           <NavigationStatus v-else-if="selected === 'navigation'" :telemetry="telemetry" />
           <RdssStatus v-else-if="selected === 'rdss'" :sample="telemetry.ugrds" />
@@ -204,7 +204,7 @@ const metrics = [
         </template>
         <template v-else>
           <span>{{ metric.label }}</span>
-          <strong :class="{ 'tone-warn': (metric.key === 'roll_percent' || metric.key === 'stroke_percent') && axes[metric.key].outside }">
+          <strong :class="{ 'tone-warn': (metric.key === 'roll_percent' || metric.key === 'stroke_percent') && !!axes[metric.key].alarm }">
             <DataValue :sample="telemetry[metric.topic]" :topic="metric.topic" :field="metric.key" /><small>{{ metric.unit }}</small>
           </strong>
         </template>
@@ -273,6 +273,7 @@ const metrics = [
 .calibration-heading button:enabled:hover { background:#382549; }
 .calibration-heading .cancel-calibration { color:#ffd29b; border-color:#d89f58; background:#2a1c12; }
 .calibration-hint { color:#c0b5ce; font-size:13px; line-height:1.6; margin:6px 0; }
+.awaiting-result .reported-state dd { color:var(--muted); }
 .home-details.calibration-details > div { padding-block:clamp(6px,1vh,10px); }
 .home-details > div { display:flex; justify-content:space-between; align-items:baseline; gap:8px; padding:10px 0; border-bottom:1px solid #25202b; }
 .home-details dt,.home-input-summary span { color:#b6aebe; font-size:13px; flex-shrink:0; }

@@ -3,7 +3,10 @@ import { computed } from 'vue'
 import type { GamepadInputSample, GamepadIntent, GamepadPreview } from '../types'
 import { gamepadStatusLabel } from '../domain/gamepad'
 
-const props = defineProps<{ gamepad: GamepadPreview | null; issue: string | null; selectedSlot: number }>()
+const props = defineProps<{
+  gamepad: GamepadPreview | null; issue: string | null; selectedSlot: number
+  connectedGamepads: number[]; controllingSlot: number | null
+}>()
 const emit = defineEmits<{ selectSlot: [index: number]; control: [] }>()
 const slot = computed(() => props.gamepad?.slots.find(item => item.index === props.selectedSlot))
 const sample = computed(() => slot.value?.fresh ? slot.value.sample : null)
@@ -36,11 +39,11 @@ const settings = computed(() => {
   ]
 })
 const mappings = [
-  ['左摇杆', '前后双向推进；左右差动；仅横拨不原地转'],
-  ['Y / A', '按住俯仰轴负 / 正转；松开或同按停止'],
-  ['十字左 / 右', '按住横滚轴正 / 负转；松开或同按停止'],
-  ['RT / LT', '尾舵目标正 / 负向改变；松开或双按保持目标'],
-  ['B / X', 'B 尾舵回中；X 退出遥控'],
+  ['左摇杆', '前后推进，左右差动，单独横拨不原地转向'],
+  ['Y / A', '俯仰轴负转 / 正转，松开或同时按下停止'],
+  ['十字左 / 右', '横滚轴正转 / 负转，松开或同时按下停止'],
+  ['RT / LT', '尾舵目标角增大 / 减小，松开或同时按下保持目标角'],
+  ['B / X', 'B 尾舵回中　X 退出接管'],
   ['泵 / 校准', '未映射'],
 ]
 function format(value: number | null | undefined, digits = 1) { return typeof value === 'number' ? value.toFixed(digits) : '—' }
@@ -51,11 +54,14 @@ function format(value: number | null | undefined, digits = 1) { return typeof va
   <section class="gamepad-view" data-testid="gamepad-view" :data-available="slot?.fresh === true">
     <div class="gamepad-toolbar">
       <div><strong>手柄预览</strong> <button class="details-link" @click="emit('control')">打开遥控 ↗</button></div>
-      <div class="gamepad-slots" role="group" aria-label="选择预览手柄槽位">
-        <button v-for="index in [0, 1, 2, 3]" :key="index" :data-testid="'gamepad-slot-' + index" :class="{ selected: selectedSlot === index }" :aria-pressed="selectedSlot === index" @click="emit('selectSlot', index)">
-          <i :class="gamepad?.slots.find(item => item.index === index)?.fresh ? 'tone-ok' : 'tone-muted'"></i>槽位 {{ index }}
+      <div v-if="connectedGamepads.length > 1" class="gamepad-slots" role="group" aria-label="选择预览手柄">
+        <button v-for="index in connectedGamepads" :key="index" :data-testid="'gamepad-slot-' + index" :class="{ selected: selectedSlot === index }" :aria-pressed="selectedSlot === index" @click="emit('selectSlot', index)">
+          <i :class="gamepad?.slots.find(item => item.index === index)?.fresh ? 'tone-ok' : 'tone-muted'"></i>手柄 {{ index + 1 }}{{ controllingSlot === index ? ' · 接管中' : '' }}
         </button>
       </div>
+      <button v-else-if="connectedGamepads.length === 1 && !connectedGamepads.includes(selectedSlot)"
+              class="details-link" data-testid="preview-connected"
+              @click="emit('selectSlot', connectedGamepads[0])">查看已连接的手柄</button>
     </div>
     <div class="gamepad-state-strip" role="status">
       <span data-testid="gamepad-service-status">{{ serviceLabel }}</span>
@@ -73,7 +79,7 @@ function format(value: number | null | undefined, digits = 1) { return typeof va
           </tbody></table>
           <div class="gamepad-buttons"><div v-for="button in buttons" :key="button.key" :data-testid="'gamepad-button-' + button.key" :data-value="sample?.[button.key] ?? ''" :data-available="!!sample" :class="{ pressed: sample?.[button.key] }"><strong>{{ button.label }}</strong><span>{{ !sample ? '—' : sample[button.key] ? '按住' : '松开' }}</span></div></div>
         </div>
-        <p v-if="slot?.status === 'disconnected'" class="gamepad-panel-note">将手柄连接到运行 URGC 的电脑。</p>
+        <p v-if="slot?.status === 'disconnected'" class="gamepad-panel-note">手柄需连接到运行 URGC 后台的电脑</p>
       </section>
       <section class="panel gamepad-intent-panel" data-testid="gamepad-intent-panel">
         <header class="panel-heading"><h2>映射目标</h2></header>

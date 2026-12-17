@@ -41,7 +41,10 @@ h1, h2, p, dl, dd, ol, pre { margin: 0; }
 .calibration-dialog::backdrop { background:#020104b8; }
 .calibration-dialog h2 { margin:0; font-size:20px; font-weight:600; }
 .calibration-dialog p { margin:14px 0 0; font-size:14px; line-height:1.65; }
-.calibration-dialog .calibration-peer { color:#bcafce; margin-top:4px; font:14px Consolas,monospace; overflow-wrap:anywhere; }
+.calibration-dialog .calibration-subtitle { margin-top:2px; font-size:13px; color:#bcafce; }
+.calibration-dialog .calibration-peer { margin:14px 0; padding-bottom:12px; border-bottom:1px solid var(--line); font-size:13px; overflow-wrap:anywhere; }
+.calibration-dialog strong { color:var(--amber); font-weight:500; }
+.calibration-hint, .notice-bar { white-space:pre-line; }
 .calibration-dialog div { margin-top:24px; display:flex; justify-content:flex-end; gap:24px; }
 .calibration-dialog button { padding:8px 20px; border:1px solid #685c70; background:#1d1921; }
 .calibration-dialog .confirm-start { color:#211909; background:#f2c38b; border-color:#f2c38b; font-weight:600; }
