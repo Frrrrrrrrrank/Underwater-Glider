@@ -110,6 +110,29 @@ class DevTools:
             raise AssertionError(result["exceptionDetails"])
         return result.get("result", {}).get("value")
 
+    async def view_point(self, mode):
+        """用可点击区域取坐标，不能让图标或圆片截走指针。"""
+        point = await self.evaluate("""(() => {
+            const e = document.querySelector('[data-view-mode=""" + mode + """]');
+            const r = e.getBoundingClientRect(), x = r.x + r.width / 2, y = r.y + r.height / 2;
+            return r.width >= 32 && r.height >= 32 && document.elementFromPoint(x, y) === e ? {x, y} : null;
+        })()""")
+        if not point:
+            raise AssertionError("主画面选择区不可点击 " + mode)
+        return point
+
+    async def expect_view(self, mode, *, preview=False):
+        state = await self.evaluate("""(() => {
+            const rail = document.querySelector('.view-switch');
+            return {mode:rail.querySelector('input:checked')?.value, map:!!document.querySelector('.relative-track'),
+                    preview:rail.classList.contains('dragging'),
+                    center:parseFloat(getComputedStyle(rail).getPropertyValue('--thumb-x'))};
+        })()""")
+        if (state['mode'] != mode or state['map'] != (mode == 'map') or state['preview'] != preview
+                or not preview and state['center'] != (25 if mode == 'video' else 75)):
+            raise AssertionError({'expected_view': mode, 'dragging': preview, 'actual': state})
+        return state['center']
+
 
 class LocalFixtureLink:
     """仅提供长文件名界面夹具，不打开任何设备端口或写记录文件。"""
@@ -199,6 +222,14 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
             await asyncio.sleep(.16)  # 等待按钮颜色过渡结束，不把中间帧当作最终颜色
             if await cdp.evaluate('document.documentElement.dataset.theme') != expected:
                 raise AssertionError('主题切换未生效 ' + expected)
+            if not await cdp.evaluate("""(() => {
+                const button = document.querySelector('[data-testid=theme-toggle]');
+                const dark = document.documentElement.dataset.theme === 'dark';
+                return !button.textContent.trim() && button.ariaLabel === (dark ? '切换为日光浅灰' : '切换为紫黑')
+                    && button.title === button.ariaLabel && !!button.querySelector('svg circle') === dark
+                    && button.querySelector('svg path') && button.offsetWidth >= 32 && button.offsetHeight >= 32;
+            })()"""):
+                raise AssertionError('主题按钮的图标、名称或点击区域不符 ' + expected)
 
         async def reload_theme(expected):
             await cdp.evaluate('window.beforeReload = true')
@@ -234,6 +265,26 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
                 && getComputedStyle(document.querySelector('.situation-view')).backgroundColor === 'rgb(0, 0, 0)'"""):
             raise AssertionError('缺少网线图标或默认仪表底色异常')
         results.append({'theme_reload_and_storage_denied': True, 'ethernet_icon': True})
+
+        # 原生键盘导航与减少动态效果独立于指针拖动。这里只用按键，不改 Vue 状态。
+        if not await cdp.evaluate("""(() => {
+            const group = document.querySelector('.view-switch[role=radiogroup]');
+            const names = [...group.querySelectorAll('input[type=radio]')].map(e => e.title === e.ariaLabel && e.title);
+            return names.join() === '视频,地图' && !group.innerText.trim() && group.querySelectorAll('svg').length === 2;
+        })()"""):
+            raise AssertionError('主画面选项缺少可访问名称或图标')
+        await cdp.call('Emulation.setEmulatedMedia', features=[{'name': 'prefers-reduced-motion', 'value': 'reduce'}])
+        await cdp.evaluate("document.querySelector('[data-view-mode=video]').focus()")
+        for key, code, target in [('ArrowRight', 39, 'map'), ('ArrowLeft', 37, 'video')]:
+            for kind in ('keyDown', 'keyUp'):
+                await cdp.call('Input.dispatchKeyEvent', type=kind, key=key, code=key, windowsVirtualKeyCode=code)
+            await cdp.expect_view(target)
+            if (await cdp.evaluate("document.activeElement.dataset.viewMode") != target
+                    or await cdp.evaluate("getComputedStyle(document.querySelector('.view-switch .thumb')).transitionDuration") != '0s'):
+                raise AssertionError('键盘焦点或减少动态效果异常')
+        await cdp.call('Emulation.setEmulatedMedia', features=[])
+        await cdp.evaluate("document.activeElement.blur()")
+        results.append({'icon_only_theme': True, 'view_radio_keyboard_and_reduced_motion': True})
 
         async def assert_estimator_ready(expected):
             state = await cdp.evaluate("""(() => {
@@ -536,7 +587,10 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
         # 监测页使用独立样本有效位，旧协议回退与停流恢复可在浏览器中复验。
         await cdp.evaluate("[...document.querySelectorAll('.navigation nav button')].find(b => b.textContent.trim() === '主页').click()")
         fixture_mode['monitor_case'] = 'track'
-        await cdp.evaluate("document.querySelector('[data-view-mode=map]').click()")
+        pos = await cdp.view_point('map')
+        for kind, buttons in [('mousePressed', 1), ('mouseReleased', 0)]:
+            await cdp.call('Input.dispatchMouseEvent', type=kind, button='left', buttons=buttons, clickCount=1, **pos)
+        await cdp.expect_view('map')
         await asyncio.sleep(2.8)
         plotted = await cdp.evaluate("""(() => {
             const root = document.querySelector('.relative-track');

@@ -151,6 +151,45 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
                     or not await cdp.evaluate("document.activeElement?.dataset.testid==='theme-toggle' && document.hasFocus()")):
                 raise AssertionError('主题按钮未获得焦点或切换失败 ' + expected)
 
+        async def press_escape():
+            for kind in ('keyDown', 'keyUp'):
+                await cdp.call('Input.dispatchKeyEvent', type=kind, key='Escape', code='Escape', windowsVirtualKeyCode=27)
+
+        async def drag_view(origin, target, *, cancel=None):
+            """按住后越过分界线，先查圆片跟手且主画面未变，再松手或撤销。"""
+            a, b = await cdp.view_point(origin), await cdp.view_point(target)
+            await cdp.call('Input.dispatchMouseEvent', type='mousePressed', button='left', buttons=1, clickCount=1, **a)
+            for fraction in (.5, .8):
+                x = a['x'] + (b['x'] - a['x']) * fraction
+                await cdp.call('Input.dispatchMouseEvent', type='mouseMoved', button='left', buttons=1, x=x, y=a['y'])
+                position = await cdp.expect_view(origin, preview=True)
+                expected = 25 + 50 * fraction if origin == 'video' else 75 - 50 * fraction
+                if abs(position - expected) > 2:
+                    raise AssertionError({'thumb': position, 'expected': expected})
+                if cancel == 'blur' and fraction == .5:
+                    shot = await cdp.call('Page.captureScreenshot', format='png')
+                    (output / 'view-drag-midpoint.png').write_bytes(base64.b64decode(shot['data']))
+            if cancel == 'return':
+                b = a
+                await cdp.call('Input.dispatchMouseEvent', type='mouseMoved', button='left', buttons=1, **b)
+            elif cancel == 'midpoint':
+                b = {'x': (a['x'] + b['x']) / 2, 'y': a['y']}
+            elif cancel == 'blur':
+                await cdp.evaluate("window.dispatchEvent(new Event('blur'))")
+                await cdp.expect_view(origin)
+            elif cancel == 'navigate':
+                await cdp.evaluate("[...document.querySelectorAll('.navigation nav button')].find(b=>b.innerText.trim()==='运行监控').click()")
+                if await cdp.evaluate("!!document.querySelector('.view-switch')"):
+                    raise AssertionError('切离主页后选择器仍占用指针')
+            elif cancel == 'escape':
+                await press_escape()
+                await cdp.expect_view(origin)
+            await cdp.call('Input.dispatchMouseEvent', type='mouseReleased', button='left', buttons=0, clickCount=1, **b)
+            if cancel == 'navigate':
+                await cdp.evaluate("[...document.querySelectorAll('.navigation nav button')].find(b=>b.innerText.trim()==='主页').click()")
+            await asyncio.sleep(.2)  # 等松手后的兼容 click 和收尾动画都结束
+            await cdp.expect_view(origin if cancel else target)
+
         async def check_header(action):
             bounds = await cdp.evaluate("""(() => {
                 const bar = document.querySelector('.topbar');
@@ -186,6 +225,8 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
                 await cdp.call('Emulation.setDeviceMetricsOverride', width=width, height=height, deviceScaleFactor=1, mobile=False)
                 await asyncio.sleep(.18)
                 await check_header('control-exit')
+                await cdp.view_point('video')
+                await cdp.view_point('map')
                 layout = await cdp.evaluate("""(() => {
                     const rect = sel => document.querySelector(sel).getBoundingClientRect();
                     const panel=rect('.manual-control'), exit=rect('.exit-control');
@@ -216,6 +257,17 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
             (output / ("control-%dx%d-fixture.png" % (width, height))).write_bytes(base64.b64decode(shot["data"]))
             results.append({"layout": [width, height], "fits": True})
 
+        await drag_view('video', 'map', cancel='blur')
+        await drag_view('video', 'map', cancel='navigate')
+        await drag_view('video', 'map', cancel='midpoint')
+        # 触屏轻点未选中图标走原生单选切换，点当前选项不应改变画面。
+        for mode in ('map', 'map', 'video'):
+            p = await cdp.view_point(mode)
+            await cdp.call('Input.dispatchTouchEvent', type='touchStart', touchPoints=[{**p, 'id': 4}])
+            await cdp.call('Input.dispatchTouchEvent', type='touchEnd', touchPoints=[])
+            await asyncio.sleep(.2)
+            await cdp.expect_view(mode)
+        results.append({'view_drag_interrupted_without_switch': True})
         if link.rows():
             raise AssertionError("打开遥控页在接管前发送了命令")
         await acquire()
@@ -267,6 +319,18 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
         await cdp.evaluate("document.querySelector('[data-home-tab=navigation]').click()")
         await stopped("网页按住时切换页签未停止")
         await mouse_up()
+        # 触摸按住点动时，鼠标拖动到另一种画面才应结束点动。中途拖回不切换。
+        touch = await point("forward")
+        await cdp.call('Input.dispatchTouchEvent', type='touchStart', touchPoints=[{**touch, 'id': 2}])
+        await wait_for(moving, "切换主画面前未推进")
+        await drag_view('video', 'map', cancel='return')
+        if not moving():
+            raise AssertionError("拖回原处误结束网页点动")
+        await drag_view('video', 'map')
+        await stopped("网页按住时切换主画面未停止")
+        await cdp.call('Input.dispatchTouchEvent', type='touchEnd', touchPoints=[])
+        await drag_view('map', 'video')
+        results.append({'view_commit_ends_jog_without_releasing': True})
         await mouse_down("forward")
         await wait_for(moving, "工作台切换前未推进")
         await cdp.evaluate("[...document.querySelectorAll('.navigation nav button')].find(b=>b.textContent.trim()==='运行监控').click()")
@@ -381,11 +445,26 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
         for tab in ('navigation', 'rdss', 'overview', 'calibration'):
             await cdp.evaluate("document.querySelector('[data-home-tab=" + tab + "]').click()")
             await asyncio.sleep(.18)
-        for mode in ('map', 'video'):
-            await cdp.evaluate("document.querySelector('[data-view-mode=" + mode + "]').click()")
-            await asyncio.sleep(.24)
-            if service.snapshot()['control_id'] != gamepad_id or not moving():
+        await drag_view('video', 'map', cancel='escape')
+        await drag_view('video', 'map')
+        # 触摸拖动也必须到松手才切换。系统发出 pointercancel 时恢复原位。
+        for ending in ('touchCancel', 'escape', 'touchEnd'):
+            # 二合一电脑可以一边触控一边按 Esc，触摸前焦点可能在另一个控件上。
+            await cdp.evaluate("document.querySelector('[data-testid=theme-toggle]').focus()")
+            for event, mode in [('touchStart', 'map'), ('touchMove', 'video')]:
+                p = await cdp.view_point(mode)
+                await cdp.call('Input.dispatchTouchEvent', type=event, touchPoints=[{**p, 'id': 3}])
+            await cdp.expect_view('map', preview=True)
+            if ending == 'escape':
+                await press_escape()
+                await cdp.expect_view('map')
+            await cdp.call('Input.dispatchTouchEvent', type='touchCancel' if ending == 'touchCancel' else 'touchEnd', touchPoints=[])
+            await asyncio.sleep(.25)
+            await cdp.expect_view('video' if ending == 'touchEnd' else 'map')
+            state = service.snapshot()
+            if state['control_id'] != gamepad_id or state['slot'] != 0 or state['phase'] != 'ACTIVE' or not moving():
                 raise AssertionError('主画面切换中断手柄接管')
+        results.append({'view_drag_and_cancel_keep_gamepad': True})
         for page in ('手柄输入', '运行监控', '遥测诊断', '会话记录', '主页'):
             await cdp.evaluate("[...document.querySelectorAll('.navigation nav button')].find(b=>b.textContent.trim()==='" + page + "').click()")
             if page == '手柄输入':

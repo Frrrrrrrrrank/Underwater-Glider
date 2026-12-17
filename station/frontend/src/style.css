@@ -116,9 +116,9 @@ h1, h2, p, dl, dd, ol, pre { margin: 0; }
 .brand img { width:36px; height:36px; object-fit:contain; }
 .brand h1 { display:inline; font-size:19px; font-weight:650; letter-spacing:.04em; }
 .brand div > span { margin-left:12px; font-size:12px; color:var(--brand-text); }
-.theme-toggle { display:inline-flex; align-items:center; gap:7px; margin-left:8px; padding:0 10px; height:34px;
-  background:transparent; border:0; color:var(--text); font-size:13px; white-space:nowrap; }
-.theme-toggle svg { width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; }
+.theme-toggle { display:grid; place-items:center; margin-left:8px; padding:0; width:36px; height:36px;
+  background:transparent; border:0; color:var(--text); }
+.theme-toggle svg { width:20px; height:20px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; }
 .theme-toggle:hover { background:var(--hover); }
 .topbar-status { display:flex; align-items:center; height:100%; gap:clamp(16px,2vw,38px); font-size:13px; white-space:nowrap; color:var(--text); }
 .status-label { display:inline-flex; gap:7px; align-items:center; font-variant-numeric:tabular-nums; }
@@ -157,10 +157,18 @@ button { transition:background-color .12s, color .12s, border-color .12s; }
 .home-workspace .workspace-heading { padding-inline:17px; }
 .workspace-heading h2 { font-size:16px; font-weight:550; flex-shrink:0; }
 .time-label { font-size:12px; color:var(--muted); flex-shrink:0; font-variant-numeric:tabular-nums; }
-.view-switch { display:inline-flex; border:1px solid var(--outline); }
-.view-switch button { min-width:64px; border:0; padding:5px 13px; font-size:13px; background:transparent; color:var(--muted); }
-.view-switch button:hover { background:var(--hover); }
-.view-switch [aria-pressed=true] { color:var(--selected-text); background:var(--selected); box-shadow:inset 0 -2px var(--marker); }
+.view-switch { position:relative; flex:none; display:flex; width:72px; height:36px; border-radius:18px;
+  background:var(--control); box-shadow:inset 0 0 0 1px var(--outline); touch-action:none; user-select:none; }
+.view-switch input { appearance:none; margin:0; padding:0; width:50%; height:100%; border:0; background:transparent; cursor:pointer; }
+.view-switch input:checked { cursor:grab; }
+.view-switch:has(input:focus-visible) { outline:2px solid var(--violet); outline-offset:2px; }
+.view-switch input:focus-visible { outline:none; }
+.view-switch svg { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; color:var(--label); }
+.view-switch .thumb { color:var(--primary-text); background:var(--primary-fill);
+  clip-path:circle(15px at var(--thumb-x) 50%); transition:clip-path .16s ease-out; }
+.view-switch:has(input:not(:checked):hover) .symbols { color:var(--violet); }
+.view-switch.dragging, .view-switch.dragging input { cursor:grabbing; }
+.view-switch.dragging .thumb { transition:none; }
 .navigation { position:absolute; inset:0 auto 0 0; width:var(--nav-width); z-index:5; display:flex; flex-direction:column;
   border-right:1px solid var(--line); background:var(--surface); padding-bottom:19px; animation:slide-left .16s ease-out; }
 .workspace:not(.left-pinned):has(.home-workspace) .navigation { bottom:var(--strip-height); }
@@ -382,7 +390,7 @@ button { transition:background-color .12s, color .12s, border-color .12s; }
   .navigation nav button { padding-inline:12px; gap:8px; }
 }
 @media(max-width:950px) {
-  .theme-toggle { margin-left:0; padding:0 6px; }
+  .theme-toggle { margin-left:0; }
   .workspace { --strip-height:108px; --nav-width:122px; }
   .topbar-status { gap:10px; font-size:11px; }
   .status-label { gap:4px; }

@@ -7,6 +7,7 @@ import TrendPanel from './components/TrendPanel.vue'
 import DiagnosticView from './components/DiagnosticView.vue'
 import RecordingView from './components/RecordingView.vue'
 import HomeView from './components/HomeView.vue'
+import ViewModeSwitch from './components/ViewModeSwitch.vue'
 import GamepadView from './components/GamepadView.vue'
 import { parseControl, type CalibrationStatus } from './domain/control'
 import { batterySummary, navigationSummary } from './domain/monitoring'
@@ -311,7 +312,7 @@ function timeLabel(value: string | null | undefined) {
               <path d="M12 1.5V4m0 16v2.5M1.5 12H4m16 0h2.5M4.6 4.6l1.8 1.8m11.2 11.2 1.8 1.8M4.6 19.4l1.8-1.8M17.6 6.4l1.8-1.8"/>
             </g>
             <path v-else d="M20.9 14.1A9.3 9.3 0 0 1 9.9 3.1a9.2 9.2 0 1 0 11 11Z"/>
-          </svg>{{ theme === 'dark' ? '日光' : '紫黑' }}
+          </svg>
         </button>
       </div>
       <div class="topbar-status">
@@ -383,10 +384,7 @@ function timeLabel(value: string | null | undefined) {
       <main class="main-workspace" :class="{ 'home-workspace': page === 'home' }">
         <div class="workspace-heading">
           <h2>{{ pages.find(item => item.key === page)?.label }}</h2>
-          <div v-if="page === 'home'" class="view-switch" role="group" aria-label="主画面">
-            <button v-for="key in (['video','map'] as const)" :key="key" :data-view-mode="key"
-                    :aria-pressed="mode === key" @click="setViewMode(key)">{{ key === 'video' ? '视频' : '地图' }}</button>
-          </div>
+          <ViewModeSwitch v-if="page === 'home'" :mode="mode" @select="setViewMode" />
           <span v-if="page === 'home' && mode === 'video'" class="time-label">无视频信号</span>
           <span v-if="page !== 'home'" class="time-label">更新 {{ timeLabel(lastEventAt) }}</span>
         </div>
