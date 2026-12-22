@@ -81,7 +81,8 @@ typedef enum
   IO_PUMP_SOURCE_OFF = 0U,
   IO_PUMP_SOURCE_SBUS = 1U,
   IO_PUMP_SOURCE_DIRECT_ETH = 2U,
-  IO_PUMP_SOURCE_PID_ETH = 3U
+  IO_PUMP_SOURCE_PID_ETH = 3U,
+  IO_PUMP_SOURCE_DEBUG = 4U
 } IoControlPumpSource;
 
 typedef enum
@@ -117,7 +118,16 @@ typedef struct
   uint32_t command_age_ms;
 } IoControlPumpDebugInfo;
 
+/* Ozone 调试命令邮箱；默认关闭。使用 uint32_t 字段便于原子读写。 */
+typedef struct
+{
+  uint32_t enabled;            /* Ozone 写 1 请求调试；写 0 释放，其他值不接受。 */
+  uint32_t run;                /* 先写 run/dir 再置 enabled=1；1=运行泵(PC13 拉高)，0=停止。 */
+  uint32_t direction_reversed; /* 0=PE4 拉高，1=PE4 拉低；其他值不接受。 */
+} IoControlPumpDebugCommand;
+
 extern volatile IoControlPumpDebugInfo g_io_pump_debug;
+extern volatile IoControlPumpDebugCommand g_io_pump_debug_cmd;
 
 extern volatile PumpMotorUart3Diag g_pump_motor_uart3_diag;
 extern volatile PumpDriverStatus g_pump_driver_status;
@@ -139,6 +149,12 @@ uint8_t IoControlPump_SubmitCommand(
     uint8_t enabled,
     uint8_t direction_reversed,
     uint32_t now_ms);
+/* 只由 StartServoTask 每拍调用。allow=0 清除使能，防止冲突结束后旧调试命令续动。
+   allow!=0 且 enabled==1 时返回 run 和 direction_reversed；本函数不写 GPIO。 */
+uint8_t IoControlPump_GetDebugCommand(
+    uint8_t allow,
+    uint8_t *out_enabled,
+    uint8_t *out_direction_reversed);
 /* PumpTask 唯一调用者：执行超时、位移限位和换向保护后写 GPIO。 */
 void IoControlPump_Poll(void);
 

@@ -17,6 +17,7 @@ static const osMutexAttr_t s_pump_bus_mutex_attr = {
 volatile PumpMotorUart3Diag g_pump_motor_uart3_diag = {0};
 volatile PumpDriverStatus g_pump_driver_status = {0};
 volatile IoControlPumpDebugInfo g_io_pump_debug = {0};
+volatile IoControlPumpDebugCommand g_io_pump_debug_cmd = {0};
 
 static void PumpDriver_BusInit(void)
 {
@@ -473,6 +474,9 @@ void IoControlPump_Init(void)
   g_io_pump_debug.interlock_reason = IO_PUMP_INTERLOCK_COMMAND_TIMEOUT;
   g_io_pump_debug.direction_guard_active = 0U;
   g_io_pump_debug.command_age_ms = 0U;
+  g_io_pump_debug_cmd.enabled = 0U;
+  g_io_pump_debug_cmd.run = 0U;
+  g_io_pump_debug_cmd.direction_reversed = 0U;
 }
 
 static void IoControlPump_SetSpeed(uint8_t enabled)
@@ -490,11 +494,12 @@ static void IoControlPump_SetSpeed(uint8_t enabled)
     HAL_GPIO_WritePin(IO_PUMP_SPEED_PORT, IO_PUMP_SPEED_PIN, pin_state);
   }
 
-  /* Speed bit1 is not controlled by upper computer yet: keep it driven low. */
-  s_io_pump_state.speed_bit1_low = 1U;
+  /* Drive PC14 high together with PC13 when pump is enabled, low when stopped. */
+  s_io_pump_state.speed_bit1_low = (s_io_pump_state.speed_bit0_high != 0U) ? 0U : 1U;
   if (IO_PUMP_SPEED_B1_PORT != NULL)
   {
-    HAL_GPIO_WritePin(IO_PUMP_SPEED_B1_PORT, IO_PUMP_SPEED_B1_PIN, GPIO_PIN_RESET);
+    GPIO_PinState b1_state = (s_io_pump_state.speed_bit0_high != 0U) ? GPIO_PIN_SET : GPIO_PIN_RESET;
+    HAL_GPIO_WritePin(IO_PUMP_SPEED_B1_PORT, IO_PUMP_SPEED_B1_PIN, b1_state);
   }
 
   /* STP must stay high unless a dedicated stop policy is added. */
@@ -528,7 +533,7 @@ uint8_t IoControlPump_SubmitCommand(
     uint32_t now_ms)
 {
   if (s_io_pump_state.initialized == 0U ||
-      source > IO_PUMP_SOURCE_PID_ETH ||
+      source > IO_PUMP_SOURCE_DEBUG ||
       enabled > 1U ||
       direction_reversed > 1U)
   {
@@ -542,6 +547,39 @@ uint8_t IoControlPump_SubmitCommand(
   s_io_pump_command.update_tick_ms = now_ms;
   s_io_pump_command.sequence = ++s_io_pump_command_seq;
   taskEXIT_CRITICAL();
+  return 1U;
+}
+
+uint8_t IoControlPump_GetDebugCommand(
+    uint8_t allow,
+    uint8_t *out_enabled,
+    uint8_t *out_direction_reversed)
+{
+  uint32_t run;
+  uint32_t direction_reversed;
+
+  if (allow == 0U)
+  {
+    g_io_pump_debug_cmd.enabled = 0U;
+    return 0U;
+  }
+
+  if (out_enabled == NULL ||
+      out_direction_reversed == NULL ||
+      g_io_pump_debug_cmd.enabled != 1U)
+  {
+    return 0U;
+  }
+
+  run = g_io_pump_debug_cmd.run;
+  direction_reversed = g_io_pump_debug_cmd.direction_reversed;
+  if (run > 1U || direction_reversed > 1U)
+  {
+    return 0U;
+  }
+
+  *out_enabled = (uint8_t)run;
+  *out_direction_reversed = (uint8_t)direction_reversed;
   return 1U;
 }
 

@@ -2836,6 +2836,8 @@ void StartServoTask(void *argument)
   uint8_t rollmotor_enable_cmd;
   uint8_t pump_enable_cmd;
   uint8_t pump_direction_cmd;
+  uint8_t pump_debug_enable_cmd = 0U;
+  uint8_t pump_debug_direction_cmd = 0U;
   uint16_t sw_left_outer = 0U;
   uint16_t sw_left_mid_1 = 0U;
   uint16_t sw_left_mid_2 = 0U;
@@ -3107,6 +3109,18 @@ void StartServoTask(void *argument)
       }
       (void)Stepper_CopyState(&stepper_state);
       stepper_cmd_rpm = stepper_state.pulse_rpm;
+    }
+    /* Ozone 仅在常规控制 OFF 时接管泵；其他来源会撤销调试使能，
+       不影响其他轴，也不在冲突消失后自动恢复旧调试目标。
+       仍走 IoControlPump_Poll() 的超时、换向死区和位移限位保护。 */
+    if (IoControlPump_GetDebugCommand(
+            (uint8_t)(mode == RC_CTRL_MODE_OFF),
+            &pump_debug_enable_cmd,
+            &pump_debug_direction_cmd) != 0U)
+    {
+      pump_source = IO_PUMP_SOURCE_DEBUG;
+      pump_enable_cmd = pump_debug_enable_cmd;
+      pump_direction_cmd = pump_debug_direction_cmd;
     }
     /* Ozone 仅在常规控制 OFF 且泵未启用时接管尾舵；其他来源会撤销调试使能，
        不影响其他轴，也不在冲突消失后自动恢复旧调试目标。 */
