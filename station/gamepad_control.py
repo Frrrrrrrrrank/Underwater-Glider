@@ -102,6 +102,11 @@ class GamepadSnapshot:
     right_trigger: float = 0.0
     button_b: bool = False
     rudder_center_seq: int = 0
+    # AUV2 直接使用四轴。共享一次 XInput 采样，不改变滑翔机的按钮或混控。
+    right_x: float = 0.0
+    right_y: float = 0.0
+    left_bumper: bool = False
+    release_seq: int = 0  # 两次艇端询问之间松开又按住 LB 也必须重新回中。
 
 
 @dataclass(frozen=True)
@@ -161,6 +166,10 @@ def _validate_connected_sample(sample, index):
         raise ValueError(sample.error or "手柄未连接")
     _bounded_number(sample.left_x, "left_x", -1, 1)
     _bounded_number(sample.forward, "forward", -1, 1)
+    _bounded_number(sample.right_x, "right_x", -1, 1)
+    _bounded_number(sample.right_y, "right_y", -1, 1)
+    if type(sample.left_bumper) is not bool:
+        raise ValueError("left_bumper 必须是布尔值")
     _bounded_number(sample.left_trigger, "left_trigger", 0, 1)
     _bounded_number(sample.right_trigger, "right_trigger", 0, 1)
     for name in ("button_x", "button_y", "button_a", "dpad_left", "dpad_right", "button_b"):
@@ -276,6 +285,9 @@ class XInputBackend:
             index=index, connected=True,
             left_x=self._normalize_axis(gamepad.sThumbLX),
             forward=self._normalize_axis(gamepad.sThumbLY),
+            right_x=self._normalize_axis(gamepad.sThumbRX),
+            right_y=self._normalize_axis(gamepad.sThumbRY),
+            left_bumper=bool(gamepad.wButtons & 0x0100),
             button_x=bool(gamepad.wButtons & 0x4000),
             button_y=bool(gamepad.wButtons & 0x8000),
             button_a=bool(gamepad.wButtons & 0x1000),
@@ -355,6 +367,7 @@ class GamepadService:
                         updated = GamepadSnapshot(
                             index=index, sample_time=previous.sample_time,
                             exit_seq=previous.exit_seq, loss_seq=loss_seq, error=error,
+                            release_seq=previous.release_seq,
                             rudder_center_seq=previous.rudder_center_seq,
                         )
                     else:
@@ -364,6 +377,8 @@ class GamepadService:
                             sample, sample_time=sample_time,
                             exit_seq=previous.exit_seq + int(rising_x),
                             loss_seq=previous.loss_seq, error="",
+                            release_seq=previous.release_seq + int(
+                                previous.left_bumper and not sample.left_bumper),
                             rudder_center_seq=previous.rudder_center_seq + int(rising_b),
                         )
                     self._samples[index] = updated

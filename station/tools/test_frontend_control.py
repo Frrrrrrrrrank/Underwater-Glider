@@ -246,7 +246,9 @@ const state = {enabled:true,phase:'IDLE',reason:null,source:null,slot:0,occupied
  control_id:null,device_session_id:null,lease_remaining_ms:0,last_command:null};
 // 在实际 setup 生命周期中创建；无需渲染 DOM。
 let controller;
-const App = {setup() { controller=api.useManualControl(vue.ref(true),vue.ref('fixture'),vue.ref(state)); return ()=>null; }};
+const live = vue.ref(true), session = vue.ref('fixture');
+const identified = vue.computed(() => live.value ? session.value : null);
+const App = {setup() { controller=api.useManualControl(live,identified,vue.ref(state)); return ()=>null; }};
 const renderer=vue.createRenderer({patchProp(){},insert(){},remove(){},createElement(){return {};},
  createText(){return {};},createComment(){return {};},setText(){},setElementText(){},parentNode(){return null;},nextSibling(){return null;}});
 window.addEventListener=window.removeEventListener=document.addEventListener=document.removeEventListener=()=>{};
@@ -280,7 +282,19 @@ assert.equal(controller.issue.value.split(String.fromCharCode(10)).length,3);
 state.calibration={can_cancel:false};
 controller.release('双轴正在校准；请先执行 calibstop，观察结束后重新进入');
 assert.doesNotMatch(controller.issue.value,/点击|calibstop|可在「双轴」取消|。/);
-app.unmount();
+// 两个状态同时变化时，提示后台离线。仅换设备时仍提示会话改变。各自只释放一次。
+(async () => {
+  controller.acquire(); FakeSocket.current.listeners.open();
+  live.value=false; await vue.nextTick();
+  assert.equal(controller.issue.value,'后台离线，已退出接管');
+  assert.equal(FakeSocket.current.sent.filter(m=>m.op==='release').length,1);
+  live.value=true; await vue.nextTick();
+  controller.acquire(); FakeSocket.current.listeners.open();
+  session.value='another'; await vue.nextTick();
+  assert.equal(controller.issue.value,'设备连接已变化');
+  assert.equal(FakeSocket.current.sent.filter(m=>m.op==='release').length,1);
+  app.unmount();
+})().catch(e=>{console.error(e);process.exitCode=1;});
 """
         result = subprocess.run(
             [self.node, "-e", COMPOSABLE_RUNNER, str(self.esbuild),

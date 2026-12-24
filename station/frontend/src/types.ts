@@ -57,8 +57,31 @@ export interface StationState {
   capabilities: CapabilityState
 }
 
+// 站内可选的只读扩展。设备连接和操纵连接有各自的生命周期。
+export interface VehicleIdentity {
+  model: 'Glider' | 'AUV2'
+  session_id: string
+  control_session_id?: string | null
+}
+
+export interface AuvEchoFrame {
+  session_id: string
+  control_session_id: string
+  sent_sequence: string
+  sequence: string
+  source: 'pad' | 'sim'
+  action: 'idle' | 'hold' | 'lost' | 'stop'
+  axes: readonly number[]       // LX、LY、RX、RY，死区处理前
+  thrusters: readonly number[]  // T1–T8 的艇端混控回显，未换算物理量
+  state: 'neutral' | 'ready' | 'active' | 'lost' | 'stopped' | 'timeout' | 'invalid' | 'closed'
+  age_ms: number
+  stop_confirmed: boolean
+}
+
 export interface GroundStationSnapshot {
   schema_version: number
+  vehicle?: VehicleIdentity | null
+  auv_echo?: AuvEchoFrame | null
   generated_at: string
   backend: BackendInfo
   device_link: DeviceLinkState

@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import type { DeviceLinkStatus, GamepadPreview, TelemetrySample } from '../types'
+import AuvThrusters from './AuvThrusters.vue'
+import { describeInput, type AuvAttitude, type AuvEcho } from '../domain/vehicle'
 import { gamepadStatusLabel } from '../domain/gamepad'
 import { numeric, travelDisplay } from '../domain/fields'
 import DataValue from './DataValue.vue'
@@ -13,6 +15,10 @@ import type { Track } from '../domain/track'
 
 const props = defineProps<{
   telemetry: Record<string, TelemetrySample>
+  auvEcho: AuvEcho | null
+  lastAuv: { label: string; sequence: string; confirmed: boolean } | null
+  attitude: AuvAttitude
+  glider: boolean
   coreLive: boolean
   deviceStatus: DeviceLinkStatus | 'unknown'
   gamepad: GamepadPreview | null
@@ -48,12 +54,24 @@ const axes = computed(() => ({
 const inputSlot = computed(() => props.gamepad?.slots.find(item => item.index === props.gamepadSlot))
 const previewMissing = computed(() => !props.slotInControl && props.connectedGamepads.length > 0
   && !props.connectedGamepads.includes(props.gamepadSlot))
+const auvTabs = [
+  { key: 'overview', label: '状态' }, { key: 'thrusters', label: '推进器' },
+  { key: 'navigation', label: '定位' }, { key: 'sensors', label: '传感器' },
+] as const
+// 分别记住两艇的侧栏选择，保持原有侧栏固定、悬停和切页行为。
+const auvTab = ref<typeof auvTabs[number]['key']>('thrusters')
+const intent = computed(() => props.auvEcho && describeInput(props.auvEcho))
+const auvMetrics = computed(() => [
+  ['深度', '—', 'm'], ['俯仰角', props.attitude?.pitch.toFixed(2) ?? '—', '°'],
+  ['横滚角', props.attitude?.roll.toFixed(2) ?? '—', '°'], ['相对位置', '北 —　东 —', 'm'],
+  ['下向速度', '—', 'm/s'], ['对底速度', '—', 'm/s'], ['离底高度', '—', 'm'], ['外部水压', '—', 'kPa'],
+])
 const selected = ref<'overview' | 'calibration' | 'navigation' | 'rdss'>('overview')
 watch(selected, () => emit('finishInput'))
 const battery = computed(() => batterySummary(props.telemetry.ugbat))
-const roll = computed(() => numeric(props.telemetry.ugekf, 'ugekf', 'roll_deg'))
-const pitch = computed(() => numeric(props.telemetry.ugekf, 'ugekf', 'pitch_deg'))
-const yaw = computed(() => numeric(props.telemetry.ugekf, 'ugekf', 'yaw_deg'))
+const roll = computed(() => props.auvEcho ? props.attitude?.roll ?? null : numeric(props.telemetry.ugekf, 'ugekf', 'roll_deg'))
+const pitch = computed(() => props.auvEcho ? props.attitude?.pitch ?? null : numeric(props.telemetry.ugekf, 'ugekf', 'pitch_deg'))
+const yaw = computed(() => props.auvEcho ? props.attitude?.yaw ?? null : numeric(props.telemetry.ugekf, 'ugekf', 'yaw_deg'))
 const poseValid = computed(() => props.coreLive && props.deviceStatus === 'connected' && roll.value !== null && pitch.value !== null)
 const headingValid = computed(() => poseValid.value && yaw.value !== null)
 const heading = computed(() => yaw.value === null ? null : ((yaw.value % 360) + 360) % 360)
@@ -124,7 +142,7 @@ const metrics = [
               </svg>
               <span v-if="!headingValid" class="compass-missing unavailable">—</span>
             </div>
-            <strong class="heading-number" data-testid="home-heading-readout" :class="{ unavailable: !headingValid }">{{ headingValid ? heading?.toFixed(1) + '°' : '—' }}</strong>
+            <strong class="heading-number" data-testid="home-heading-readout" :class="{ unavailable: !headingValid, pending: !glider && !headingValid }">{{ headingValid ? heading?.toFixed(1) + '°' : glider ? '—' : '航向待定' }}</strong>
           </div>
         </div>
       </section>
@@ -141,13 +159,68 @@ const metrics = [
                   :aria-label="right.pinned ? '收起状态侧栏' : '固定状态侧栏'" @click="$event.detail < 2 && right.togglePinned()" @dblclick.stop>
             <svg viewBox="0 0 16 16"><path :d="right.pinned ? 'M6 3L11 8L6 13' : 'M10 3L5 8L10 13'"/></svg>
           </button>
-          <button data-home-tab="overview" :class="{ selected: selected === 'overview' }" :aria-pressed="selected === 'overview'" @click="selected = 'overview'">状态</button>
-          <button data-home-tab="calibration" :class="{ selected: selected === 'calibration' }" :aria-pressed="selected === 'calibration'" @click="selected = 'calibration'">双轴</button>
-          <button data-home-tab="navigation" :class="{ selected: selected === 'navigation' }" :aria-pressed="selected === 'navigation'" @click="selected = 'navigation'">定位</button>
-          <button data-home-tab="rdss" :class="{ selected: selected === 'rdss' }" :aria-pressed="selected === 'rdss'" @click="selected = 'rdss'">北斗</button>
+          <template v-if="glider">
+            <button data-home-tab="overview" :class="{ selected: selected === 'overview' }" :aria-pressed="selected === 'overview'" @click="selected = 'overview'">状态</button>
+            <button data-home-tab="calibration" :class="{ selected: selected === 'calibration' }" :aria-pressed="selected === 'calibration'" @click="selected = 'calibration'">双轴</button>
+            <button data-home-tab="navigation" :class="{ selected: selected === 'navigation' }" :aria-pressed="selected === 'navigation'" @click="selected = 'navigation'">定位</button>
+            <button data-home-tab="rdss" :class="{ selected: selected === 'rdss' }" :aria-pressed="selected === 'rdss'" @click="selected = 'rdss'">北斗</button>
+          </template>
+          <template v-else-if="auvEcho">
+            <button v-for="tab in auvTabs" :key="tab.key" :data-home-tab="tab.key" :aria-pressed="auvTab === tab.key"
+                    :class="{ selected: auvTab === tab.key }" @click="auvTab = tab.key">{{ tab.label }}</button>
+          </template>
+          <span v-else class="pending-tab">状态</span>
         </nav>
         <div class="operation-content">
-          <div v-if="selected === 'overview'" data-testid="home-status-panel">
+          <template v-if="auvEcho">
+            <div v-if="auvTab === 'thrusters'" class="auv-mapping" data-testid="auv-mapping">
+              <div class="auv-heading"><h4>推进器映射</h4><span>仅回显（无推进器输出）</span></div>
+              <div class="auv-caption" :class="{ 'tone-warn': auvEcho.status === 'unknown' || auvEcho.status === 'lost' }">
+                <template v-if="auvEcho.frame">
+                  <span class="mono">艇端 #{{ auvEcho.frame.sequence }}</span>
+                  <span>{{ auvEcho.frame.age_ms }} ms 前（混控相对量）</span>
+                </template>
+                <span v-else>{{ auvEcho.label }}</span>
+              </div>
+              <AuvThrusters compact :values="auvEcho.frame?.thrusters ?? null" />
+              <div v-if="intent" class="auv-intent">
+                <div v-if="auvEcho.frame"><span>{{ intent.detail }}</span><strong>{{ intent.label }}</strong></div>
+                <span v-if="intent.note">{{ intent.note }}</span>
+                <button class="details-link" @click="emit('navigate', 'gamepad')">手柄输入 ↗</button>
+              </div>
+            </div>
+            <div v-else-if="auvTab === 'overview'">
+              <h4>AUV2 <small>八推进器</small></h4>
+              <dl class="home-details">
+                <div><dt>显示模式</dt><dd>仅回显</dd></div>
+                <div><dt>输入来源</dt><dd>{{ auvEcho.frame ? (auvEcho.frame.source === 'sim' ? '模拟输入' : '手柄') : '—' }}</dd></div>
+                <div><dt>回显状态</dt><dd>{{ auvEcho.label }}</dd></div>
+                <div><dt>已发序号</dt><dd>{{ auvEcho.frame?.sent_sequence ?? '—' }}</dd></div>
+                <div><dt>回显序号</dt><dd>{{ auvEcho.frame?.sequence ?? '—' }}</dd></div>
+              </dl>
+              <button class="details-link" @click="emit('navigate', 'gamepad')">手柄输入 ↗</button>
+            </div>
+            <div v-else-if="auvTab === 'navigation'">
+              <h4>定位 <small>相对位置</small></h4>
+              <dl class="home-details"><div v-for="name in ['北向位置', '东向位置', '对底速度', '离底高度']" :key="name">
+                <dt>{{ name }}</dt><dd>—</dd></div></dl>
+              <p class="calibration-hint">等待艇端定位数据</p>
+            </div>
+            <div v-else>
+              <h4>传感器</h4>
+              <dl class="home-details"><div v-for="name in ['惯性测量单元', '外部水压', 'DVL', 'GPS']" :key="name">
+                <dt>{{ name }}</dt><dd>未收到数据</dd></div></dl>
+            </div>
+          </template>
+          <div v-else-if="lastAuv" data-testid="auv-last-receipt">
+            <h4 :class="{ 'tone-warn': !lastAuv.confirmed }">{{ lastAuv.label }}</h4>
+            <p class="calibration-hint">{{ coreLive ? 'AUV2 回显连接已断开' : '上次连接 · AUV2' }}</p>
+            <dl class="home-details"><div><dt>{{ lastAuv.confirmed ? '停止确认' : '最后记录' }}</dt>
+              <dd class="mono">#{{ lastAuv.sequence }}</dd></div></dl>
+            <p v-if="coreLive" class="calibration-hint">{{ lastAuv.confirmed ? '重新连接后需回中并再次使能' : '连接已断开，无法确认艇端是否停止' }}</p>
+          </div>
+          <p v-else-if="!glider" class="calibration-hint">{{ deviceStatus === 'connected' ? '等待识别艇型' : '等待设备连接' }}</p>
+          <div v-else-if="selected === 'overview'" data-testid="home-status-panel">
             <h4>Glider <small>水下滑翔机</small></h4>
             <dl class="home-details">
               <div><dt>电池</dt><dd data-testid="home-battery" :class="'tone-' + battery.tone">{{ battery.voltage }} · {{ battery.label }}</dd></div>
@@ -200,7 +273,14 @@ const metrics = [
         <footer class="status-links"><button @click="emit('navigate', 'monitor')">运行监控 ↗</button><button @click="emit('navigate', 'diagnostic')">遥测诊断 ↗</button></footer>
       </aside>
     </div>
-    <div class="home-telemetry" aria-label="主页关键遥测">
+    <div v-if="!glider && !auvEcho" class="home-telemetry awaiting-data">等待遥测</div>
+    <div v-else-if="auvEcho" class="home-telemetry" aria-label="主页关键遥测">
+      <div v-for="[label,value,unit] in auvMetrics" :key="label" class="home-metric">
+        <span>{{ label }}</span>
+        <strong :class="{ unavailable: value.includes('—'), 'position-pair': label === '相对位置' }">{{ value }}<small>{{ unit }}</small></strong>
+      </div>
+    </div>
+    <div v-else class="home-telemetry" aria-label="主页关键遥测">
       <div v-for="metric in metrics" :key="metric.key" class="home-metric" :data-testid="'home-metric-' + metric.key">
         <template v-if="metric.key === 'position'">
           <span>EKF 位置 <small>{{ navigation.estimate === '—' ? '' : navigation.estimate }}</small></span>
@@ -289,6 +369,23 @@ const metrics = [
 .home-input-summary > div { display:flex; justify-content:space-between; gap:12px; align-items:baseline; }
 .home-input-summary strong { font-weight:500; }
 .details-link { margin-top:9px; }
+.home-telemetry.awaiting-data { display:flex; padding-inline:16px; color:var(--label); }
+.heading-number.pending { font:12px 'Microsoft YaHei',sans-serif; }
+.pending-tab { align-self:center; text-align:center; color:var(--label); }
+.auv-mapping { display:flex; flex-direction:column; min-height:100%; }
+.auv-heading, .auv-caption, .auv-intent div { display:flex; align-items:baseline; justify-content:space-between; gap:6px; flex-wrap:wrap; }
+.auv-heading span { color:var(--violet); font-size:12px; }
+.auv-caption { color:var(--label); font-size:12px; border-bottom:1px solid var(--line); padding-bottom:10px; margin-bottom:10px; }
+.auv-caption .mono { font-size:14px; overflow-wrap:anywhere; }
+.auv-intent { margin-top:auto; border-top:1px solid var(--line); display:grid; gap:7px; justify-items:start; padding-top:9px; color:var(--muted); font-size:12px; }
+.auv-intent div { width:100%; color:var(--label); }
+.auv-intent strong { color:var(--text); font-weight:550; font-size:14px; }
+.auv-intent .details-link { margin-top:0; }
+.auv-mapping .auv-thrusters { margin-bottom:10px; }
+@media(max-height:740px) {
+  .auv-mapping :deep(.model-svg) { max-height:24vh; }
+  .auv-intent { gap:4px; padding-top:6px; }
+}
 .status-links { display:flex; align-items:center; justify-content:space-between; padding:10px 16px; border-top:1px solid var(--line); flex-shrink:0; }
 .home-telemetry { display:grid; grid-template-columns:.93fr .88fr .88fr 1.72fr 1fr 1.08fr 1.14fr 1fr; align-items:center; min-width:0; border-top:1px solid var(--header-edge); background:var(--surface); }
 .home-metric { min-width:0; padding:0 clamp(9px,1vw,20px); border-right:1px solid var(--line); }

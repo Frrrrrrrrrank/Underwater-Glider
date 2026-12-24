@@ -1,13 +1,16 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { GamepadInputSample, GamepadIntent, GamepadPreview } from '../types'
+import AuvGamepad from './AuvGamepad.vue'
+import type { AuvEcho } from '../domain/vehicle'
 import { gamepadStatusLabel } from '../domain/gamepad'
 
 const props = defineProps<{
+  auvEcho: AuvEcho | null
   gamepad: GamepadPreview | null; issue: string | null; selectedSlot: number
   connectedGamepads: number[]; controllingSlot: number | null
 }>()
-const emit = defineEmits<{ selectSlot: [index: number]; control: [] }>()
+const emit = defineEmits<{ selectSlot: [index: number]; control: []; diagnose: [] }>()
 const slot = computed(() => props.gamepad?.slots.find(item => item.index === props.selectedSlot))
 const previewMissing = computed(() => props.connectedGamepads.length > 0 && !props.connectedGamepads.includes(props.selectedSlot))
 const sample = computed(() => slot.value?.fresh ? slot.value.sample : null)
@@ -52,7 +55,8 @@ function format(value: number | null | undefined, digits = 1) { return typeof va
 </script>
 
 <template>
-  <section class="gamepad-view" data-testid="gamepad-view" :data-available="slot?.fresh === true">
+  <AuvGamepad v-if="auvEcho" :echo="auvEcho" @diagnose="emit('diagnose')" />
+  <section v-else class="gamepad-view" data-testid="gamepad-view" :data-available="slot?.fresh === true">
     <div class="gamepad-toolbar">
       <div><strong>手柄预览</strong> <button class="details-link" @click="emit('control')">打开遥控 ↗</button></div>
       <div v-if="connectedGamepads.length > 1" class="gamepad-slots" role="group" aria-label="选择预览手柄">

@@ -91,12 +91,15 @@ class DevTools:
         self.connection = connection
         self.sequence = 0
         self.http_methods = []
+        self.socket_urls = []
 
     async def call(self, method, **params):
         self.sequence += 1
         await self.connection.send(json.dumps({"id": self.sequence, "method": method, "params": params}))
         while True:
             result = json.loads(await asyncio.wait_for(self.connection.recv(), timeout=10))
+            if result.get('method') == 'Network.webSocketCreated':
+                self.socket_urls.append(result['params']['url'])
             if result.get('method') == 'Network.requestWillBeSent':
                 self.http_methods.append(result['params']['request']['method'])
             if result.get("id") == self.sequence:
@@ -185,6 +188,330 @@ class LocalFixtureGamepad:
         return GamepadSnapshot(index=index, connected=True, sample_time=sampled_at, **values)
 
 
+def vehicle_fixture(case, snapshot):
+    """只改本次测试返回的公开副本。八桨值按艇端已知样例给定，不在网页计算混控。"""
+    if not case:
+        return
+    link = snapshot['device_link']
+    # 明确测试两种断链快照和旧声明残留。上一艇的字段不能决定新的在线身份。
+    if case == 'cleared':
+        link.update(status='disconnected', session_id=None, peer=None)
+        snapshot['telemetry'] = {}
+        return
+    if case == 'old-claim':
+        snapshot['vehicle'] = {'model': 'AUV2', 'session_id': 'previous'}
+        return
+    if case == 'bad-snapshot':
+        snapshot['schema_version'] = -1
+        return
+    if case == 'corrupt-extension':
+        snapshot['auv_echo'] = {'malformed': True}
+        return
+    session = 'auv2-ui-test'
+    control = 'sim-test'
+    if case in ('stopped', 'restart', 'repeated', 'large', 'pad', 'pending', 'waiting', 'frozen-lost'):
+        control += '-' + case
+    if case in ('after-stop', 'empty-after-stop', 'other-control'):
+        control += '-stopped'
+    link.update(status='connected', session_id=session, peer='AUV2 LOCAL TEST ONLY')
+    # 旧艇的数据故意留在夹具的 StateStore，确保切艇时前端不会认错会话。
+    telemetry = snapshot['telemetry']
+    pose = dict(telemetry['ugekf'], source='auv2', session_id=session, age_ms=8, fresh=True,
+                quality={'status': 'valid', 'reasons': []}, invalid_fields={},
+                data={'roll_deg': 4.2, 'pitch_deg': -1.8})
+    snapshot['telemetry'] = {'auv_attitude': pose}
+    if case in ('unknown', 'prefix'):
+        snapshot['telemetry'] = {'ugfake': dict(pose, source='ethernet_tcp')} if case == 'prefix' else {}
+        return
+    identity = {'model': 'AUV2', 'session_id': session, 'control_session_id': control}
+    snapshot['vehicle'] = identity
+    # 正常样例模拟连续询问；repeated 故意用相同帧号和 0 ms 帧龄考验心跳去重。
+    sequence = str(time.monotonic_ns() // 50_000_000)
+    if case == 'large':
+        sequence = '18446744073709551615'
+    if case == 'repeated':
+        sequence = '184'
+    if case in ('pending', 'stopped'):
+        # 等待停止确认和收到确认后都只有一次请求。不能持续发起新序号的停止。
+        sequence = '185'
+    if case.startswith('replay-'):
+        identity['control_session_id'] = control = 'replay'
+        if case == 'replay-active':
+            sequence = '300'  # 先出现正常增长的高序号，再试图重放旧 active。
+    if case == 'frozen-lost':
+        sequence = '301'
+    if case in ('after-stop', 'other-control'):
+        sequence = '186'
+    frame = dict(session_id=session, control_session_id=control, sequence=sequence, sent_sequence=sequence,
+                 source='sim', action='hold', state='active', age_ms=8, stop_confirmed=False,
+                 axes=[0, 0, 0, 550], thrusters=[0] * 4 + [-500, -500, 500, 500])
+    snapshot['auv_echo'] = frame
+    if case.startswith('single-'):
+        # 单通道仅校核图层索引；不对应实际可用的单桨操纵。
+        index = int(case.split('-')[1]) - 1
+        frame.update(axes=[0] * 4, thrusters=[0] * 8)
+        frame['thrusters'][index] = [1, -1, 999, -999, 1000, -1000, 500, -500][index]
+    elif case == 'center':
+        frame.update(axes=[0] * 4, thrusters=[0] * 8)
+    elif case == 'diagonal':
+        frame.update(axes=[550, 550, 0, 0], thrusters=[0, 1000, 0, 1000, 0, 0, 0, 0])
+    elif case == 'extreme':
+        frame.update(axes=[-999, 999, 999, -999], thrusters=[999, -999] * 4)
+    elif case == 'stopped':
+        frame.update(state='stopped', action='stop', axes=[0] * 4, thrusters=[0] * 8, stop_confirmed=True, age_ms=2000)
+    elif case == 'pending':
+        frame.update(action='stop', axes=[0] * 4)
+    elif case == 'stale':
+        frame.update(age_ms=150)
+    elif case == 'mismatch':
+        frame.update(sent_sequence='1')
+    elif case in ('lost', 'replay-lost', 'frozen-lost'):
+        frame.update(action='lost', state='lost', axes=[0] * 4, thrusters=[0] * 8)
+    elif case == 'ready':
+        frame.update(state='ready', action='idle', axes=[0] * 4, thrusters=[0] * 8)
+    elif case in ('source', 'pad'):
+        frame.update(source='pad')
+    elif case == 'old-control':
+        frame.update(control_session_id='previous')
+    elif case == 'old-device':
+        identity.update(session_id='previous')
+    elif case == 'conflict':
+        snapshot['telemetry']['ugctl'] = dict(pose, source='ethernet_tcp')
+    elif case == 'short':
+        frame.update(thrusters=[500] * 7)
+    elif case == 'bad-axis':
+        frame.update(axes=[0, 0, 0, 1001])
+    elif case == 'bad-state':
+        frame.update(state='ready')
+    elif case == 'no-pose':
+        snapshot['telemetry'] = {'ugekf': telemetry['ugekf']}
+    elif case == 'other-control':
+        frame.update(control_session_id='unannounced')
+    elif case in ('waiting', 'missing', 'empty-after-stop'):
+        snapshot.pop('auv_echo')
+    elif case == 'disconnected':
+        link.update(status='disconnected')
+    elif case == 'repeated':
+        frame.update(age_ms=0)
+
+
+async def inspect_vehicles(cdp, mode, output):
+    """在同一工作台切换状态快照。没有诊断开关、设备连接、手柄及写接口。"""
+    async def wait_for(expression):
+        for _ in range(80):
+            if await cdp.evaluate(expression):
+                return
+            await asyncio.sleep(.045)
+        raise AssertionError({'vehicle_timeout': expression,
+                              'page': await cdp.evaluate('document.body.innerText.slice(0,900)')})
+
+    async def click(selector):
+        await cdp.evaluate('document.querySelector(' + json.dumps(selector) + ').click()')
+
+    async def page(index):
+        await click('.navigation nav button:nth-child(%d)' % index)
+        await wait_for("!!document.querySelector('.navigation nav button:nth-child(%d).active')" % index)
+
+    async def screenshot(name):
+        await asyncio.sleep(.18)
+        shot = await cdp.call('Page.captureScreenshot', format='png')
+        (output / ('auv2-' + name + '.png')).write_bytes(base64.b64decode(shot['data']))
+
+    async def check_frame(case, expected, *, page_index=2, valid=True, text='', timeout=False):
+        mode['vehicle'] = case
+        root = ('.auv-mapping' if page_index == 1 else '.auv-gamepad')
+        await wait_for("!!document.querySelector('" + root + "')")
+        # 给状态接口一次推送的时间，防止两个同为无效的样例误测成上一帧。
+        await asyncio.sleep(.32 if timeout else .16)
+        query = """(() => {
+            const root = document.querySelector('%s');
+            if (!root) return false;
+            const model = root.querySelector('.auv-thrusters');
+            return model?.dataset.valid === '%s'
+                && [...model.querySelectorAll('[data-thruster-glow][data-lit=true]')].map(e=>+e.dataset.thrusterGlow).join() === '%s'
+                && model.querySelectorAll('.thruster-val').length === 8
+                && [...model.querySelectorAll('.thruster-val')].every(el => %s)
+                && root.innerText.includes(%s) && !root.innerText.includes('‰');
+        })()""" % (root, str(valid).lower(), ','.join(map(str, expected)),
+                    "el.textContent.endsWith('%')" if valid else "el.textContent==='—'", json.dumps(text))
+        await wait_for(query)
+        if not expected and await cdp.evaluate(
+                "!![...document.querySelectorAll('%s .thruster-glow')].find(e=>+getComputedStyle(e).opacity!==0)" % root):
+            raise AssertionError('撤光没有立即生效 ' + case)
+
+    await wait_for("document.querySelector('[data-testid=theme-toggle] + [data-model=Glider]') !== null")
+    await cdp.call('Emulation.setDeviceMetricsOverride', width=1366, height=768, deviceScaleFactor=1, mobile=False)
+    await screenshot('glider')
+    # 等首帧期间可以隐藏旧内容，不能重建诊断页、清空用户的筛选。
+    await page(4)
+    await click('[data-topic=ugwrm]')
+    await cdp.evaluate("""(() => {
+        const input = document.querySelector('.diagnostic-view input')
+        input.value = 'roll_valid'
+        input.dispatchEvent(new Event('input', {bubbles:true}))
+    })()""")
+    mode['vehicle'] = 'unknown'
+    await wait_for("!!document.querySelector('[data-model=unknown]') && !document.querySelector('.diagnostic-view')?.offsetWidth")
+    mode.pop('vehicle')
+    await wait_for("""!!document.querySelector('.diagnostic-view')?.offsetWidth &&
+        !!document.querySelector('[data-topic=ugwrm].selected') &&
+        document.querySelector('.diagnostic-view input').value === 'roll_valid'""")
+    await page(1)
+    # 未收到第一条 UG 遥测时暂时隐藏遥控，确认 Glider 后原本的固定状态仍在。
+    await click('[data-home-tab=manual]')
+    await wait_for("document.querySelector('[data-testid=manual-control]').dataset.pinned==='true'")
+    mode['vehicle'] = 'unknown'
+    await wait_for("!!document.querySelector('.awaiting-data') && !document.querySelector('.remote').offsetWidth")
+    mode['vehicle'] = 'old-claim'
+    await wait_for("""!!document.querySelector('[data-model=Glider]') &&
+        document.querySelector('[data-testid=manual-control][data-pinned=true]').offsetWidth>0""")
+    for error_case in ('bad-snapshot', 'corrupt-extension'):
+        mode['vehicle'] = error_case
+        await asyncio.sleep(.2)
+        await wait_for("""!!document.querySelector('[data-model=Glider]') &&
+            !!document.querySelector('[data-testid=manual-control][data-pinned=true]')""")
+    mode.pop('vehicle')
+    await click('[data-home-tab=manual]')
+    await wait_for("document.querySelector('[data-testid=manual-control]').dataset.pinned==='false'")
+    for case in ('unknown', 'prefix', 'old-device', 'conflict', 'disconnected'):
+        mode['vehicle'] = case
+        await asyncio.sleep(.16)
+        await wait_for("""!!document.querySelector('[data-model=unknown]')
+            && !document.querySelector('[data-testid=control-acquire],.auv-thrusters,[data-home-tab=calibration]')""")
+    mode['vehicle'] = 'pitch'
+    await wait_for("!!document.querySelector('[data-model=AUV2]') && !!document.querySelector('.auv-mapping')")
+    await check_frame('pitch', [5, 6, 7, 8], page_index=1, text='推进器映射')
+    await wait_for("""document.querySelector('[data-testid=home-attitude]').dataset.valid==='true'
+        && !document.querySelector('[data-testid=control-acquire],[data-home-tab=calibration]')
+        && !!document.querySelector('[data-home-tab=thrusters]')""")
+    for tab in ('overview', 'navigation', 'sensors', 'thrusters'):
+        await click('[data-home-tab=' + tab + ']')
+        await wait_for("!!document.querySelector('[data-home-tab=" + tab + "][aria-pressed=true]')")
+    await click('[data-testid=right-pin]')
+    await wait_for("!!document.querySelector('[data-testid=right-open]')")
+    await click('[data-testid=right-open]')
+    await click('[data-testid=right-pin]')
+    await wait_for("document.querySelector('#status-side').dataset.pinned==='true'")
+    # 两种主题、两处模型、同一通道。故意保持轴值为零，网页若自行混控就会失败。
+    for day in (False, True):
+        if day:
+            await click('[data-testid=theme-toggle]')
+        for width, height in ((1280, 720), (1366, 768), (1920, 1080)):
+            await cdp.call('Emulation.setDeviceMetricsOverride', width=width, height=height, deviceScaleFactor=1, mobile=False)
+            for index in (1, 2):
+                await page(index)
+                await check_frame('pitch', [5, 6, 7, 8], page_index=index, text='机头下压')
+                selector = '.auv-mapping' if index == 1 else '.auv-gamepad'
+                await wait_for("document.querySelector('" + selector + " .auv-thrusters').dataset.theme==='" +
+                               ('day' if day else 'dark') + "'")
+                geometry = await cdp.evaluate("""(() => {
+                    const root=document.querySelector('%s')
+                    const boxes=[root.closest('.operation-content') || root, ...root.querySelectorAll('.thruster-cell,.panel,.model-stage,.thruster-val')];
+                    return boxes.filter(b=>b.scrollWidth>b.clientWidth+2 || b.scrollHeight>b.clientHeight+2
+                        || b.getBoundingClientRect().bottom>innerHeight+1)
+                        .map(b=>[b.className,b.scrollWidth,b.clientWidth,b.scrollHeight,b.clientHeight]);
+                })()""" % selector)
+                if geometry:
+                    raise AssertionError({'vehicle_overflow': [width, height, index, geometry]})
+                await screenshot(('home' if index == 1 else 'gamepad') + '-' + str(width) + ('-day' if day else ''))
+        for index in (1, 2):
+            await page(index)
+            for channel in range(1, 9):
+                await check_frame('single-%d' % channel, [channel], page_index=index)
+                await wait_for("""[...document.querySelectorAll('%s .thruster-val')].map(e=>e.innerText)
+                    [%s]===%s""" % ('.auv-mapping' if index == 1 else '.auv-gamepad', channel - 1,
+                                     json.dumps(['+0.1%', '−0.1%', '+99.9%', '−99.9%', '+100%', '−100%', '+50%', '−50%'][channel - 1])))
+            await check_frame('extreme', list(range(1, 9)), page_index=index, text='−99.9%')
+            await check_frame('ready', [], page_index=index, text='已回中，等待使能')
+            await check_frame('center', [], page_index=index, text='0%')
+            await check_frame('stale', [], page_index=index, valid=False, text='停止待确认')
+    await click('[data-testid=theme-toggle]')
+    await cdp.call('Emulation.setDeviceMetricsOverride', width=1366, height=768, deviceScaleFactor=1, mobile=False)
+    await check_frame('center', [], text='双杆回中')
+    await screenshot('center')
+    await check_frame('diagonal', [2, 4], text='+100%')
+    await screenshot('diagonal')
+    await check_frame('pitch', [5, 6, 7, 8], text='+55%')
+    await wait_for("""document.querySelector('[data-testid=sent-sequence]').textContent ===
+        document.querySelector('[data-testid=echo-sequence]').textContent &&
+        document.querySelector('[data-axis=RY]').textContent === '+55%' &&
+        document.querySelector('[data-stick="1"]').getAttribute('transform').includes('-8.8')""")
+    await check_frame('source', [], valid=False, text='来源或序号冲突')
+    await check_frame('pad', [5, 6, 7, 8], text='手柄输入')
+    for case, label in (('mismatch', '收发序号不符'), ('bad-state', '回显状态冲突'),
+                        ('old-control', '回显会话不符'), ('short', '格式错误'),
+                        ('bad-axis', '格式错误'), ('lost', '手柄输入中断，等待重新回中'),
+                        ('missing', '回显中断，停止待确认'), ('waiting', '等待艇端回显'),
+                        ('pending', '停止待确认'), ('stale', '停止待确认')):
+        await check_frame(case, [], valid=False, text=label)
+    await screenshot('stale')
+    await check_frame('stopped', [], valid=False, text='已收到停止确认', timeout=True)
+    await screenshot('stopped')
+    await page(1)
+    mode['vehicle'] = 'cleared'
+    await wait_for("""document.querySelector('[data-testid=auv-last-receipt]')?.innerText.includes('#185')
+        && document.querySelector('[data-testid=auv-last-receipt]').innerText.includes('艇端已确认停止')
+        && !!document.querySelector('[data-model=unknown]') && !!document.querySelector('.awaiting-data')
+        && !document.querySelector('.auv-thrusters,[data-home-tab=calibration]')""")
+    await screenshot('stop-disconnected')
+    await check_frame('restart', [5, 6, 7, 8], page_index=1)
+    mode['vehicle'] = 'disconnected'
+    await wait_for("""document.querySelector('[data-testid=auv-last-receipt]')?.innerText.includes('未收到停止确认')
+        && !document.querySelector('.auv-thrusters') && !!document.querySelector('[data-model=unknown]')""")
+    await screenshot('link-lost')
+    # 停止回执的历史记录不能在后台离线时解释为艇当前仍在停止。
+    await check_frame('stopped', [], page_index=1, valid=False, text='已收到停止确认')
+    mode['vehicle'] = 'bad-snapshot'
+    await asyncio.sleep(3.55)
+    await wait_for("""document.querySelector('[data-testid=auv-last-receipt]')?.innerText.includes('后台离线，艇端状态未知')
+        && document.querySelector('[data-testid=auv-last-receipt]').innerText.includes('#185')
+        && !document.body.innerText.includes('已确认停止') && !document.body.innerText.includes('已收到停止确认')""")
+    await screenshot('backend-lost')
+    for conflict in ('after-stop', 'other-control'):
+        await check_frame('restart', [5, 6, 7, 8], page_index=1)
+        await check_frame('stopped', [], page_index=1, valid=False, text='已收到停止确认')
+        await check_frame('empty-after-stop', [], page_index=1, valid=False, text='已收到停止确认')
+        for case in (conflict, 'empty-after-stop', 'stopped'):
+            await check_frame(case, [], page_index=1, valid=False, text='停止回执冲突，停止待确认')
+        mode['vehicle'] = 'cleared'
+        await wait_for("""document.querySelector('[data-testid=auv-last-receipt]')?.innerText.includes('停止回执冲突')
+            && document.querySelector('[data-testid=auv-last-receipt]').innerText.includes('#186')
+            && !document.body.innerText.includes('艇端已确认停止')""")
+    await screenshot('stop-conflict')
+    await check_frame('pitch', [5, 6, 7, 8], page_index=1)
+    await page(2)
+    await check_frame('replay-start', [5, 6, 7, 8])
+    await check_frame('replay-lost', [], valid=False, text='手柄输入中断，等待重新回中')
+    await screenshot('input-lost')
+    await check_frame('replay-active', [], valid=False, text='来源或序号冲突')
+    await check_frame('frozen-lost', [], valid=False, text='回显中断，停止待确认', timeout=True)
+    await check_frame('repeated', [], valid=False, text='停止待确认', timeout=True)
+    mode['vehicle'] = 'large'
+    await wait_for("document.querySelector('[data-testid=echo-sequence]').textContent==='#18446744073709551615'")
+    await check_frame('no-pose', [5, 6, 7, 8])
+    await page(1)
+    await wait_for("document.querySelector('[data-testid=home-attitude]').dataset.valid==='false'")
+    await check_frame('pitch', [5, 6, 7, 8], page_index=1)
+    for index in (3, 4, 5):
+        await page(index)
+        await asyncio.sleep(.15)
+        if await cdp.evaluate("!!document.querySelector('[data-testid=control-acquire],.monitor-grid,[data-testid=start-calibration]')"):
+            raise AssertionError('AUV2 误加载 H7 专属入口')
+        if index != 5:
+            await wait_for("!!document.querySelector('.auv-monitor')")
+            await screenshot('monitor' if index == 3 else 'diagnostic')
+    await page(1)
+    mode['vehicle'] = 'old-claim'
+    await wait_for("""!!document.querySelector('[data-model=Glider]') &&
+        !!document.querySelector('[data-home-tab=calibration]') && !document.querySelector('.auv-thrusters')""")
+    mode.pop('vehicle')
+    if any('/ws/control' in url for url in cdp.socket_urls) or any(m not in ('GET', 'HEAD') for m in cdp.http_methods):
+        raise AssertionError({'unexpected_connections': cdp.socket_urls, 'methods': cdp.http_methods})
+    return {'vehicle_identity_and_return': True, 'views': 2, 'themes': 2, 'sizes': 3,
+            'individual_channels': 8, 'age_and_stop': True, 'no_control_socket': True,
+            'glider_filter_restored': True, 'offline_receipt_history': True, 'conflicted_stop': True}
+
+
 async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
     async with websockets.connect(cdp_url, max_size=20 * 1024 * 1024) as connection:
         cdp = DevTools(connection)
@@ -218,7 +545,11 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
             raise AssertionError({'theme': theme})
         if any(theme[key] != '0px' for key in ('radius', 'leftBorder', 'rightBorder')) or 'linear-gradient' not in theme['gradient']:
             raise AssertionError({'theme': theme})
-        results = [{'theme': theme}]
+        results = [{'theme': theme}, await inspect_vehicles(cdp, fixture_mode, output)]
+        if fixture_mode['vehicle_only']:
+            print(json.dumps(results, ensure_ascii=False, indent=2))
+            await cdp.call("Browser.close")
+            return
 
         async def switch_theme(expected):
             await cdp.evaluate("document.querySelector('[data-testid=theme-toggle]').click()")
@@ -609,6 +940,8 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
         await daylight_shot('map-1280')
         if not await cdp.evaluate("!!document.querySelector('[data-testid=track-position]')"):
             raise AssertionError('主题切换后 EKF 当前位置丢失')
+        # 断线残留的上一艇声明不属于本次 Glider 会话，不能把已画出的历史航迹清空。
+        fixture_mode['vehicle'] = 'old-claim'
         store.set_link(LinkStatus.DISCONNECTED)
         await asyncio.sleep(.4)
         if not await cdp.evaluate("""(() => {
@@ -620,6 +953,7 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
                 && warning && scale.bottom<warning.top;
         })()"""):
             raise AssertionError('断线后轨迹或比例尺不可见，或仍显示当前位置')
+        fixture_mode.pop('vehicle')
         store.set_link(LinkStatus.CONNECTED, peer='LOCAL TEST FIXTURE', session_id='browser-verification-only')
         fixture_mode['monitor_case'] = 'gps_history'
         await asyncio.sleep(.45)
@@ -968,14 +1302,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--edge", default=r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
     parser.add_argument("--output", type=Path, default=STATION_DIR.parent / ".buildtmp" / "urgc-workbench-check")
+    parser.add_argument('--vehicle-only', action='store_true', help='只验证双艇识别、回显与切换')
     args = parser.parse_args()
     if not Path(args.edge).is_file():
         parser.error("未找到 Edge，请用 --edge 指定路径")
     args.output.mkdir(parents=True, exist_ok=True)
-    store = StateStore()
+    fixture_mode = {'case': 'valid', 'gamepad': 'pressed', 'vehicle_only': args.vehicle_only}
+
+    class LocalFixtureStore(StateStore):
+        def read(self):
+            generation, snapshot = super().read()
+            vehicle_fixture(fixture_mode.get('vehicle'), snapshot)
+            return generation, snapshot
+
+    store = LocalFixtureStore()
     store.set_link(LinkStatus.CONNECTED, peer="LOCAL TEST FIXTURE", session_id="browser-verification-only")
     stopped = threading.Event()
-    fixture_mode = {'case': 'valid', 'gamepad': 'pressed'}
+
 
     def publish_fixture():
         started = time.monotonic()

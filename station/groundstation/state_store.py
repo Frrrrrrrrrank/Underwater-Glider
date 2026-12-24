@@ -69,6 +69,7 @@ class StateStore:
         self._device_link = DeviceLinkState()
         self._telemetry: Dict[str, TelemetrySample] = {}
         self._topic_generations: Dict[str, int] = {}
+        self._auv2_identity = None
 
     def _snapshot_locked(self) -> GroundStationSnapshot:
         return GroundStationSnapshot(
@@ -79,7 +80,37 @@ class StateStore:
         )
 
     def _public_snapshot_locked(self) -> Dict[str, Any]:
-        return self._snapshot_locked().to_public_dict(self._generation, self._clock())
+        snapshot = self._snapshot_locked().to_public_dict(self._generation, self._clock())
+        if self._auv2_identity is not None:
+            snapshot["vehicle"] = dict(self._auv2_identity)
+        return snapshot
+
+    def publish_auv2(self, identity: dict, samples: dict) -> bool:
+        """一帧内的艇号和各组样本原子更新。旧连接没有权限修改新会话。"""
+        with self._condition:
+            session = self._device_link.session_id
+            if (self._device_link.status is not LinkStatus.CONNECTED or not session
+                    or session != identity.get("session_id") or identity.get("model") != "AUV2"):
+                return False
+            now, at = self._clock(), utc_now_iso()
+            updates = {}
+            for topic, group in samples.items():
+                stamp = group["sample_us"]
+                acquired = now - group["age_ms"] / 1000.0
+                old = self._telemetry.get(topic)
+                if old and old.session_id == session and old.data.get("sample_us") == stamp:
+                    # 重复的网关心跳不能续期传感器，显式失效仍在本帧生效。
+                    acquired = min(acquired, old.received_monotonic_s)
+                updates[topic] = TelemetrySample(
+                    source="auv2", topic=topic, session_id=session, received_at=at,
+                    received_monotonic_s=acquired, stale_after_ms=group["ttl_ms"] - 1,
+                    data=deepcopy(group["data"]) | {"sample_us": stamp, "valid": group["valid"],
+                                                    "reason": group["reason"]})
+            self._auv2_identity = dict(identity)
+            self._telemetry = updates
+            self._device_link = replace(self._device_link, last_rx_at=at)
+            self._publish_locked()
+            return True
 
     def _publish_locked(self) -> None:
         self._generation += 1
@@ -137,6 +168,11 @@ class StateStore:
         now = utc_now_iso()
         with self._condition:
             connected_at = self._device_link.connected_at
+            if self._auv2_identity is not None and (
+                    status is not LinkStatus.CONNECTED or session_id != self._device_link.session_id):
+                self._auv2_identity = None
+                self._telemetry.clear()
+                self._topic_generations.clear()
             if status is LinkStatus.CONNECTED and self._device_link.status is not LinkStatus.CONNECTED:
                 connected_at = now
             elif status is LinkStatus.STOPPED:
@@ -227,5 +263,6 @@ class StateStore:
         with self._condition:
             self._telemetry.clear()
             self._topic_generations.clear()
+            self._auv2_identity = None
             self._publish_locked()
             return self._generation

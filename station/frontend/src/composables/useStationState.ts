@@ -1,5 +1,6 @@
 import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import type { CoreConnectionStatus, GamepadPreview, GroundStationSnapshot, TelemetrySample } from '../types'
+import { ECHO_TIMEOUT_MS, identifyVehicle, readAuvEcho, validSequence, type AuvEcho, type AuvReceipt } from '../domain/vehicle'
 import { ageGamepadPreview, parseGamepadPreview } from '../domain/gamepad'
 
 const HEARTBEAT_TIMEOUT_MS = 3_500
@@ -57,6 +58,101 @@ export function useStationState() {
   let socketStartedAt = performance.now()
 
   const coreLive = computed(() => coreConnection.value === 'live' && acceptedAt.value !== null && now.value - acceptedAt.value < HEARTBEAT_TIMEOUT_MS)
+  // 同一帧可能随状态推送重复出现。记住首次接收的时刻，
+  // 避免心跳或重新打开页签把它变成新帧。换操纵连接后序号可重新起算。
+  const vehicle = computed(() => identifyVehicle(snapshot.value, coreLive.value))
+  const receivedEcho = shallowRef<AuvEcho>(readAuvEcho(null, null, 0))
+  // lost 隐藏四轴与八桨，仍有自己的到期时刻。真正的停止确认不随读数一起过期。
+  const echoDeadline = ref<number | null>(null)
+  const auvEcho = computed<AuvEcho>(() => {
+    if (vehicle.value?.model !== 'AUV2') return readAuvEcho(null, null, 0)
+    const current = receivedEcho.value
+    if (errorMessage.value)
+      return { status: 'unknown', label: '回显中断，停止待确认', frame: null }
+    if (echoDeadline.value === null || acceptedAt.value === null) return current
+    const elapsed = Math.max(0, now.value - acceptedAt.value)
+    // 后台已明确超时或反复推同一旧帧时，acceptEcho 已撤值并返回中断。
+    // 如果仅仅没等到下次推送，撤值但不要把浏览器调度延迟误报为艇端断连。
+    if (elapsed >= 350) return { status: 'unknown', label: '后台推送中断，停止待确认', frame: null }
+    if (now.value >= echoDeadline.value) return { status: 'waiting', label: '等待新帧', frame: null }
+    return current.frame ? readAuvEcho(vehicle.value, current.frame, elapsed) : current
+  })
+  // 共用时钟每 50 ms 更新一次。另在这一帧到期时唤醒一次，换帧或卸载时取消。
+  watch(echoDeadline, (deadline, _, cleanup) => {
+    if (deadline === null) return
+    const remaining = deadline - performance.now()
+    const timer = window.setTimeout(() => { now.value = performance.now() }, Math.max(0, Math.ceil(remaining)))
+    cleanup(() => window.clearTimeout(timer))
+  })
+  // 只保存本操纵连接最后一帧的校验信息；拔线时只留回执序号，不复用实时输入。
+  const auvReceipt = shallowRef<AuvReceipt | null>(null)
+  let last: { device: string; control: string; source: string; seq: bigint; origin: number;
+    payload: string | null; ending: boolean } | null = null
+
+  function acceptEcho(data: GroundStationSnapshot, time: number): AuvEcho {
+    const id = identifyVehicle(data, true)
+    const f = data.auv_echo
+    const result = readAuvEcho(id, f, 0)
+    const link = data.device_link
+    if (id?.model === 'Glider' || (link.status === 'connected' && link.session_id && link.session_id !== last?.device)
+        || (id?.control_session_id && id.control_session_id !== last?.control)) {
+      last = null
+      auvReceipt.value = null
+    }
+
+    // 停止回执只对这次操纵有效。可重复展示同一回执，但随后出现矛盾信息时，
+    // 即使再推旧回执、清空字段或断开连接，也不能重新宣称已停止。
+    const prior = auvReceipt.value
+    if (prior?.status === 'confirmed' && f && last) {
+      const same = f.sequence === prior.sequence && f.source === last.source
+        && readAuvEcho({ model: 'AUV2', session_id: last.device, control_session_id: last.control }, f, 0).status === 'stopped'
+      if (!same) {
+        auvReceipt.value = { sequence: validSequence(f.sequence) ? f.sequence : prior.sequence, status: 'conflict' }
+      }
+    }
+    if (auvReceipt.value?.status === 'conflict')
+      return { status: 'unknown', label: '停止回执冲突，停止待确认', frame: null }
+    if (id?.model === 'AUV2' && !f) {
+      if (prior?.status === 'confirmed') return { status: 'stopped', label: '已收到停止确认', frame: null }
+      // 第一帧尚未到达和曾经有回显、随后字段消失是两件事。后者不能回到初次等待。
+      if (last?.device === id.session_id && (!id.control_session_id || id.control_session_id === last.control)) {
+        last.payload = null
+        return { status: 'unknown', label: '回显中断，停止待确认', frame: null }
+      }
+    }
+
+    // 匹配失败后即使又见到刚才的帧也不能恢复亮层。必须收到更高序号的新回显。
+    if (!id?.control_session_id || f?.session_id !== id.session_id ||
+        f.control_session_id !== id.control_session_id || !validSequence(f.sequence) ||
+        f.sent_sequence !== f.sequence || (f.source !== 'pad' && f.source !== 'sim')) {
+      if (last) last.payload = null
+      return result
+    }
+    const seq = BigInt(f.sequence)
+    const timed = result.frame !== null || result.status === 'lost'
+    const payload = timed ? JSON.stringify([f.action, f.axes, f.state, f.thrusters]) : null
+    let origin = time - f.age_ms
+    if (last && last.device === id.session_id && last.control === id.control_session_id) {
+      const repeated = seq === last.seq
+      if (last.source !== f.source || seq < last.seq || (last.ending && (!repeated || f.action !== 'stop'))
+          || (repeated && payload && payload !== last.payload)) {
+        last.payload = null
+        return { status: 'unknown', label: '回显来源或序号冲突', frame: null }
+      }
+      if (repeated && payload) origin = Math.min(origin, last.origin)
+    }
+
+    // lost、未确认 stop 和坏数值也要推进序号，否则较早的 active 可能在短暂失联后再次点亮。
+    last = { device: id.session_id, control: id.control_session_id, source: f.source, seq, origin,
+      payload, ending: f.action === 'stop' }
+    if (result.status === 'stopped' || result.frame) {
+      auvReceipt.value = { sequence: f.sequence, status: result.status === 'stopped' ? 'confirmed' : 'unconfirmed' }
+    } else if (f.action === 'stop' || f.action === 'lost') {
+      auvReceipt.value = { sequence: f.sequence, status: 'unconfirmed' }
+    }
+    return timed ? readAuvEcho(id, { ...f, age_ms: time - origin }, 0) : result
+  }
+
   const gamepad = computed(() => ageGamepadPreview(gamepadSnapshot.value, acceptedAt.value === null ? 0 : Math.max(0, now.value - acceptedAt.value), coreLive.value))
   const gamepadIssue = computed(() => !coreLive.value ? '后台离线' : gamepadParseIssue.value ?? gamepad.value?.error ?? null)
   const deviceStatus = computed(() => coreLive.value ? snapshot.value?.device_link.status ?? 'unknown' : 'unknown')
@@ -86,6 +182,9 @@ export function useStationState() {
     snapshot.value = value
     acceptedAt.value = performance.now()
     now.value = acceptedAt.value
+    const echo = acceptEcho(value, acceptedAt.value)
+    receivedEcho.value = echo
+    echoDeadline.value = last && (echo.frame || echo.status === 'lost') ? last.origin + ECHO_TIMEOUT_MS : null
     lastEventAt.value = new Date().toISOString()
   }
   async function fetchInitialState() {
@@ -183,5 +282,5 @@ export function useStationState() {
     closePageStream()
     if (clockTimer !== null) window.clearInterval(clockTimer)
   })
-  return { snapshot, coreConnection, coreLive, deviceStatus, lastEventAt, errorMessage, telemetry, allFresh, missingTopics, events, now, gamepad, gamepadIssue }
+  return { snapshot, coreConnection, coreLive, deviceStatus, lastEventAt, errorMessage, telemetry, allFresh, missingTopics, events, now, gamepad, gamepadIssue, vehicle, auvEcho, auvReceipt }
 }

@@ -80,7 +80,17 @@ def evaluate_telemetry_quality(
                 # 非有限数优先保留直接原因；同字段有多个有效位时保留首个失败原因。
                 invalid_fields.setdefault(name, reason)
 
-    if topic == "ugekf":
+    if topic.startswith("auv_"):
+        # 水平位置、绝对航向无效不影响独立的横滚和俯仰。yaw_deg 可为 null。
+        fields = {"auv_attitude": ("roll_deg", "pitch_deg"), "auv_depth": ("depth_m",),
+                  "auv_pressure": ("pressure_pa",), "auv_estimator": ("reset_count",)}
+        if cleaned.get("valid") is not True:
+            invalid_fields["valid"] = str(cleaned.get("reason") or "auv_invalid")
+            mark(fields.get(topic, ()), invalid_fields["valid"])
+        for key in fields.get(topic, ()):
+            if type(cleaned.get(key)) not in (int, float):
+                invalid_fields.setdefault(key, "missing_measurement")
+    elif topic == "ugekf":
         flags = cleaned.get("fl")
         if _is_uint32(flags):
             if not int(flags) & (1 << 1):

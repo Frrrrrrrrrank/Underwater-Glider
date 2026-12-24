@@ -473,6 +473,66 @@ class GamepadApiTests(unittest.TestCase):
         self.assertGreaterEqual(sent_at[1] - sent_at[0], 0.09)
         self.assertGreaterEqual(sent_at[2] - sent_at[1], 0.09)
 
+    def test_ws_uses_fast_period_only_for_current_auv2_session(self):
+        """模拟一次 10 ms 和一次 65 ms 的唤醒延迟。短延迟不累积，错过整拍不追发。"""
+        app = self.create_app(self.store, device_link_enabled=False, gamepad_preview=self.preview)
+        read_snapshot = self.store.read
+        outer = self
+        periods = []
+        clock = FakeClock(0.0)
+        valid = {"model": "AUV2", "session_id": "demo"}
+        cases = [
+            # 身份、连接状态、当前会话、旧艇样本所在的会话、本轮应等待的秒数
+            (None, "connected", "demo", None, 0.1),
+            (valid, "connected", "demo", None, 0.05),
+            (valid, "connected", "demo", "old", 0.04),
+            (valid, "connected", "demo", None, 0.05),
+            (valid, "connected", "demo", "demo", 0.1),
+            (valid, "disconnected", "demo", None, 0.1),
+            (valid, "connected", "new", None, 0.1),
+            ({"model": "Glider", "session_id": "new"}, "connected", "new", "new", 0.1),
+            ({"model": "AUV2", "session_id": " "}, "connected", " ", None, 0.1),
+            ("AUV2", "connected", "demo", None, 0.1),
+        ]
+
+        def read_with_identity():
+            gen, snapshot = read_snapshot()
+            if len(periods) < len(cases):
+                identity, status, session, glider, _ = cases[len(periods)]
+                snapshot["device_link"].update(status=status, session_id=session)
+                if identity is not None:
+                    snapshot["vehicle"] = identity
+                if glider is not None:
+                    snapshot["telemetry"]["ugctl"] = {"source": "ethernet_tcp", "session_id": glider}
+            return gen, snapshot
+
+        async def advance(seconds):
+            periods.append(round(seconds, 3))
+            jitter = {2: 0.010, 3: 0.065}.get(len(periods), 0.0)
+            clock.value += seconds + jitter
+
+        class FakeWebSocket:
+            async def accept(self):
+                pass
+
+            async def send_json(self, frame):
+                outer.assertEqual(frame["data"]["state"]["generation"], 0)
+                if len(periods) == len(cases):
+                    raise outer.WebSocketDisconnect()
+
+        async def exercise():
+            async with app.router.lifespan_context(app):
+                with patch("groundstation.app.asyncio") as runtime, \
+                        patch.object(self.store, "read", side_effect=read_with_identity), \
+                        patch.object(self.store, "wait_for_change", return_value=(0, {}, False)):
+                    runtime.get_running_loop.return_value.time = clock
+                    runtime.sleep = advance
+                    runtime.to_thread = asyncio.to_thread
+                    await self.endpoint(app, "/api/v1/ws/state")(FakeWebSocket())
+
+        asyncio.run(exercise())
+        self.assertEqual(periods, [case[-1] for case in cases])
+
     def test_high_frequency_telemetry_cannot_bypass_ws_preview_rate_limit(self):
         app = self.create_app(self.store, device_link_enabled=False, gamepad_preview=self.preview)
         sent_at = []

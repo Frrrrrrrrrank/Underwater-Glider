@@ -121,7 +121,10 @@ export function useManualControl(coreLive: Ref<boolean>, deviceSession: Ref<stri
   function loseFocus() { if (socket) release('窗口失焦，操控已退出') }
   function visibility() { if (document.hidden) loseFocus() }
   watch(coreLive, value => { if (!value && socket) release('后台离线，已退出接管') })
-  watch(deviceSession, value => { if (socket && value !== boundSession) release('设备连接已变化') })
+  // 后台离线也会使已识别的设备会话变空。两个观察器不论谁先到，退出原因应一致。
+  watch(deviceSession, value => {
+    if (socket && value !== boundSession) release(coreLive.value ? '设备连接已变化' : '后台离线，已退出接管')
+  })
   watch([source, slot, maximum], () => { if (socket) release('控制配置已变化') }, { flush: 'sync' })
   onMounted(() => {
     window.addEventListener('blur', loseFocus)

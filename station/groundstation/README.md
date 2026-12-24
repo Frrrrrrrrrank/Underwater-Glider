@@ -25,6 +25,71 @@ PB3 释放点 0% 测到 PB5 释放点 100%，再回到 50%。只有两轴都成�
 完成、失败或取消后需新中立命令重新接管；auto_sti 会先发中立并等待保持位解除。
 校准没有通信租约，断链不代表停止。roll 为开环脉冲估算，50% 不代表艇体水平；参考只存 RAM。
 
+## 双艇快照与当前接入范围
+
+现有启动器 `URGC.cmd` 与 `URGC-Control.cmd` 仍默认连接 Glider，入口、设备端口、控制流程和会话日志不变。
+AUV2 已接入 URGC 后台，由环境变量 `URGC_VEHICLE=auv2` 显式启用，与滑翔机控制入口隔离，不能同时开启。
+正常启动后没有模拟艇型选择器，AUV2 数据也不写入 Glider 会话日志。笔记本不需要安装 ROS 2。
+
+### 后台隔离与状态接口
+
+- Glider 仍由原设备端口接收，连接成功由 `_handle_connection` 发送分级订阅。网页等到本次会话收到原解析器接受的专属主题才显示 Glider。首条遥测一直没到时先查连接和订阅，界面不使用「接管」补发，因为准备接管还会尝试发送中立控制包。
+- AUV2 后台由 `app.py`、`auv2_link.py` 和 `auv2_manual.py` 组成，只主动连接指定的 Jetson TCP 地址，不会向 Jetson 发 H7 订阅。浏览器控制通道 `/api/v1/ws/control` 在 AUV2 模式下直接关闭，网页没有动力接管入口。
+- 状态查询沿用 `GET /api/v1/health`、`GET /api/v1/state`、`GET /api/v1/input/gamepad` 和 `WS /api/v1/ws/state`，`GET /api/v1/recording` 在 AUV2 模式下返回未启用。
+- AUV2 快照的 `vehicle` 含 `model`、`vehicle_id`、`boot_id`、`origin`、设备会话 `session_id`、十进制字符串 `sequence` 及可空的操纵连接 `control_session_id`。只读艇况校验 `auv_estimator`、`auv_attitude`、`auv_pressure`、`auv_depth` 四组样本，姿态取 `telemetry.auv_attitude`。`auv_echo` 同时提供已发四轴与同序号八路回显，用十进制字符串保留完整 64 位序号，`auv_manual` 说明本次操纵连接状态。详见[可选字段](../frontend/src/types.ts)及[前端失效处理](../frontend/README.md#双艇只读显示)。
+- `websocket_state` 按上一份快照安排下一次取数。仅当设备在线、AUV2 声明与非空设备会话一致且没有同会话的旧艇来源，才按单调时钟每 50 ms 取最新快照，错过整拍从当前时刻重排，不积压或补发旧帧。Glider、未知身份、冲突及断线沿用 100 ms。此周期只影响状态推送，控制循环、租约、设备协议和日志频率保持原样。
+
+### 网络端口与干跑执行分离
+
+- 笔记本与 Jetson 直连地址约定为笔记本 `192.168.58.1`、Jetson `192.168.58.2`，掩码 `/24`，网关和 DNS 留空。本节不提供修改网络配置的命令。
+- TCP `8810` 传输只读艇况，对应机载 `Control_Sys_AUV/ROV_Control/src/rov_bringup/launch/auv2_gateway.launch` 启动的独立估计转发，不占用 TELEM2，也没有飞控发布者。
+- TCP `17882` 仅用于回显联调，对应上述启动文件可选开启的 `auv2_manual_echo`，该启动文件没有通往真实执行程序的开关。`POLL/1` 只给序号，不能据此认定型号。
+- TCP `17883` 使用证书校验，校验失败不降级为明文，用于区分干跑与执行。干跑要求艇端不得发布控制输出，当前实体输出未启用，本节也不提供解锁或启用实体输出的命令。
+
+### Windows 笔记本 AUV2 后台启动
+
+启动前先退出已占用 `127.0.0.1:8000` 的旧 URGC 进程。建议在 `station` 目录单独打开一个 PowerShell 窗口，避免环境变量带入 Glider 启动。`URGC_AUV2_ORIGIN` 设为 `live` 表示连接实艇的只读估计流。先用 `off` 确认只读艇况，再改用 `sim` 核对固定回显，最后切换到 `pad` 接入本机 XInput 手柄。
+
+只读观察（先核对固定回显时，可将 `URGC_AUV2_MANUAL` 改为 `sim` 后重启）
+
+```powershell
+$env:URGC_VEHICLE = 'auv2'
+$env:URGC_AUV2_HOST = '192.168.58.2'
+$env:URGC_AUV2_ID = 'auv2-lab'
+$env:URGC_AUV2_ORIGIN = 'live'
+$env:URGC_AUV2_MANUAL = 'off'
+.\.venv\Scripts\python.exe -B -m groundstation
+```
+
+确认回显正常后，在独立 PowerShell 窗口切换到本机手柄回显（槽位默认 `0`，可用 `$env:URGC_AUV2_PAD` 指定 `0` 到 `3`）
+
+```powershell
+$env:URGC_VEHICLE = 'auv2'
+$env:URGC_AUV2_HOST = '192.168.58.2'
+$env:URGC_AUV2_ID = 'auv2-lab'
+$env:URGC_AUV2_ORIGIN = 'live'
+$env:URGC_AUV2_MANUAL = 'pad'
+.\.venv\Scripts\python.exe -B -m groundstation
+```
+
+后台就绪后打开 `http://127.0.0.1:8000` 查看画面。`off` 与 `sim` 不启动本机手柄采集，切到 `pad` 后自动读取指定槽位。
+
+### 手柄动作、重连与停止边界
+
+- `pad` 模式先松开 `LB` 并回中，保持回中按住 `LB` 后才能推杆。松开 `LB` 发空档，按 `X` 发送停止并结束本次操纵会话。手柄断开、采样超龄或异常会发清零的丢失状态。
+- `auv_manual.restart_required=true` 表示本次操纵结束。只有本次会话收到同序号的停止回执，`stop_confirmed` 才为真。若链路突然断开，撤掉旧回显，仍须按停止未确认处理。回执仅说明艇端软件处理了请求。
+- 艇况断线后后台会自动重连，只恢复只读观测，不会自动重新建立操纵会话。旧会话回显不会带入新连接，需要人工重启后台重新进入。
+- 操纵会话由后台进程维持，网页只做查看。关闭网页不会停止后台，也不会停止正在进行的操纵，结束请按 `X` 并在 PowerShell 窗口按 `Ctrl+C` 退出核心。
+- 当前仅在 MEE 的 Windows 与 WSL 完成回环联调，实机与真手柄尚未实测。
+
+### 单独核对证书空跑
+
+空跑用独立的 `auv2_output_dry` 进程和 TCP 17883。Windows 通过 `URGC_AUV2_MANUAL=dry` 使用真实手柄采样接口，另给出受信 CA、客户端证书和私钥的本机路径，分别放在 `URGC_AUV2_CA`、`URGC_AUV2_CERT`、`URGC_AUV2_KEY`。艇端参数 `ca`、`certificate`、`key` 使用艇端自己的路径，证书身份分别对应 `operator_id` 和 `vehicle_id`。握手还核对艇况启动标识和空跑模式。证书或身份不符直接退出。每次测试临时生成的证书不得用于实艇，私钥不随项目分发。
+
+空跑只检查意图、八路映射、使能与撤销。即使出现 `active`，`published_kind` 仍应为 `none`，`published_sequence` 为 0。空跑没有飞控输出。
+
+先启动艇端服务，再启动 Windows 后台。`dry` 和 `execute` 都会等待指定手柄上线、松开 LB 且四轴回中，再连接 17883。等待原因在 `auv_manual.error` 中，此时可以看艇况，尚无操纵会话号。等待时按 X 会取消本次接管，即使随后回中也不会自动连接。
+
 ## UART7 原始行采集与 GPS 离线分析
 
 配套原始采集固件支持独立 `RAW=0x40` 订阅，默认关闭。采集复用现有设备连接；CLI与Web选择一种运行。它记录天线经过UART7送到控制板的文本行，不要求内层NMEA校验正确；原文用HEX转发，保留CR/NUL/非ASCII，按LF分行，单行保留上限384字节。
@@ -98,7 +163,7 @@ Set-Location station
 
 - `GET /api/v1/input/gamepad` 提供只读预览；同一份结构也附在 `/api/v1/state`
   与现有 WebSocket 状态的 `gamepad` 字段，不新增设备连接或写接口。
-- 采集沿用约 50Hz，网页状态推送上限 10Hz。使用核心单调时钟判断输入年龄，
+- 采集沿用约 50 Hz，Glider 网页状态推送上限 10 Hz。使用核心单调时钟判断输入年龄，
   网页继续累加年龄；默认超过 200ms、拔出、采集退出或核心失联时撤销有效预览。
 - 在“手柄输入”页选择手柄只改变查看对象。推力百分比、pitch/roll RPM、尾舵目标变化率来自原映射函数，
   配置限幅沿用当前 `GamepadConfig`，不是实测推力、转速或舵角。
@@ -460,7 +525,7 @@ pitch/roll沿用当前100/300 RPM配置，推进上限不改变这两个轴的�
 - GET /api/v1/input/gamepad：核心手柄采样、质量及基础映射意图；
 - GET /api/v1/recording：本次设备会话的记录目录、文件、行数及写入错误；
 - GET /api/v1/sessions：分页历史会话；`/{source}/{name}`读取文件列表，`/files/{filename}`下载原文件；
-- WS /api/v1/ws/state：遥测与手柄共享推送，按 100ms 周期合并变更/发送新鲜度心跳；
+- WS /api/v1/ws/state 共享遥测和手柄快照。Glider 周期为 100 ms，已识别的 AUV2 目标周期为 50 ms。
 - WS /api/v1/ws/control：本机页面的单操作者控制连接，默认关闭。手动接管使用 `acquire/heartbeat/release`，一次性 `calibration` 使用独立的 `calibration.result` 回执，不续租；
 - /docs：FastAPI 自动接口文档。
 
@@ -533,7 +598,15 @@ PID 请求目标与故障诊断原值仍保留；GPS/IMU 气压的独立有效�
     station\.venv\Scripts\python.exe -X utf8 -B station/tools/verify_groundstation_control.py
 
 浏览器项需要先构建前端，默认使用 Windows 已安装的 Edge，可用 --edge 指定浏览器路径。
-两项测试只运行明确标记的本地夹具。
+两项测试只运行明确标记的本地夹具。只复核双艇切换和八桨回显时可单独运行以下命令。
+
+    station\.venv\Scripts\python.exe -X utf8 -B station/tools/verify_groundstation_workbench.py --vehicle-only
+
+双艇用例用同一份构建从 Glider 切换到未知、AUV2，再回到 Glider。检查日月图标旁的身份、
+诊断筛选、两种主题和两处模型的 T1–T8、右杆前推、零与未知、重播和超时、输入中断、
+序号不符、停止后断开、冲突回执以及后台离线。测试期间禁止打开控制 WebSocket，HTTP 仅允许 GET 和 HEAD。
+`test_frontend_vehicle.py` 另用虚拟时钟覆盖 1,200 次独立采样、到期撤值、重复心跳和恢复。
+`test_groundstation_gamepad.py` 用模拟延迟核对 50 ms 调度和退回 100 ms 的条件。
 
 工作台夹具检查三个视口下的五个页面、紫黑与日光模式、刷新后恢复主题和禁用本地存储时的切换。
 主画面检查鼠标点选、方向键切换、键盘焦点框和减少动态效果。

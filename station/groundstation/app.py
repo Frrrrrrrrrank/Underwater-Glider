@@ -24,6 +24,7 @@ from .state_store import StateStore
 from .session_recorder import SessionRecorder, disabled_recording_snapshot
 from .session_catalog import SessionCatalog
 from .control_service import ManualControlService, ControlError
+from .auv2_link import Auv2Link, Settings as Auv2Settings
 
 
 LOGGER = logging.getLogger(__name__)
@@ -47,13 +48,24 @@ def create_app(
 ) -> FastAPI:
     """创建可注入 StateStore 的应用，便于后续测试与核心集成。"""
 
-    station_store = store or StateStore()
+    vehicle_mode = os.getenv("URGC_VEHICLE", "glider").lower()
+    if vehicle_mode not in ("glider", "auv2"):
+        raise ValueError("URGC_VEHICLE 仅支持 glider 或 auv2")
+    auv = Auv2Settings.from_env() if vehicle_mode == "auv2" else None
+    station_store = store or (StateStore(required_topics=("auv_estimator", "auv_attitude"))
+                              if auv else StateStore())
     input_preview = gamepad_preview if gamepad_preview is not None else GamepadPreview(
         enabled=_environment_flag("URGC_GAMEPAD_ENABLED", True)
+        and (not auv or auv.manual in ("pad", "dry", "execute"))
     )
     if device_link_enabled is None:
         device_link_enabled = _environment_flag("URGC_DEVICE_LINK_ENABLED", True)
-    if link_manager is None and device_link_enabled:
+    if auv:
+        if link_manager is not None or control_enabled or _environment_flag("URGC_CONTROL_ENABLED", False):
+            raise ValueError("AUV2 和滑翔机控制入口不得同时启用")
+        link_manager = Auv2Link(station_store, auv, input_preview) if device_link_enabled else None
+        control_enabled = False
+    elif link_manager is None and device_link_enabled:
         link_manager = EthernetRealtimeLink(
             station_store,
             host=os.getenv("URGC_DEVICE_HOST", "192.168.57.100"),
@@ -68,7 +80,7 @@ def create_app(
 
     if control_enabled is None:
         control_enabled = _environment_flag("URGC_CONTROL_ENABLED", False)
-    manual_control = ManualControlService(station_store, link_manager, input_preview,
+    manual_control = ManualControlService(station_store, None if auv else link_manager, input_preview,
                                           enabled=control_enabled)
     station_dir = Path(__file__).resolve().parents[1]
     catalog = session_catalog or SessionCatalog({
@@ -77,6 +89,8 @@ def create_app(
     }, active=getattr(link_manager, "recording_snapshot", None))
 
     async def public_state(snapshot):
+        if auv and link_manager is not None:
+            link_manager.decorate(snapshot)
         snapshot["gamepad"] = input_preview.snapshot()
         snapshot["control"] = await asyncio.to_thread(manual_control.snapshot)
         if snapshot["control"]["calibration"]["enabled"]:
@@ -220,6 +234,10 @@ def create_app(
 
     @app.websocket("/api/v1/ws/control")
     async def websocket_control(websocket: WebSocket) -> None:
+        if auv:
+            # 该路由只服务 H7。AUV2 后台没有通过浏览器获取动力权限的入口。
+            await websocket.close(code=1008)
+            return
         # 浏览器必须来自本机工作台；任意网站不能借本机端口发控制消息。
         try:
             origin = urlsplit(websocket.headers.get("origin", ""))
@@ -272,31 +290,52 @@ def create_app(
         await public_state(snapshot)
         await websocket.send_json({"type": "state.snapshot", "data": snapshot})
 
+        loop = asyncio.get_running_loop()
+        auv_due = None
         try:
             while True:
-                cycle_started = asyncio.get_running_loop().time()
-                next_generation, next_snapshot, changed = await asyncio.to_thread(
-                    station_store.wait_for_change,
-                    generation,
-                    0.1,
+                # 上一份快照已确认本次连接为 AUV2 时，用 50 ms 给 150 ms 的回显有效期留余量。
+                # 旧艇、无身份、断线和来源冲突沿用 100 ms。这里只调整网页读数，不调设备收发。
+                link = snapshot["device_link"]
+                session = link["session_id"]
+                vehicle = snapshot.get("vehicle")
+                is_auv2 = (
+                    link["status"] == "connected" and isinstance(session, str) and session.strip()
+                    and isinstance(vehicle, dict) and vehicle.get("model") == "AUV2"
+                    and vehicle.get("session_id") == session
+                    and not any(
+                        sample.get("session_id") == session
+                        and sample.get("source") in ("ethernet_tcp", "cli_ethernet_tcp")
+                        for sample in snapshot["telemetry"].values()
+                    )
                 )
-                # 遥测高频唤醒时也最多 10 Hz 读取预览；不增加遥测 generation。
-                await asyncio.sleep(max(0.0, 0.1 - (asyncio.get_running_loop().time() - cycle_started)))
-                next_generation, next_snapshot = station_store.read()
-                changed = next_generation != generation
-                await public_state(next_snapshot)
-                if changed:
+                cycle_started = loop.time()
+                if is_auv2:
+                    # 按固定时刻取最新值，避免把每次序列化、发送和 Windows 唤醒延迟累加。
+                    # 整拍已错过就重新计时，不追发旧帧。取数和推送都在同一个协程中。
+                    if auv_due is None or auv_due <= cycle_started:
+                        auv_due = cycle_started + 0.05
+                    await asyncio.sleep(auv_due - cycle_started)
+                    auv_due += 0.05
+                else:
+                    auv_due = None
+                    await asyncio.to_thread(station_store.wait_for_change, generation, 0.1)
+                    # 旧艇的遥测提前唤醒也要等到本周期结束。重新读数不增加 generation。
+                    await asyncio.sleep(max(0.0, 0.1 - (loop.time() - cycle_started)))
+                next_generation, snapshot = station_store.read()
+                await public_state(snapshot)
+                if next_generation != generation:
                     generation = next_generation
                     await websocket.send_json(
-                        {"type": "state.snapshot", "data": next_snapshot}
+                        {"type": "state.snapshot", "data": snapshot}
                     )
                 else:
                     await websocket.send_json(
                         {
                             "type": "heartbeat",
-                            "generated_at": next_snapshot["generated_at"],
+                            "generated_at": snapshot["generated_at"],
                             "generation": generation,
-                            "data": next_snapshot,
+                            "data": snapshot,
                         }
                     )
         except WebSocketDisconnect:

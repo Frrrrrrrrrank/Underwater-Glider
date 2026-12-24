@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
+import VehicleGlyph from './components/VehicleGlyph.vue'
+import { axisNames, formatAxis, readAuvAttitude } from './domain/vehicle'
 import { useStationState } from './composables/useStationState'
 import { definition, estimateReady, fieldIssue, formatField, topics, travelDisplay, type Topic } from './domain/fields'
 import DataValue from './components/DataValue.vue'
@@ -42,10 +44,43 @@ function toggleTheme() {
   }
 }
 
-const { snapshot, coreConnection, coreLive, deviceStatus, lastEventAt, errorMessage, telemetry, events, now, gamepad, gamepadIssue } = useStationState()
+const { snapshot, coreConnection, coreLive, deviceStatus, lastEventAt, errorMessage, telemetry: samples,
+  events, now, gamepad, gamepadIssue, vehicle, auvEcho, auvReceipt } = useStationState()
+const auv = computed(() => vehicle.value?.model === 'AUV2')
+const attitude = computed(() => readAuvAttitude(vehicle.value, samples.value.auv_attitude))
+// 保留旧后台离线时的本地手柄预览。已接入但身份不明时不提供 H7 入口。
+const lastModel = ref<'Glider' | 'AUV2' | null>(null)
+watch(vehicle, value => { if (value) lastModel.value = value.model })
+const disconnected = computed(() => deviceStatus.value !== 'connected')
+const glider = computed(() => {
+  if (!disconnected.value) return vehicle.value?.model === 'Glider'
+  // 新会话还未识别就断开时，本次 AUV2 声明仍可排除旧艇入口。残留在别的会话的声明不参与判断。
+  const declared = snapshot.value?.vehicle
+  const currentAuv = declared?.model === 'AUV2' && declared.session_id === snapshot.value?.device_link.session_id
+  return lastModel.value !== 'AUV2' && !currentAuv
+})
+const lastAuv = computed(() => {
+  const receipt = auvReceipt.value
+  if (!disconnected.value || lastModel.value !== 'AUV2' || !receipt) return null
+  // 后台中断时无法知道是否又发生过操纵。仅在后台仍在线时解释本次断艇的停止确认。
+  const confirmed = coreLive.value && receipt.status === 'confirmed'
+  const label = !coreLive.value ? '后台离线，艇端状态未知' : confirmed ? '艇端已确认停止'
+    : receipt.status === 'conflict' ? '停止回执冲突，停止待确认' : '未收到停止确认'
+  return { label, sequence: receipt.sequence, confirmed }
+})
+const idleReason = computed(() => lastAuv.value
+  ? lastAuv.value.label + '　#' + lastAuv.value.sequence
+  : disconnected.value ? '等待设备连接' : '已连接设备，等待识别艇型')
+const gliderSession = computed(() => vehicle.value?.model === 'Glider' ? vehicle.value.session_id : null)
+const telemetry = computed(() => {
+  if (!glider.value) return {}
+  const id = gliderSession.value
+  if (!id) return samples.value
+  return Object.fromEntries(Object.entries(samples.value).filter(([, s]) => s.session_id === id))
+})
 type Page = 'home' | 'gamepad' | 'monitor' | 'diagnostic' | 'recording'
 const page = ref<Page>('home')
-const control = computed(() => parseControl(snapshot.value?.control))
+const control = computed(() => glider.value ? parseControl(snapshot.value?.control) : null)
 // 仅保存本浏览器的预览选择，不请求接管，也不因插拔自动选其它槽位。
 const selectedGamepadSlot = ref(0)
 const pages: { key: Page; label: string }[] = [
@@ -58,11 +93,12 @@ const pages: { key: Page; label: string }[] = [
 const coreLabel = computed(() => coreLive.value ? '后台在线' : { connecting: '后台连接中', live: '后台推送超时', reconnecting: '后台重连中', offline: '后台离线' }[coreConnection.value])
 const deviceLabel = computed(() => ({ unknown: '设备状态未知', stopped: '设备未监听', waiting: '等待设备', connected: '设备已连接', disconnected: '设备已断开', error: '设备连接异常' }[deviceStatus.value]))
 const deviceTone = computed(() => deviceStatus.value === 'connected' ? 'ok' : ['disconnected', 'error'].includes(deviceStatus.value) ? 'warn' : 'muted')
-const estimationReady = computed(() => estimateReady(telemetry.value.ugekf))
+const estimationReady = computed(() => auv.value ? !!attitude.value : estimateReady(telemetry.value.ugekf))
 const battery = computed(() => batterySummary(telemetry.value.ugbat))
-const manual = useManualControl(coreLive, computed(() => snapshot.value?.device_link.session_id ?? null), control)
+const manual = useManualControl(coreLive, gliderSession, control)
 const remote = ref<InstanceType<typeof ManualControlPanel>>()
 const remoteHeight = ref(0)
+watch(remote, panel => { if (!panel) remoteHeight.value = 0 })
 const deviceSession = computed(() => snapshot.value?.device_link.session_id ?? null)
 // 只列出插入的手柄。内部槽位始终保持 XInput 的 0～3，显示名称从 1 起。
 // 只剩一个手柄时也不能替换已选择的输入，必须由操作者选用。
@@ -77,7 +113,7 @@ const mode = ref<'video' | 'map'>('video')
 const navigation = computed(() => navigationSummary(telemetry.value))
 const track = shallowRef(emptyTrack())
 watch([deviceSession, () => navigation.value.position], ([session, position]) => {
-  track.value = appendPosition(track.value, session, position)
+  track.value = glider.value ? appendPosition(track.value, session, position) : emptyTrack()
 }, { immediate: true })
 const pitchAxis = computed(() => travelDisplay(telemetry.value.ugwrm, 'stroke_percent'))
 const rollAxis = computed(() => travelDisplay(telemetry.value.ugwrm, 'roll_percent'))
@@ -93,7 +129,7 @@ const calibration = computed(() => {
   // 响应可能比下一帧状态先到。期间立即锁住重复开始，并让取消入口可见。
   return receipt.value?.previous === announced.revision ? receipt.value.status : announced
 })
-const calibrationOnline = computed(() => !!deviceSession.value && coreLive.value && deviceStatus.value === 'connected'
+const calibrationOnline = computed(() => !!gliderSession.value && coreLive.value && deviceStatus.value === 'connected'
   && control.value?.enabled && snapshot.value?.state.capabilities.worm_calibration === true && calibration.value?.enabled)
 const canStart = computed(() => !!(calibrationOnline.value && calibration.value?.can_start && !submitting.value
   && !manual.connecting.value && !manual.owned.value && telemetry.value.ugctl?.fresh && telemetry.value.ugwrm?.fresh))
@@ -228,8 +264,10 @@ onUnmounted(() => {
 })
 const allNotices = ref(false)
 const { active: notices, visible: visibleNotices, dismiss, restore } = useNotices(computed(() => ({
-  session: deviceSession.value, coreLive: coreLive.value, error: errorMessage.value, device: deviceStatus.value,
-  telemetry: telemetry.value, controlIssue: manual.issue.value, controlEvent: manual.issueId.value,
+  session: deviceSession.value, coreLive: coreLive.value, error: errorMessage.value,
+  device: lastAuv.value?.confirmed && deviceStatus.value === 'disconnected' ? 'stopped' : deviceStatus.value,
+  telemetry: telemetry.value, controlIssue: manual.issue.value && !glider.value
+    ? 'Glider · ' + manual.issue.value : manual.issue.value, controlEvent: manual.issueId.value,
   gamepadLost: manual.issueSlot.value !== null && !gamepad.value?.slots.some(s => s.index === manual.issueSlot.value && s.fresh),
   recording: control.value?.recording_error ?? null,
   calibration: calibrationAlert.value,
@@ -267,7 +305,7 @@ function linkSummary() {
   const duration = elapsed === null ? '—' : [Math.floor(elapsed / 3600), Math.floor(elapsed / 60) % 60, elapsed % 60]
     .map(n => String(n).padStart(2, '0')).join(':')
   return { transport: link?.transport, duration, last: live && last >= start ? timeLabel(link?.last_rx_at) : '—',
-    streaming: live && Object.values(telemetry.value).some(s => s.session_id === link?.session_id && s.fresh) }
+    streaming: live && (!!auvEcho.value.frame || Object.values(samples.value).some(s => s.session_id === link?.session_id && s.fresh)) }
 }
 const icons: Record<Page, string> = {
   home: 'M3 10L12 3L21 10 M5 9V21H10V15H14V21H19V9',
@@ -314,6 +352,7 @@ function timeLabel(value: string | null | undefined) {
             <path v-else d="M20.9 14.1A9.3 9.3 0 0 1 9.9 3.1a9.2 9.2 0 1 0 11 11Z"/>
           </svg>
         </button>
+        <VehicleGlyph :vehicle="vehicle" :connected="deviceStatus === 'connected'" />
       </div>
       <div class="topbar-status">
         <div v-if="calibrating" class="calibration-live" data-testid="calibration-live" role="status">
@@ -333,17 +372,23 @@ function timeLabel(value: string | null | undefined) {
           <i v-else></i>{{ deviceLabel }}
         </span>
         <span class="status-label" :class="{ 'tone-muted': !estimationReady }" data-testid="freshness-status" :data-ready="estimationReady">
-          <i></i>{{ estimationReady ? '估计就绪' : '估计未就绪' }}
+          <i></i>{{ auv ? (attitude ? '姿态有效' : '暂无估计') : glider ? (estimationReady ? '估计就绪' : '估计未就绪') : '暂无估计' }}
         </span>
         <span class="status-label voltage" :class="'tone-' + battery.tone" data-testid="battery-status" :title="'电池 · ' + battery.label">
           <svg viewBox="0 0 22 20" aria-label="电池"><path d="M1 5H18V15H1ZM21 8V12M5 10H9M7 8V12M12 10H15"/></svg>{{ battery.voltage }}
         </span>
-        <ManualControlPanel ref="remote" :controller="manual" :core-live="coreLive" :device-session="deviceSession"
+        <span v-if="auv" class="auv-indicator" data-testid="auv-link" :class="{ 'tone-warn': auvEcho.status === 'unknown' }">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path :d="icons.gamepad" /></svg>
+          {{ auvEcho.frame ? (auvEcho.frame.source === 'sim' ? '模拟' : '手柄') + ' · 仅回显'
+             : auvEcho.status === 'unknown' ? '回显异常' : auvEcho.status === 'stopped' ? '已收停止确认'
+             : auvEcho.status === 'lost' ? '仅回显' : '等待回显' }}
+        </span>
+        <ManualControlPanel v-else v-show="glider" ref="remote" :controller="manual" :core-live="coreLive" :device-session="gliderSession"
                             :now="now" :gamepad-connected="gamepadConnected" :connected-gamepads="connectedGamepads"
                             :calibrating="calibrating" @reserve="remoteHeight = $event" />
       </div>
     </header>
-    <dialog class="calibration-dialog" ref="confirmDialog" data-testid="confirm-dialog"
+    <dialog v-if="glider" class="calibration-dialog" ref="confirmDialog" data-testid="confirm-dialog"
             aria-labelledby="calibration-title" @cancel.prevent="dismissConfirmation">
       <h2 id="calibration-title">开始双轴校准？</h2>
       <p class="calibration-subtitle" lang="en">Calibration Process</p>
@@ -356,7 +401,7 @@ function timeLabel(value: string | null | undefined) {
       </div>
     </dialog>
     <div class="workspace" :class="{ 'left-pinned': left.pinned, 'left-visible': left.visible }"
-         :style="{ '--remote-height': remoteHeight + 'px' }">
+         :style="{ '--remote-height': (glider ? remoteHeight : 0) + 'px' }">
       <aside v-show="left.visible" id="task-nav" class="navigation" :data-pinned="left.pinned"
              @pointerenter="left.enter" @pointerleave="left.leave" @focusout="left.focusOut" @keydown.esc="left.closeTemporary">
         <div class="workspace-label" @dblclick="left.togglePinned">
@@ -386,9 +431,16 @@ function timeLabel(value: string | null | undefined) {
           <h2>{{ pages.find(item => item.key === page)?.label }}</h2>
           <ViewModeSwitch v-if="page === 'home'" :mode="mode" @select="setViewMode" />
           <span v-if="page === 'home' && mode === 'video'" class="time-label">无视频信号</span>
-          <span v-if="page !== 'home'" class="time-label">更新 {{ timeLabel(lastEventAt) }}</span>
+          <span v-if="page !== 'home' && glider" class="time-label">更新 {{ timeLabel(lastEventAt) }}</span>
+          <div v-if="auv && auvEcho.frame" class="auv-summary" aria-label="地面站本帧已发">
+            <span class="mono">已发 #{{ auvEcho.frame.sent_sequence }}</span>
+            <span v-for="i in [1, 0, 3, 2]" :key="i" :class="{ moved: auvEcho.frame.axes[i] }">
+              {{ axisNames[i].axis }} <b class="mono">{{ formatAxis(auvEcho.frame.axes[i]) }}</b>
+            </span>
+          </div>
         </div>
-        <HomeView v-show="page === 'home'" :telemetry="telemetry" :core-live="coreLive" :device-status="deviceStatus"
+        <HomeView v-show="page === 'home'" :auv-echo="auv ? auvEcho : null" :attitude="attitude" :glider="glider"
+                  :last-auv="lastAuv" :telemetry="telemetry" :core-live="coreLive" :device-status="deviceStatus"
                   :gamepad="gamepad" :gamepad-issue="gamepadIssue" :gamepad-slot="controllingSlot ?? selectedGamepadSlot"
                   :slot-in-control="controllingSlot !== null" :connected-gamepads="connectedGamepads"
                   :mode="mode" :navigation="navigation" :track="track" :active-page="page === 'home'"
@@ -396,10 +448,11 @@ function timeLabel(value: string | null | undefined) {
                   :awaiting-result="awaitingStart"
                   :confirming="!!confirmation" @ask-calibration="askCalibration" @cancel-calibration="sendCalibration('cancel')"
                   @navigate="changeView" @finish-input="remote?.finish()" />
-        <GamepadView v-if="page === 'gamepad'" :gamepad="gamepad" :issue="gamepadIssue" :selected-slot="selectedGamepadSlot"
+        <GamepadView v-if="page === 'gamepad' && (glider || auv)" :auv-echo="auv ? auvEcho : null" @diagnose="changeView('diagnostic')"
+                     :gamepad="gamepad" :issue="gamepadIssue" :selected-slot="selectedGamepadSlot"
                      :connected-gamepads="connectedGamepads" :controlling-slot="controllingSlot"
                      @select-slot="selectedGamepadSlot = $event" @control="showRemote" />
-        <div v-show="page === 'monitor'" class="monitor-grid">
+        <div v-if="glider" v-show="page === 'monitor'" class="monitor-grid">
           <section class="panel measurements-panel">
             <header class="panel-heading"><h2>姿态与深度</h2><span class="panel-meta">估计器 <DataValue :sample="telemetry.ugekf" topic="ugekf" field="status" /></span></header>
             <div class="kpi-strip"><div v-for="item in kpis" :key="item.key" class="kpi" :data-testid="'metric-' + item.key"><span>{{ item.label }}</span><strong><DataValue :sample="telemetry.ugekf" topic="ugekf" :field="item.key" /><small>{{ item.unit }}</small></strong></div></div>
@@ -427,13 +480,69 @@ function timeLabel(value: string | null | undefined) {
           <section class="panel link-panel"><header class="panel-heading"><h2 :title="snapshot?.device_link.peer ?? '未连接'">链路与数据流</h2><span class="panel-meta">相位 {{ valueLabel('ugctl', 'phase') }} · 接收 {{ timeLabel(snapshot?.device_link.last_rx_at) }}</span></header><div class="panel-scroll"><table class="data-table"><thead><tr><th>数据流</th><th>接收状态</th><th class="numeric">距更新</th><th>字段质量</th></tr></thead><tbody><tr v-for="topic in topics" :key="topic.key"><td>{{ topic.label }}</td><td :class="telemetry[topic.key]?.fresh ? 'tone-ok' : !coreLive || !telemetry[topic.key] ? 'tone-muted' : 'tone-warn'">{{ !coreLive ? '后台离线' : !telemetry[topic.key] ? '未收到' : telemetry[topic.key].fresh ? '正常' : '过期' }}</td><td class="numeric mono">{{ telemetry[topic.key] ? telemetry[topic.key].age_ms + ' ms' : '—' }}</td><td>{{ !telemetry[topic.key] ? '—' : telemetry[topic.key].quality?.status === 'invalid' ? '部分不可用' : telemetry[topic.key].quality?.status === 'valid' ? '有效' : '待判定' }}</td></tr></tbody></table></div></section>
           <section class="panel event-panel"><header class="panel-heading"><h2>连接事件</h2><span class="panel-meta">当前浏览器 · 最近 {{ events.length }} 条</span></header><ol class="panel-scroll event-list"><li v-for="event in events" :key="event.id"><time>{{ event.time }}</time><span :class="'tone-' + event.tone">{{ event.text }}</span></li></ol></section>
         </div>
-        <DiagnosticView v-if="page === 'diagnostic'" :telemetry="telemetry" :snapshot="snapshot" :core-live="coreLive" />
+        <DiagnosticView v-if="!auv && page === 'diagnostic'" v-show="glider" :telemetry="telemetry" :snapshot="snapshot" :core-live="coreLive" />
+        <section v-if="!glider && !auv && page !== 'home' && page !== 'recording'" class="panel">
+          <header class="panel-heading"><h2>{{ idleReason }}</h2><span class="panel-meta">连接事件</span></header>
+          <dl class="compact-details">
+            <div><dt>对端</dt><dd>{{ snapshot?.device_link.peer ?? '—' }}</dd></div>
+            <div><dt>设备会话</dt><dd>{{ deviceSession ?? '—' }}</dd></div>
+          </dl>
+          <ol class="panel-scroll event-list"><li v-for="event in events" :key="event.id">
+            <time>{{ event.time }}</time><span :class="'tone-' + event.tone">{{ event.text }}</span>
+          </li></ol>
+        </section>
+        <div v-if="auv && (page === 'monitor' || page === 'diagnostic')" class="auv-monitor">
+          <section class="panel">
+            <header class="panel-heading">
+              <h2>{{ page === 'monitor' ? '操纵与推进器' : '收发核对' }}</h2>
+              <span class="panel-meta">仅回显（无推进器输出）</span>
+            </header>
+            <div class="panel-scroll">
+              <table class="data-table">
+                <thead><tr><th>通道</th><th>操纵</th><th class="numeric">地面站已发</th></tr></thead>
+                <tbody><tr v-for="(a, i) in axisNames" :key="a.key"><th>{{ a.key }}　{{ a.stick }}</th><td>{{ a.axis }}</td>
+                  <td class="numeric mono">{{ formatAxis(auvEcho.frame?.axes[i] ?? null) }}</td></tr></tbody>
+                <thead><tr><th>桨号</th><th>安装位置</th><th class="numeric">艇端回显</th></tr></thead>
+                <tbody><tr v-for="i in 8" :key="i"><th>T{{ i }}　{{ i < 5 ? '水平桨' : '垂直桨' }}</th>
+                  <td>{{ ['前右', '前左', '后右', '后左'][(i - 1) % 4] }}</td>
+                  <td class="numeric mono">{{ formatAxis(auvEcho.frame?.thrusters[i - 1] ?? null) }}</td></tr></tbody>
+              </table>
+            </div>
+          </section>
+          <section class="panel">
+            <header class="panel-heading"><h2>AUV2 · {{ page === 'monitor' ? '运行状态' : '会话与帧序号' }}</h2>
+              <button class="details-link" @click="changeView('gamepad')">手柄输入 ↗</button>
+            </header>
+            <dl class="compact-details panel-scroll">
+              <div><dt>回显状态</dt><dd :class="{ 'tone-warn': auvEcho.status === 'unknown' || auvEcho.status === 'lost' }">{{ auvEcho.label }}</dd></div>
+              <div><dt>输入来源</dt><dd>{{ auvEcho.frame ? (auvEcho.frame.source === 'sim' ? '模拟输入' : '手柄') : '—' }}</dd></div>
+              <div><dt>已发序号</dt><dd>{{ auvEcho.frame?.sent_sequence ?? '—' }}</dd></div>
+              <div><dt>回显序号</dt><dd>{{ auvEcho.frame?.sequence ?? '—' }}</dd></div>
+              <div><dt>回显年龄</dt><dd>{{ auvEcho.frame ? auvEcho.frame.age_ms + ' ms' : '—' }}</dd></div>
+              <template v-if="page === 'diagnostic'">
+                <div><dt>设备会话</dt><dd>{{ vehicle?.session_id }}</dd></div>
+                <div><dt>操纵连接</dt><dd>{{ vehicle?.control_session_id ?? '—' }}</dd></div>
+                <div><dt>动作 / 回显</dt><dd>{{ auvEcho.frame ? auvEcho.frame.action + ' / ' + auvEcho.frame.state : '—' }}</dd></div>
+              </template>
+              <template v-else>
+                <div><dt>俯仰角</dt><dd>{{ attitude ? attitude.pitch.toFixed(2) + '°' : '—' }}</dd></div>
+                <div><dt>横滚角</dt><dd>{{ attitude ? attitude.roll.toFixed(2) + '°' : '—' }}</dd></div>
+              </template>
+            </dl>
+          </section>
+          <section class="panel">
+            <header class="panel-heading"><h2>连接事件</h2><span class="panel-meta">当前浏览器 · 最近 {{ events.length }} 条</span></header>
+            <ol class="panel-scroll event-list"><li v-for="event in events" :key="event.id">
+              <time>{{ event.time }}</time><span :class="'tone-' + event.tone">{{ event.text }}</span>
+            </li></ol>
+          </section>
+        </div>
         <RecordingView v-if="page === 'recording'" :core-live="coreLive" />
       </main>
       <section v-if="notices.length" aria-label="现场提醒" class="notices" :class="{ 'over-home': page === 'home', 'is-expanded': allNotices }">
         <div v-for="item in (allNotices ? visibleNotices : visibleNotices.slice(0, 3))" :key="item.key" class="notice-bar" :class="{ 'notice-warning': item.important, 'notice-alarm': item.alarm }"
              :role="item.important ? 'alert' : 'status'" data-testid="station-notice">
-          <span>{{ item.text }}</span>
+          <span>{{ lastAuv && item.key.endsWith('/link') ? idleReason : item.text }}</span>
           <button v-if="item.important" class="notice-link" @click="changeView('diagnostic')">诊断 ↗</button>
           <button class="notice-close" aria-label="收起这条提醒" @click="dismiss(item.key)">×</button>
         </div>
