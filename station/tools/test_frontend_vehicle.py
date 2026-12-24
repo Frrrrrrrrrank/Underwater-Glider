@@ -766,6 +766,432 @@ assert.deepEqual(
 );
 """)
 
+    def test_identify_rejects_glider_conflict_with_same_session_auv2_depth_and_pressure(self):
+        """同会话出现 auv_depth/auv_pressure/auv_estimator 时，Glider（显式或旧源）不得通过识别。"""
+        self.run_frontend("""
+for (const topic of ['auv_depth', 'auv_pressure', 'auv_estimator']) {
+  const sample = { ...fixture.attitude, session_id: 'sess-1', source: 'auv2', data: { valid: true } };
+
+  const clean = structuredClone(fixture.snapshot);
+  clean.vehicle = { model: 'Glider', session_id: 'sess-1' };
+  clean.telemetry[topic] = { ...sample, session_id: 'old-auv' };
+  assert.deepEqual(api.identifyVehicle(clean, true), { model: 'Glider', session_id: 'sess-1' }, 'old:' + topic);
+
+  const explicitConflict = structuredClone(fixture.snapshot);
+  explicitConflict.vehicle = { model: 'Glider', session_id: 'sess-1' };
+  explicitConflict.telemetry[topic] = sample;
+  assert.equal(api.identifyVehicle(explicitConflict, true), null, 'explicit:' + topic);
+
+  const legacyConflict = structuredClone(fixture.snapshot);
+  legacyConflict.telemetry.ugekf = { ...fixture.attitude, session_id: 'sess-1', source: 'ethernet_tcp' };
+  legacyConflict.telemetry[topic] = sample;
+  assert.equal(api.identifyVehicle(legacyConflict, true), null, 'legacy:' + topic);
+}
+""")
+
+    def test_read_auv_depth_and_vertical_speed_independent_zero_and_timeout(self):
+        """核对 AUV2 深度与下向速度独立过滤：0 合法、>=250ms 撤值、不跨艇/不跨会话。"""
+        self.run_frontend("""
+assert.equal(api.AUV_TELEMETRY_TIMEOUT_MS, 250);
+const id = { model: 'AUV2', session_id: 'sess-auv', control_session_id: null };
+const baseDepth = {
+  ...fixture.attitude,
+  age_ms: 15,
+  stale_after_ms: 249,
+  data: { depth_m: 1.25, vertical_speed_m_s: -0.35, valid: true, reason: 'ok' },
+};
+
+assert.deepEqual(api.readAuvDepth(id, baseDepth), { depth: 1.25, verticalSpeed: -0.35 });
+// 0 与 -0 均合法。
+assert.deepEqual(
+  api.readAuvDepth(id, { ...baseDepth, data: { depth_m: 0, vertical_speed_m_s: -0, valid: true } }),
+  { depth: 0, verticalSpeed: 0 },
+);
+assert.equal(api.formatAuvNumber(0, 2), '0.00');
+assert.equal(api.formatAuvNumber(-0.001, 2), '0.00');
+assert.equal(api.formatAuvNumber(-0.35, 2), '-0.35');
+assert.equal(api.formatAuvNumber(null, 2), '—');
+assert.equal(api.formatAuvNumber(NaN, 2), '—');
+
+// 下向速度缺失、非有限或被 invalid_fields 标记时保留深度；深度缺失时保留有效下向速度。
+assert.deepEqual(
+  api.readAuvDepth(id, { ...baseDepth, data: { depth_m: 0.1, valid: true } }),
+  { depth: 0.1, verticalSpeed: null },
+);
+assert.deepEqual(
+  api.readAuvDepth(id, { ...baseDepth, data: { depth_m: 0.1, vertical_speed_m_s: NaN, valid: true } }),
+  { depth: 0.1, verticalSpeed: null },
+);
+assert.deepEqual(
+  api.readAuvDepth(id, { ...baseDepth, invalid_fields: { vertical_speed_m_s: 'stale' } }),
+  { depth: 1.25, verticalSpeed: null },
+);
+assert.deepEqual(
+  api.readAuvDepth(id, { ...baseDepth, data: { depth_m: null, vertical_speed_m_s: 0, valid: true } }),
+  { depth: null, verticalSpeed: 0 },
+);
+
+// 250ms 边界：249ms 合法，250ms 及以上立即撤值（姿态同样遵守 250ms 上限）。
+assert.deepEqual(api.readAuvDepth(id, { ...baseDepth, age_ms: 0 }), { depth: 1.25, verticalSpeed: -0.35 });
+assert.deepEqual(api.readAuvDepth(id, { ...baseDepth, age_ms: 249 }), { depth: 1.25, verticalSpeed: -0.35 });
+assert.equal(api.readAuvDepth(id, { ...baseDepth, age_ms: 250 }), null);
+assert.equal(api.readAuvDepth(id, { ...baseDepth, age_ms: 250.1 }), null);
+assert.equal(api.readAuvAttitude(id, { ...fixture.attitude, age_ms: 250 }), null);
+
+// 跨艇、跨会话、错误来源、过期、无效标志与非有限数值一律撤值。
+assert.equal(api.readAuvDepth(null, baseDepth), null);
+assert.equal(api.readAuvDepth({ model: 'Glider', session_id: 'sess-auv' }, baseDepth), null);
+assert.equal(api.readAuvDepth({ model: 'AUV2', session_id: '  ', control_session_id: null }, baseDepth), null);
+for (const patch of [
+  { fresh: false },
+  { session_id: 'other-sess' },
+  { source: 'ethernet_tcp' },
+  { source: 'cli_ethernet_tcp' },
+  { source: 'sim' },
+  { age_ms: -1 },
+  { age_ms: NaN },
+  { quality: { status: 'invalid', reasons: ['reset'] } },
+  { quality: { status: 'unknown', reasons: [] } },
+  { invalid_fields: { valid: 'reset' } },
+  { data: { depth_m: 1.0, valid: false, reason: 'reset' } },
+  { data: { depth_m: 1000.1, valid: true } },
+  { data: { depth_m: NaN, vertical_speed_m_s: Infinity, valid: true } },
+  { data: { depth_m: '0.5', valid: true } },
+]) {
+  assert.equal(api.readAuvDepth(id, { ...baseDepth, ...patch }), null, JSON.stringify(patch));
+}
+""")
+
+    def test_read_auv_pressure_water_only_kpa_and_timeout(self):
+        """核对外部水压按 pressure_pa / 1000 显示 kPa，绝不拿空气源或表面压替代，>=250ms 撤值。"""
+        self.run_frontend("""
+const id = { model: 'AUV2', session_id: 'sess-auv', control_session_id: null };
+const basePressure = {
+  ...fixture.attitude,
+  age_ms: 20,
+  stale_after_ms: 249,
+  data: { device_id: 5142033, pressure_pa: 102281, surface_pa: 101300, valid: true, reason: 'ok' },
+};
+
+const parsed = api.readAuvPressure(id, basePressure);
+assert.equal(parsed.pressurePa, 102281);
+assert.equal(parsed.pressureKpa, 102.281);
+assert.equal(parsed.surfacePa, 101300);
+assert.equal(parsed.deviceId, 5142033);
+assert.equal(api.formatAuvNumber(parsed.pressureKpa, 2), '102.28');
+
+assert.ok(api.readAuvPressure(id, { ...basePressure, age_ms: 249 }) !== null);
+assert.equal(api.readAuvPressure(id, { ...basePressure, age_ms: 250 }), null);
+
+// 不拿 surface_pa 或空气源代替水压，非法/非正水压与跨艇跨会话一律撤值。
+assert.equal(api.readAuvPressure({ model: 'Glider', session_id: 'sess-auv' }, basePressure), null);
+for (const patch of [
+  { fresh: false },
+  { session_id: 'other' },
+  { source: 'ethernet_tcp' },
+  { source: 'air' },
+  { quality: { status: 'invalid', reasons: ['auv_invalid'] } },
+  { data: { device_id: 5142033, surface_pa: 101300, valid: true } },
+  { data: { device_id: 5142033, pressure_pa: 0, surface_pa: 101300, valid: true } },
+  { data: { device_id: 5142033, pressure_pa: -100, surface_pa: 101300, valid: true } },
+  { data: { device_id: 5142033, pressure_pa: 4.1e6, surface_pa: 101300, valid: true } },
+  { data: { device_id: 0, pressure_pa: 102281, surface_pa: 101300, valid: true } },
+  { data: { device_id: 4028193, air_device_id: 4028193, pressure_pa: 101294, valid: true } },
+  { data: { device_id: 5142033, pressure_pa: 102281, medium: 'air', valid: true } },
+  { data: { device_id: 5142033, pressure_pa: 102281, is_water: false, valid: true } },
+  { data: { device_id: 5142033, pressure_pa: 102281, valid: false, reason: 'air_baro' } },
+  { invalid_fields: { pressure_pa: 'missing_measurement' } },
+]) {
+  assert.equal(api.readAuvPressure(id, { ...basePressure, ...patch }), null, JSON.stringify(patch));
+}
+
+// 主题状态辅助函数：区分未收到、已过期、数据无效与正常。
+assert.equal(api.describeAuvTopic(id, undefined).state, 'missing');
+assert.equal(api.describeAuvTopic(id, { ...basePressure, source: 'ethernet_tcp' }).state, 'missing');
+assert.equal(api.describeAuvTopic(id, { ...basePressure, session_id: 'old' }).state, 'missing');
+assert.equal(api.describeAuvTopic(id, { ...basePressure, age_ms: 250 }).state, 'stale');
+assert.equal(api.describeAuvTopic(id, { ...basePressure, fresh: false }).state, 'stale');
+const inv = api.describeAuvTopic(id, { ...basePressure, quality: { status: 'invalid', reasons: ['reset'] }, data: { valid: false, reason: 'reset' } });
+assert.equal(inv.state, 'invalid');
+assert.equal(inv.reason, 'reset');
+assert.equal(api.describeAuvTopic(id, basePressure).state, 'valid');
+""")
+
+    def test_describe_auv_manual_modes_gamepad_states_and_execute_safety(self):
+        """核对未回显原因区分、握手与真回显分离、旧后端兼容及执行态禁止误示仅回显。"""
+        self.run_frontend("""
+const id = { model: 'AUV2', session_id: 'sess-auv', control_session_id: null };
+const waitingEcho = { status: 'waiting', label: '等待艇端回显', frame: null };
+const activeEcho = { status: 'valid', label: '使能已按住', frame: { ...fixture.echo, source: 'pad' } };
+const lostEcho = { status: 'lost', label: '手柄输入中断，等待重新回中', frame: null };
+const stoppedEcho = { status: 'stopped', label: '已收到停止确认', frame: null };
+const unknownEcho = { status: 'unknown', label: '回显中断，停止待确认', frame: null };
+
+function makePad(status, slotStates = {}) {
+  return {
+    schema_version: 1, mode: 'preview_only', source: 'core_xinput', status, error: null,
+    config: { deadzone: 0.1, poll_period_s: 0.02, send_period_s: 0.05, input_timeout_s: 0.1,
+              telemetry_timeout_s: 0.5, prepare_timeout_s: 2, max_percent: 50, pitch_rpm: 100,
+              motor1_is_left: true, motor1_forward_dir: 1, motor2_forward_dir: 1, roll_rpm: 100,
+              trigger_deadzone: 0.1, rudder_rate_deg_s: 30 },
+    slots: [0, 1, 2, 3].map(index => ({
+      index, connected: false, fresh: false, age_ms: null, status: 'disconnected',
+      reason: null, sample: null, neutral: null, intent: null, ...(slotStates[index] || {}),
+    })),
+  };
+}
+const freshSlot = { connected: true, fresh: true, age_ms: 8, status: 'fresh', neutral: true };
+const staleSlot = { connected: true, fresh: false, age_ms: 150, status: 'stale', reason: '采样超时' };
+const manualBase = {
+  mode: 'pad', pad_index: 0, transport: 'preview', running: true,
+  restart_required: false, stop_confirmed: false, error: null, end_reason: null,
+};
+
+// 1. 旧后端无 auv_manual 字段：完全兼容原有文案。
+const legacy = api.describeAuvManual(id, waitingEcho, undefined, null, null);
+assert.equal(legacy.phase, 'legacy');
+assert.equal(legacy.statusLabel, '等待艇端回显');
+assert.equal(legacy.topbarLabel, '等待回显');
+assert.equal(legacy.modeDetail, '仅回显（无推进器输出）');
+assert.equal(legacy.canActuate, false);
+
+// 2. mode=off：明确区分已关闭，即使本机插了手柄也不误报等待回显。
+const off = api.describeAuvManual(
+  id, waitingEcho, { ...manualBase, mode: 'off', transport: 'off', running: false },
+  makePad('running', { 0: freshSlot }), null,
+);
+assert.equal(off.phase, 'off');
+assert.equal(off.canActuate, false);
+assert.match(off.statusLabel, /已关闭/);
+assert.match(off.statusDetail, /手柄 0/);
+assert.match(off.statusDetail, /URGC-AUV2.cmd/);
+
+// 3. mode=pad 且本机手柄采样未运行 / 未识别 / 槽位不匹配 / 采样超时。
+const padDisabled = api.describeAuvManual(id, waitingEcho, manualBase, makePad('disabled'), '手柄采样已关闭');
+assert.equal(padDisabled.phase, 'gamepad_disabled');
+assert.equal(padDisabled.statusWarn, true);
+
+const padMissing = api.describeAuvManual(id, waitingEcho, manualBase, makePad('running'), null);
+assert.equal(padMissing.phase, 'gamepad_missing');
+assert.match(padMissing.statusLabel, /未识别到手柄.*槽位 0/);
+
+const wrongSlot = api.describeAuvManual(id, waitingEcho, manualBase, makePad('running', { 1: freshSlot }), null);
+assert.equal(wrongSlot.phase, 'gamepad_wrong_slot');
+assert.match(wrongSlot.statusLabel, /槽位不匹配.*槽位 0/);
+assert.match(wrongSlot.statusDetail, /手柄在槽位 1/);
+
+const unready = api.describeAuvManual(id, waitingEcho, manualBase, makePad('running', { 0: staleSlot }), null);
+assert.equal(unready.phase, 'gamepad_unready');
+assert.match(unready.statusLabel, /槽位 0/);
+
+// 4. dry 握手前等待（手柄已就绪、未建链）：与真实回显分开表达。
+const handshake = api.describeAuvManual(
+  id, waitingEcho,
+  { ...manualBase, mode: 'dry', transport: 'dry', running: false, error: '等待松开使能并四轴回中' },
+  makePad('running', { 0: freshSlot }), null,
+);
+assert.equal(handshake.phase, 'handshake_waiting');
+assert.equal(handshake.statusLabel, '等待松开使能并四轴回中');
+assert.match(handshake.statusDetail, /尚未完成/);
+assert.equal(handshake.canActuate, false);
+
+// 5. pad 就绪且运行中但尚无回显。
+const waitEcho = api.describeAuvManual(id, waitingEcho, manualBase, makePad('running', { 0: freshSlot }), null);
+assert.equal(waitEcho.phase, 'waiting_echo');
+assert.match(waitEcho.statusLabel, /槽位 0 已识别，等待艇端回显/);
+const retryEcho = api.describeAuvManual(id, waitingEcho, {
+  ...manualBase, running: false, error: '回显端口 17882 未连通，正在重试。请检查 Jetson 的 echo:=true',
+}, makePad('running', { 0: freshSlot }), null);
+assert.equal(retryEcho.phase, 'handshake_waiting');
+assert.match(retryEcho.statusLabel, /17882.*echo:=true/);
+assert.match(retryEcho.localPadLabel, /槽位 0 输入正常/);
+
+// 6. 失联/已终止需重启：优先级高于未插手柄，明确提示需重启且不宣称已停止。
+const restart = api.describeAuvManual(
+  id, waitingEcho,
+  { ...manualBase, running: false, restart_required: true, end_reason: 'telemetry_disconnected' },
+  makePad('running'), null,
+);
+assert.equal(restart.phase, 'restart_required');
+assert.equal(restart.statusWarn, true);
+assert.match(restart.statusLabel, /需重启/);
+assert.match(restart.statusDetail, /未收到艇端停止确认/);
+
+// 7. execute 模式（含旧字段仅 transport=live）：绝不能出现“仅回显”或“无推进器输出”。
+for (const execManual of [
+  { ...manualBase, mode: 'execute', transport: 'live' },
+  { running: true, restart_required: false, stop_confirmed: false, end_reason: null, transport: 'live' },
+]) {
+  for (const echo of [waitingEcho, activeEcho, lostEcho, stoppedEcho, unknownEcho]) {
+    const summary = api.describeAuvManual(id, echo, execManual, makePad('running', { 0: freshSlot }), null);
+    assert.equal(summary.canActuate, true);
+    for (const text of [summary.modeLabel, summary.modeDetail, summary.topbarLabel]) {
+      assert.doesNotMatch(text, /仅回显|无推进器输出/, text);
+    }
+  }
+}
+
+// 8. 畸形或未知 auv_manual：按未知态保守告警，不能暗示无输出。
+for (const badManual of ['bad', { mode: 'turbo', running: false, restart_required: false, stop_confirmed: false }]) {
+  const bad = api.describeAuvManual(id, waitingEcho, badManual, makePad('running'), null);
+  assert.equal(bad.phase, 'invalid');
+  assert.equal(bad.canActuate, true);
+  assert.doesNotMatch(bad.modeDetail, /仅回显|无推进器输出/);
+}
+
+// 9. 真实回显（active / lost / stopped / unknown）沿用原回显状态文案，lost 同时附带本机槽位信息。
+const live = api.describeAuvManual(id, activeEcho, manualBase, makePad('running', { 0: freshSlot }), null);
+assert.equal(live.phase, 'echo_live');
+assert.equal(live.statusLabel, '使能已按住');
+
+const lost = api.describeAuvManual(id, lostEcho, manualBase, makePad('running', { 1: freshSlot }), null);
+assert.equal(lost.phase, 'echo_lost');
+assert.equal(lost.statusLabel, '手柄输入中断，等待重新回中');
+assert.match(lost.statusDetail, /手柄在槽位 1/);
+
+const stopped = api.describeAuvManual(
+  id, stoppedEcho, { ...manualBase, running: false, restart_required: true, stop_confirmed: true },
+  makePad('running', { 0: freshSlot }), null,
+);
+assert.equal(stopped.phase, 'echo_stopped');
+assert.equal(stopped.statusLabel, '已收到停止确认');
+assert.equal(stopped.topbarLabel, '已收停止确认');
+const staleStop = api.describeAuvManual(id, stoppedEcho,
+  { ...manualBase, running: false, restart_required: true, stop_confirmed: true, end_reason: 'telemetry_stale' },
+  makePad('running', { 0: freshSlot }), null);
+assert.match(staleStop.statusDetail, /150 ms/);
+const conflict = api.describeAuvManual(id, { ...activeEcho, frame: { ...activeEcho.frame, output_enabled: true } },
+  manualBase, null, null);
+assert.equal(conflict.canActuate, true);
+assert.doesNotMatch(conflict.modeDetail, /无推进器输出/);
+""")
+
+    def test_use_station_state_auv2_telemetry_aging_and_manual_reactivity(self):
+        """驱动真实 useStationState：核对深度/水压 250ms 撤值、跨艇隔离与 auv_manual/手柄联动。"""
+        script = "const fixture=" + json.dumps(self.fixture, allow_nan=False) + ";\n" + r"""
+let time = 0, next = 0, pulse, socket, station;
+const timers = new Map();
+global.performance = {now:()=>time};
+global.location = {protocol:'http:',host:'127.0.0.1'};
+global.fetch = (_url, opts) => new Promise((_resolve, reject) => {
+  opts?.signal?.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+});
+global.window = {
+  location:global.location,
+  setTimeout(fn,delay){ timers.set(++next,{fn,due:time+delay}); return next; },
+  clearTimeout(id){ timers.delete(id); },
+  setInterval(fn){ pulse=fn; return -1; }, clearInterval(){},
+  addEventListener(){}, removeEventListener(){}
+};
+global.WebSocket = class {
+  constructor(){ socket=this; this.listeners={}; }
+  addEventListener(name,fn){ this.listeners[name]=fn; }
+  close(){}
+};
+const renderer = vue.createRenderer({patchProp(){},insert(){},remove(){},createElement(){return {};},
+  createText(){return {};},createComment(){return {};},setText(){},setElementText(){},parentNode(){return null;},nextSibling(){return null;}});
+const app=renderer.createApp({setup(){ station=api.useStationState(); return ()=>null; }});
+app.mount({});
+function at(ms){
+  time=ms;
+  for (const [id, task] of timers) if(task.due<=time){ timers.delete(id); task.fn(); }
+  pulse();
+}
+function padSnapshot(connectedSlot) {
+  const sample = { left_x: 0, forward: 0, left_trigger: 0, right_trigger: 0,
+    button_x: false, button_y: false, button_a: false, button_b: false,
+    dpad_left: false, dpad_right: false, exit_seq: 0, loss_seq: 0, rudder_center_seq: 0 };
+  const intent = { left_percent: 0, right_percent: 0, pitch_enable: 0, pitch_rpm: 0,
+    roll_enable: 0, roll_rpm: 0, rudder_rate_deg_s: 0, rudder_center: false };
+  return {
+    schema_version: 1, mode: 'preview_only', source: 'core_xinput', status: 'running', error: null,
+    config: { deadzone: 0.1, poll_period_s: 0.02, send_period_s: 0.05, input_timeout_s: 0.1,
+              telemetry_timeout_s: 0.5, prepare_timeout_s: 2, max_percent: 50, pitch_rpm: 100,
+              motor1_is_left: true, motor1_forward_dir: 1, motor2_forward_dir: 1, roll_rpm: 100,
+              trigger_deadzone: 0.1, rudder_rate_deg_s: 30 },
+    slots: [0, 1, 2, 3].map(index => index === connectedSlot
+      ? { index, connected: true, fresh: true, age_ms: 5, status: 'fresh', reason: null, sample, neutral: true, intent }
+      : { index, connected: false, fresh: false, age_ms: null, status: 'disconnected', reason: null, sample: null, neutral: null, intent: null }),
+  };
+}
+async function push(patch = {}) {
+  const data = {
+    ...fixture.snapshot,
+    vehicle: fixture.identity,
+    device_link: { ...fixture.snapshot.device_link, session_id: fixture.identity.session_id },
+    telemetry: {
+      auv_attitude: { ...fixture.attitude, age_ms: 20, stale_after_ms: 249, data: { roll_deg: 0, pitch_deg: 0, yaw_deg: null, valid: true } },
+      auv_depth: { ...fixture.attitude, age_ms: 20, stale_after_ms: 249, data: { depth_m: 0, vertical_speed_m_s: 0, valid: true } },
+      auv_pressure: { ...fixture.attitude, age_ms: 20, stale_after_ms: 249, data: { device_id: 5142033, pressure_pa: 102281, surface_pa: 101300, valid: true } },
+    },
+    gamepad: padSnapshot(1),
+    auv_manual: { mode: 'pad', pad_index: 0, transport: 'preview', running: true, restart_required: false, stop_confirmed: false, error: null, end_reason: null },
+    ...patch,
+  };
+  socket.listeners.message({ data: JSON.stringify({ type: 'state.snapshot', data }) });
+  await vue.nextTick();
+}
+(async () => {
+  at(100);
+  await push();
+  assert.deepEqual(station.auvDepth.value, { depth: 0, verticalSpeed: 0 });
+  assert.equal(station.auvPressure.value.pressureKpa, 102.281);
+  assert.equal(station.auvAttitude.value.pitch, 0);
+  // 槽位不匹配：不会伪造回显帧。
+  assert.equal(station.auvEcho.value.frame, null);
+  assert.equal(station.auvManual.value.phase, 'gamepad_wrong_slot');
+
+  // 推进 229 ms（总年龄 249 ms）仍有效；再推进 1 ms（总年龄 250 ms）立即撤值。
+  at(329);
+  assert.deepEqual(station.auvDepth.value, { depth: 0, verticalSpeed: 0 });
+  assert.ok(station.auvPressure.value !== null);
+  assert.ok(station.auvAttitude.value !== null);
+  at(330);
+  assert.equal(station.auvDepth.value, null);
+  assert.equal(station.auvPressure.value, null);
+  assert.equal(station.auvAttitude.value, null);
+
+  // 切到 execute 模式 + 正确槽位 + 真实回显：允许真回显且绝不标为仅回显。
+  at(400);
+  await push({
+    gamepad: padSnapshot(0),
+    auv_manual: { mode: 'execute', pad_index: 0, transport: 'live', running: true, restart_required: false, stop_confirmed: false, error: null, end_reason: null },
+    auv_echo: { ...fixture.echo, source: 'pad', sequence: '10', sent_sequence: '10', age_ms: 5, output_enabled: true, output_reason: 'ok' },
+  });
+  assert.equal(station.auvEcho.value.status, 'valid');
+  assert.equal(station.auvEcho.value.frame.sequence, '10');
+  assert.equal(station.auvManual.value.phase, 'echo_live');
+  assert.equal(station.auvManual.value.canActuate, true);
+  assert.doesNotMatch(station.auvManual.value.modeDetail, /仅回显|无推进器输出/);
+
+  // 切换到 Glider 会话后，AUV2 深度/水压/姿态/操纵摘要立即清空，绝不跨艇残留。
+  at(500);
+  await push({
+    vehicle: { model: 'Glider', session_id: 'sess-glider' },
+    device_link: { ...fixture.snapshot.device_link, session_id: 'sess-glider' },
+    telemetry: { ugekf: { ...fixture.attitude, session_id: 'sess-glider', source: 'ethernet_tcp', data: { depth: 5.5, fl: 2 } } },
+    auv_echo: null,
+    auv_manual: null,
+  });
+  assert.equal(station.vehicle.value.model, 'Glider');
+  assert.equal(station.auvDepth.value, null);
+  assert.equal(station.auvPressure.value, null);
+  assert.equal(station.auvAttitude.value, null);
+  assert.equal(station.auvManual.value, null);
+
+  app.unmount();
+  await vue.nextTick();
+  assert.equal(timers.size, 0);
+})().catch(e => { console.error(e); process.exitCode = 1; });
+"""
+        result = subprocess.run(
+            [self.node, "-e", COMPOSABLE_RUNNER, str(self.esbuild),
+             str(FRONTEND_DIR / "src" / "composables" / "useStationState.ts")],
+            input=json.dumps({"script": script}), text=True, encoding="utf-8",
+            capture_output=True, timeout=20,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

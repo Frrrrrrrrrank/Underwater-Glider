@@ -1,6 +1,18 @@
 import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import type { CoreConnectionStatus, GamepadPreview, GroundStationSnapshot, TelemetrySample } from '../types'
-import { ECHO_TIMEOUT_MS, identifyVehicle, readAuvEcho, validSequence, type AuvEcho, type AuvReceipt } from '../domain/vehicle'
+import {
+  AUV_TELEMETRY_TIMEOUT_MS,
+  ECHO_TIMEOUT_MS,
+  describeAuvManual,
+  identifyVehicle,
+  readAuvAttitude,
+  readAuvDepth,
+  readAuvEcho,
+  readAuvPressure,
+  validSequence,
+  type AuvEcho,
+  type AuvReceipt,
+} from '../domain/vehicle'
 import { ageGamepadPreview, parseGamepadPreview } from '../domain/gamepad'
 
 const HEARTBEAT_TIMEOUT_MS = 3_500
@@ -160,9 +172,23 @@ export function useStationState() {
     const elapsed = acceptedAt.value === null ? 0 : Math.max(0, now.value - acceptedAt.value)
     return Object.fromEntries(Object.entries(snapshot.value?.telemetry ?? {}).map(([topic, sample]) => {
       const age = sample.age_ms + elapsed
-      return [topic, { ...sample, age_ms: Math.round(age), fresh: coreLive.value && deviceStatus.value === 'connected' && sample.fresh && age <= sample.stale_after_ms }]
+      const auvTopic = topic.startsWith('auv_') && sample.source === 'auv2'
+      const withinWindow = auvTopic
+        ? age < AUV_TELEMETRY_TIMEOUT_MS && age <= sample.stale_after_ms
+        : age <= sample.stale_after_ms
+      return [topic, {
+        ...sample,
+        age_ms: auvTopic ? Math.floor(age) : Math.round(age),
+        fresh: coreLive.value && deviceStatus.value === 'connected' && sample.fresh && withinWindow,
+      }]
     }))
   })
+  const auvAttitude = computed(() => readAuvAttitude(vehicle.value, telemetry.value.auv_attitude))
+  const auvDepth = computed(() => readAuvDepth(vehicle.value, telemetry.value.auv_depth))
+  const auvPressure = computed(() => readAuvPressure(vehicle.value, telemetry.value.auv_pressure))
+  const auvManual = computed(() => vehicle.value?.model === 'AUV2'
+    ? describeAuvManual(vehicle.value, auvEcho.value, snapshot.value?.auv_manual, gamepad.value, gamepadIssue.value)
+    : null)
   const requiredTopics = computed(() => snapshot.value?.state.required_topics ?? ['ugekf', 'ugctl', 'ugwrm'])
   const missingTopics = computed(() => requiredTopics.value.filter(topic => !telemetry.value[topic]))
   const allFresh = computed(() => coreLive.value && deviceStatus.value === 'connected' && missingTopics.value.length === 0 && requiredTopics.value.every(topic => telemetry.value[topic]?.fresh))
@@ -282,5 +308,5 @@ export function useStationState() {
     closePageStream()
     if (clockTimer !== null) window.clearInterval(clockTimer)
   })
-  return { snapshot, coreConnection, coreLive, deviceStatus, lastEventAt, errorMessage, telemetry, allFresh, missingTopics, events, now, gamepad, gamepadIssue, vehicle, auvEcho, auvReceipt }
+  return { snapshot, coreConnection, coreLive, deviceStatus, lastEventAt, errorMessage, telemetry, allFresh, missingTopics, events, now, gamepad, gamepadIssue, vehicle, auvEcho, auvReceipt, auvAttitude, auvDepth, auvPressure, auvManual }
 }

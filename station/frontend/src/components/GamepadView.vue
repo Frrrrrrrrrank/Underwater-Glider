@@ -2,11 +2,12 @@
 import { computed } from 'vue'
 import type { GamepadInputSample, GamepadIntent, GamepadPreview } from '../types'
 import AuvGamepad from './AuvGamepad.vue'
-import type { AuvEcho } from '../domain/vehicle'
+import type { AuvEcho, AuvManualSummary } from '../domain/vehicle'
 import { gamepadStatusLabel } from '../domain/gamepad'
 
 const props = defineProps<{
   auvEcho: AuvEcho | null
+  auvManual?: AuvManualSummary | null
   gamepad: GamepadPreview | null; issue: string | null; selectedSlot: number
   connectedGamepads: number[]; controllingSlot: number | null
 }>()
@@ -55,7 +56,7 @@ function format(value: number | null | undefined, digits = 1) { return typeof va
 </script>
 
 <template>
-  <AuvGamepad v-if="auvEcho" :echo="auvEcho" @diagnose="emit('diagnose')" />
+  <AuvGamepad v-if="auvEcho" :echo="auvEcho" :manual="auvManual" @diagnose="emit('diagnose')" />
   <section v-else class="gamepad-view" data-testid="gamepad-view" :data-available="slot?.fresh === true">
     <div class="gamepad-toolbar">
       <div><strong>手柄预览</strong> <button class="details-link" @click="emit('control')">打开遥控 ↗</button></div>

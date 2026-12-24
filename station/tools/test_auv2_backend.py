@@ -1,6 +1,7 @@
 """不连接硬件。验证 URGC 后台使用的会话、接收时钟、XInput 和 TCP 配对规则。"""
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 import json
 import os
@@ -30,7 +31,7 @@ def sample():
     groups = {
         "auv_attitude": {"roll_deg": 2.0, "pitch_deg": -3.5, "yaw_deg": None},
         "auv_estimator": {"reset_count": 2, "status_fresh": False, "disarmed": None},
-        "auv_depth": {"depth_m": .1},
+        "auv_depth": {"depth_m": .1, "vertical_speed_m_s": -.24},
         "auv_pressure": {"device_id": 5142033, "pressure_pa": 102281., "surface_pa": 101300.},
     }
     return {"v": 1, "vehicle_type": "auv2", "vehicle_id": "auv2-lab", "origin": "sim",
@@ -161,6 +162,54 @@ class Integration(unittest.TestCase):
             self.assertFalse(app.state.gamepad_preview.enabled)
             with self.assertRaises(ValueError):
                 create_app(control_enabled=True)
+
+    def test_windows_entry_reports_selected_input_before_first_frame(self):
+        """不启动网络和设备。首帧到达前也应区分关闭手柄、模拟输入和 Windows 手柄。"""
+        from fastapi import Response
+        from groundstation.app import create_app
+        for mode in ("off", "sim", "pad"):
+            for link in ("0", "1"):
+                env = {"URGC_VEHICLE": "auv2", "URGC_AUV2_ID": "auv2-lab",
+                       "URGC_AUV2_HOST": "127.0.0.1", "URGC_AUV2_MANUAL": mode,
+                       "URGC_DEVICE_LINK_ENABLED": link, "URGC_AUV2_PAD": "2",
+                       "URGC_GAMEPAD_ENABLED": "1"}
+                with self.subTest(mode=mode, link=link), patch.dict(os.environ, env, clear=True):
+                    app = create_app()
+                    routes = {route.path: route for route in app.routes}
+                    health = asyncio.run(routes["/api/v1/health"].endpoint())
+                    self.assertEqual(health["launch_profile"], Settings.from_env().launch_profile())
+                    self.assertEqual(health["device_link_enabled"], link == "1")
+                    self.assertEqual(health["gamepad_enabled"], mode == "pad")
+                    self.assertFalse(health["manual_restart_required"])
+                    state = asyncio.run(routes["/api/v1/state"].endpoint(Response()))
+                    self.assertEqual(state["auv_manual"]["mode"], mode)
+                    self.assertEqual(state["auv_manual"]["pad_index"], 2)
+                    self.assertFalse(state["auv_manual"]["running"])
+                    self.assertIsNone(state["auv_echo"])
+
+    def test_pressure_depth_and_attitude_age_independently(self):
+        """有姿态且外压一直在更新时，过期深度不能跟着续期。零米属于有效测量。"""
+        now = [1.]
+        store = StateStore(clock=lambda: now[0], required_topics=("auv_attitude",))
+        store.set_link(LinkStatus.CONNECTED, session_id="A")
+        identity = {"model": "AUV2", "session_id": "A"}
+        frame = sample()
+        frame["samples"]["auv_depth"]["data"]["depth_m"] = 0.
+        groups = parse_frame(json.dumps(frame).encode(), self.cfg)["samples"]
+        self.assertTrue(store.publish_auv2(identity, groups))
+        initial = store.read()[1]["telemetry"]
+        self.assertTrue(initial["auv_depth"]["fresh"])
+        self.assertEqual(initial["auv_depth"]["data"]["depth_m"], 0.)
+        self.assertEqual(initial["auv_depth"]["data"]["vertical_speed_m_s"], -.24)
+        self.assertEqual(initial["auv_pressure"]["data"]["pressure_pa"], 102281.)
+        now[0] += .24
+        for topic in ("auv_attitude", "auv_pressure"):
+            groups[topic]["sample_us"] += 240000
+        self.assertTrue(store.publish_auv2(identity, groups))
+        current = store.read()[1]["telemetry"]
+        self.assertFalse(current["auv_depth"]["fresh"])
+        self.assertTrue(current["auv_pressure"]["fresh"])
+        self.assertTrue(current["auv_attitude"]["fresh"])
 
     def test_pad_peer_drop_after_matched_echo_reports_unconfirmed_and_blocks_takeover(self):
         stop_srv = threading.Event()
@@ -468,6 +517,94 @@ class Integration(unittest.TestCase):
 
 
 class PadAndWire(unittest.TestCase):
+    def test_preview_retries_only_until_first_tcp_connection(self):
+        """首次拒绝后等一秒再连。即使首帧也没收到，已接通过的套接字也不得重建。"""
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen(1)
+            server.settimeout(3.)
+            connect = socket.create_connection
+            attempts = []
+
+            def connect_late(address, timeout):
+                attempts.append(monotonic())
+                if len(attempts) == 1:
+                    raise ConnectionRefusedError("echo not started")
+                return connect(address, timeout=timeout)
+
+            port = server.getsockname()[1]
+            client = ManualClient("127.0.0.1", port, "A", lambda: True)
+            with patch("groundstation.auv2_manual.socket.create_connection", side_effect=connect_late):
+                try:
+                    client.start()
+                    self.assertTrue(_wait_until(lambda: "echo:=true" in (client.snapshot()["error"] or "")))
+                    waiting, pending = client.state_snapshot()
+                    self.assertTrue(pending)
+                    self.assertIn(str(port), waiting["error"])
+                    self.assertFalse(waiting["running"])
+                    self.assertIsNone(waiting["echo"])
+                    self.assertEqual(waiting["count"], 0)
+                    with self.assertLogs("groundstation.auv2_manual", level="WARNING"):
+                        peer, _ = server.accept()
+                        peer.close()
+                        self.assertTrue(_wait_until(lambda: not client.shutdown_pending))
+                    self.assertEqual(len(attempts), 2)
+                    self.assertGreaterEqual(attempts[1] - attempts[0], .99)
+                    self.assertEqual(client.snapshot()["count"], 0)
+                    self.assertIsNotNone(client.snapshot()["end_reason"])
+                finally:
+                    client.stop()
+
+    def test_preview_cancel_while_waiting_never_attempts_takeover(self):
+        """X 短按已松开时也有 exit_seq。退避期间失去同一艇况或主动退出均取消。"""
+        for reason in ("operator_stop", "telemetry_stale", "exit"):
+            with self.subTest(reason=reason), patch(
+                    "groundstation.auv2_manual.socket.create_connection",
+                    side_effect=ConnectionRefusedError("not ready")) as connect:
+                preview = _MutablePreview(GamepadSnapshot(0, connected=True))
+                alive = threading.Event()
+                alive.set()
+                client = ManualClient("127.0.0.1", 17882, "A", alive.is_set, reader=PadReader(preview))
+                try:
+                    client.start()
+                    self.assertTrue(_wait_until(lambda: "echo:=true" in (client.snapshot()["error"] or "")))
+                    if reason == "operator_stop":
+                        preview.set_state(GamepadSnapshot(0, connected=True, exit_seq=1))
+                    elif reason == "exit":
+                        client.request_stop()
+                    else:
+                        alive.clear()
+                    self.assertTrue(_wait_until(lambda: not client.shutdown_pending))
+                    self.assertEqual(connect.call_count, 1)
+                    if reason != "exit":
+                        self.assertEqual(client.snapshot()["end_reason"], reason)
+                    self.assertIsNone(client.snapshot()["echo"])
+                finally:
+                    client.stop()
+
+    def test_preview_stop_confirmed_after_stale_telemetry_retains_cause(self):
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen(1)
+            server.settimeout(2.)
+            alive = threading.Event()
+            alive.set()
+            client = ManualClient("127.0.0.1", server.getsockname()[1], "A", alive.is_set)
+            try:
+                client.start()
+                connection, _ = server.accept()
+                with connection:
+                    alive.clear()
+                    connection.sendall(b"POLL/1 1\n")
+                    self.assertEqual(_read_line(connection), "AUV2/1 1 sim stop 0 0 0 0")
+                    connection.sendall(b"ECHO/1 1 stopped 0 0 0 0 0 0 0 0\n")
+                    self.assertTrue(_wait_until(lambda: not client.shutdown_pending))
+                    state = client.snapshot()
+                    self.assertEqual(state["end_reason"], "telemetry_stale")
+                    self.assertTrue(state["echo"]["stop_confirmed"])
+            finally:
+                client.stop()
+
     def test_sample_events_and_exact_timeout(self):
         class Fake:
             sample = GamepadSnapshot(0, connected=True, sample_time=10., left_x=-1.,
@@ -580,7 +717,7 @@ class PadAndWire(unittest.TestCase):
                 with self.assertLogs("groundstation.auv2_manual", level="WARNING") as logs:
                     client.start()
                     self.assertTrue(_wait_until(
-                        lambda: not client.snapshot()["running"], timeout=2.0))
+                        lambda: not client.shutdown_pending, timeout=2.0))
                 snap = client.snapshot()
             finally:
                 done.set()

@@ -13,7 +13,7 @@ Glider 控制模式可显式请求双轴校准。PID 和参数写入仍未开放
 ## 双艇只读显示
 
 两种艇共用一个工作台，一次显示一艘。日月图标右侧只指示识别结果，不能点选或取得控制权。
-Glider 继续用原有设备链路。AUV2 已接入前端和本机测试快照，实际启动器还没有 Jetson 客户端。
+Glider 继续用原有设备链路。AUV2 请从 [URGC-AUV2.cmd](../URGC-AUV2.cmd) 启动，手柄插入运行后台的 Windows 笔记本。见[实网连接与回显](../groundstation/README.md#Windows-笔记本-AUV2-后台启动)。
 要复核两种界面，可在构建后运行[工作台的双艇用例](../groundstation/README.md#本地验证)。
 
 1. `App.vue` 复用 `useStationState` 维护的单条状态连接。`domain/vehicle.ts` 的 `identifyVehicle`
@@ -27,6 +27,8 @@ Glider 继续用原有设备链路。AUV2 已接入前端和本机测试快照�
    `lightLevel` 按非零幅值逐桨增亮。回中或失效时立即撤光。亮度表示混控指令，实际桨速和推力仍未知。
 4. `AuvGamepad.vue` 显示同一序号的已发杆量和回显。右杆前推 55% 的单轴样例中，T5、T6 各 −50%，T7、T8 各 +50%，
    表示机头下压。运行监控和遥测诊断也取同一帧。会话记录保留原入口，未增加 AUV2 记录格式。
+5. 主页深度和下向速度读取 `auv_depth` 中的 `depth_m`、`vertical_speed_m_s`。外部水压读取 `auv_pressure.pressure_pa`，由 Pa 除以 1000 转为 kPa。各组按设备会话、来源、有效位、质量和时效独立判断，达到 250 ms 撤值。零米有效。参考大气压和机内空气压力均不能填入外部水压栏。
+6. `describeAuvManual` 将后台模式、Windows 本机手柄槽号、等待原因和已确认回显分开展示。AUV2 的槽号与 `URGC_AUV2_PAD` 同为 0 至 3。连接前的提示来自后台，不代表已收到八路数据。切换模式需要先退出原后台。
 
 | 看到的情况 | 八路与提示 |
 |---|---|

@@ -1,5 +1,4 @@
 @echo off
-setlocal
-set "URGC_CONTROL_ENABLED=1"
-call "%~dp0URGC.cmd"
+setlocal EnableExtensions DisableDelayedExpansion
+call "%~dp0URGC.cmd" glider-control
 exit /b %errorlevel%

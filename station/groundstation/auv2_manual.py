@@ -18,6 +18,7 @@ LOGGER = logging.getLogger(__name__)
 ZERO = (0, 0, 0, 0)
 DEADBAND = 100
 LIMIT_S = 0.150
+PREVIEW_RETRY_S = 1.0
 U64_MAX = (1 << 64) - 1
 
 
@@ -172,7 +173,7 @@ class ManualClient:
         self._received = 0.0
         self._error = None
         self._end_reason = None
-        self._waiting = "等待指定手柄上线并松开使能回中" if tls is not None else None
+        self._waiting = "等待指定手柄上线并松开使能回中" if tls is not None else "正在连接艇端回显"
         self._count = 0
 
     def start(self):
@@ -199,9 +200,8 @@ class ManualClient:
                     frame = None
             alive = self._thread.is_alive()
             waiting = self._waiting if alive else None
-            end_reason = (self._last.get("output_reason", self._last["state"])
-                          if self._last and self._last["terminal"]
-                          else (self._end_reason or self._error))
+            end_reason = self._end_reason or (self._last.get("output_reason", self._last["state"])
+                                              if self._last and self._last["terminal"] else self._error)
             return ({"echo": frame, "error": waiting or self._error, "count": self._count,
                      "end_reason": end_reason,
                      "transport": self._target if self._tls else "preview",
@@ -249,9 +249,47 @@ class ManualClient:
 
     def _run(self):
         try:
-            if self._tls is not None and not self._wait_pad_ready():
-                return
-            with socket.create_connection((self._host, self._port), timeout=0.5) as sock:
+            address = (self._host, self._port)
+            if self._tls is not None:
+                # dry / execute 始终只试一次。不得在握手、接管或断线后重试。
+                if not self._wait_pad_ready():
+                    return
+                connection = socket.create_connection(address, timeout=0.5)
+            else:
+                # pad / sim 可能早于艇端回显程序启动。只重试尚未建立的 TCP 连接。
+                # 退避期间检查艇况、退出和 X 的事件序号，避免按过停止后又自动连接。
+                next_try = 0.
+                while True:
+                    if self._stop.is_set() or not self._current():
+                        with self._lock:
+                            self._waiting = None
+                            # 超过 150 ms 就不再等回显。此时 250 ms 的艇况连接可能还在。
+                            self._end_reason = "telemetry_disconnected" if self._stop.is_set() else "telemetry_stale"
+                        return
+                    if self._reader and self._reader().action == "stop":
+                        with self._lock:
+                            self._waiting = None
+                            self._end_reason = "operator_stop"
+                        self._stop.set()
+                        return
+                    now = monotonic()
+                    if now < next_try:
+                        self._stop.wait(min(.02, next_try - now))
+                        continue
+                    next_try = now + PREVIEW_RETRY_S
+                    try:
+                        connection = socket.create_connection(address, timeout=0.5)
+                    except OSError as exc:
+                        with self._lock:
+                            self._waiting = f"回显端口 {self._port} 未连通，正在重试。检查 echo:=true，若重启网关也要重启 URGC"
+                        LOGGER.debug("AUV2 首次连接 %s:%d 失败：%s", *address, exc)
+                        continue
+                    break
+
+            # 一旦 TCP 建立，即使收不到第一帧，也不能回到上面的重试循环。
+            with connection as sock:
+                with self._lock:
+                    self._waiting = None
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 if self._tls:
                     with self._tls.wrap_socket(sock, server_hostname=self._vehicle_id) as secure:
@@ -282,7 +320,8 @@ class ManualClient:
                 raise ValueError("发送前收到预先生成的应答")
             previous = int(seq)
             request = self._reader() if self._reader else self._sim(self._count)
-            if self._stop.is_set() or not self._current():
+            telemetry_stale = not self._stop.is_set() and not self._current()
+            if self._stop.is_set() or telemetry_stale:
                 request = Command("stop")
             axes = " ".join(map(str, request.axes))
             payload = f"AUV2/{version} {seq} {source} {request.action} {axes}\n".encode("ascii")
@@ -304,6 +343,9 @@ class ManualClient:
             with self._lock:
                 self._last, self._received = echo, received
                 self._count += 1
+                # 保留停止确认和它的触发原因。150 ms 艇况中断与操作者主动按 X 分开显示。
+                if telemetry_stale and version == 1 and echo["stop_confirmed"]:
+                    self._end_reason = "telemetry_stale"
             if echo["terminal"]:
                 LOGGER.info("AUV2 已撤销操纵，序号 %s，原因 %s。", seq,
                             echo.get("output_reason", echo["state"]))

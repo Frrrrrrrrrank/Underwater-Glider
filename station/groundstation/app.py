@@ -82,6 +82,15 @@ def create_app(
         control_enabled = _environment_flag("URGC_CONTROL_ENABLED", False)
     manual_control = ManualControlService(station_store, None if auv else link_manager, input_preview,
                                           enabled=control_enabled)
+    # 在创建后台时保存配置。稍后再打开另一个 CMD 不会让已运行的核心切艇或切模式。
+    if auv:
+        launch_profile = auv.launch_profile()
+    else:
+        host, port = (link_manager.configured_endpoint if isinstance(link_manager, EthernetRealtimeLink)
+                      else (os.getenv("URGC_DEVICE_HOST", "192.168.57.100"),
+                            int(os.getenv("URGC_DEVICE_PORT", "8800"))))
+        launch_profile = {"vehicle": "glider", "manual": "control" if manual_control.enabled else "off",
+                          "host": host, "port": port}
     station_dir = Path(__file__).resolve().parents[1]
     catalog = session_catalog or SessionCatalog({
         "web": Path(os.getenv("URGC_LOG_DIR", str(station_dir / "logs" / "sessions"))),
@@ -91,6 +100,9 @@ def create_app(
     async def public_state(snapshot):
         if auv and link_manager is not None:
             link_manager.decorate(snapshot)
+        elif auv:
+            snapshot["auv_manual"] = auv.idle_manual_status()
+            snapshot["auv_echo"] = None
         snapshot["gamepad"] = input_preview.snapshot()
         snapshot["control"] = await asyncio.to_thread(manual_control.snapshot)
         if snapshot["control"]["calibration"]["enabled"]:
@@ -186,6 +198,8 @@ def create_app(
     @app.get("/api/v1/health")
     async def health() -> dict:
         generation, snapshot = station_store.read()
+        if auv and link_manager is not None:
+            link_manager.decorate(snapshot)
         return {
             "status": "ok",
             "schema_version": SCHEMA_VERSION,
@@ -195,6 +209,9 @@ def create_app(
             "generation": generation,
             "device_link_status": snapshot["device_link"]["status"],
             "device_link_enabled": link_manager is not None,
+            "launch_profile": launch_profile,
+            "gamepad_enabled": bool(getattr(input_preview, "enabled", False)),
+            "manual_restart_required": snapshot.get("auv_manual", {}).get("restart_required", False),
         }
 
     @app.get("/api/v1/state")

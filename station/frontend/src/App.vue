@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import VehicleGlyph from './components/VehicleGlyph.vue'
-import { axisNames, formatAxis, readAuvAttitude } from './domain/vehicle'
+import { axisNames, describeAuvTopic, formatAuvNumber, formatAxis } from './domain/vehicle'
 import { useStationState } from './composables/useStationState'
 import { definition, estimateReady, fieldIssue, formatField, topics, travelDisplay, type Topic } from './domain/fields'
 import DataValue from './components/DataValue.vue'
@@ -45,9 +45,77 @@ function toggleTheme() {
 }
 
 const { snapshot, coreConnection, coreLive, deviceStatus, lastEventAt, errorMessage, telemetry: samples,
-  events, now, gamepad, gamepadIssue, vehicle, auvEcho, auvReceipt } = useStationState()
+  events, now, gamepad, gamepadIssue, vehicle, auvEcho, auvReceipt,
+  auvAttitude: attitude, auvDepth, auvPressure, auvManual } = useStationState()
 const auv = computed(() => vehicle.value?.model === 'AUV2')
-const attitude = computed(() => readAuvAttitude(vehicle.value, samples.value.auv_attitude))
+const auvSensors = computed(() => {
+  if (!auv.value) return []
+  const attTopic = describeAuvTopic(vehicle.value, samples.value.auv_attitude)
+  const presTopic = describeAuvTopic(vehicle.value, samples.value.auv_pressure)
+  const depthTopic = describeAuvTopic(vehicle.value, samples.value.auv_depth)
+  const formatSensor = (topic: ReturnType<typeof describeAuvTopic>, validText: string | null) => {
+    if (validText !== null) return { value: validText, tone: 'ok' as const }
+    if (topic.state === 'missing') return { value: '未收到数据', tone: 'muted' as const }
+    if (topic.state === 'stale') return { value: '已过期', tone: 'warn' as const }
+    return { value: topic.reason ? '数据无效（' + topic.reason + '）' : '数据无效', tone: 'warn' as const }
+  }
+  return [
+    { name: '姿态估计', ...formatSensor(attTopic, attitude.value ? '有效' : null) },
+    { name: '外部水压', ...formatSensor(presTopic, auvPressure.value ? formatAuvNumber(auvPressure.value.pressureKpa, 2) + ' kPa' : null) },
+    { name: '深度估计', ...formatSensor(depthTopic, auvDepth.value && auvDepth.value.depth !== null ? formatAuvNumber(auvDepth.value.depth, 2) + ' m' : null) },
+    { name: 'DVL', value: '未收到数据', tone: 'muted' as const },
+    { name: 'GPS', value: '未收到数据', tone: 'muted' as const },
+  ]
+})
+const auvDiagnosticTopics = computed(() => {
+  if (!auv.value) return []
+  const formatDiag = (
+    name: string,
+    topicKey: 'auv_attitude' | 'auv_depth' | 'auv_pressure' | 'auv_estimator',
+    valueText: string | null,
+  ) => {
+    const status = describeAuvTopic(vehicle.value, samples.value[topicKey])
+    const age = status.ageMs !== null ? ' · ' + status.ageMs + ' ms' : ''
+    if (status.state === 'valid' && valueText !== null) return { name, value: valueText + age, warn: false }
+    if (status.state === 'missing') return { name, value: '未收到数据', warn: false }
+    if (status.state === 'stale') return { name, value: '已过期' + age, warn: true }
+    return { name, value: (status.reason ? '无效（' + status.reason + '）' : '数据无效') + age, warn: true }
+  }
+  const attText = attitude.value
+    ? '俯仰 ' + formatAuvNumber(attitude.value.pitch, 2) + '° / 横滚 ' + formatAuvNumber(attitude.value.roll, 2) + '°'
+    : null
+  const depthParts: string[] = []
+  if (auvDepth.value?.depth !== null && auvDepth.value?.depth !== undefined)
+    depthParts.push(formatAuvNumber(auvDepth.value.depth, 2) + ' m')
+  if (auvDepth.value?.verticalSpeed !== null && auvDepth.value?.verticalSpeed !== undefined)
+    depthParts.push('下向 ' + formatAuvNumber(auvDepth.value.verticalSpeed, 2) + ' m/s')
+  const presText = auvPressure.value ? formatAuvNumber(auvPressure.value.pressureKpa, 2) + ' kPa' : null
+  const estSample = samples.value.auv_estimator
+  const diag = describeAuvTopic(vehicle.value, estSample).state === 'valid' ? estSample.data : null
+  const estReset = diag?.reset_count
+  // 诊断流新鲜只说明收到了报告。上电对齐、短缺口降级和整次重置分别展示。
+  const estText = typeof estReset === 'number' && Number.isSafeInteger(estReset)
+    ? '累计重置 ' + estReset + ' 次' : '收到诊断'
+  const rows = [
+    formatDiag('姿态遥测', 'auv_attitude', attText),
+    formatDiag('深度遥测', 'auv_depth', depthParts.length ? depthParts.join(' · ') : null),
+    formatDiag('水压遥测', 'auv_pressure', presText),
+    formatDiag('估计器报告', 'auv_estimator', estText),
+  ]
+  if (diag) {
+    const gaps = diag.imu_short_gaps
+    const breaks = diag.imu_interruptions
+    if (typeof gaps === 'number' && Number.isSafeInteger(gaps) && gaps >= 0
+        && typeof breaks === 'number' && Number.isSafeInteger(breaks) && breaks >= 0) {
+      rows.push({ name: 'IMU 积分', value: '单帧近似 ' + gaps + ' 次 · 中断 ' + breaks + ' 次'
+        + (diag.imu_degraded === true ? ' · 暂时降级' : ''), warn: diag.imu_degraded === true })
+    }
+    if (typeof diag.pressure_check === 'string' && diag.pressure_check.trim()) {
+      rows.push({ name: '压力检查', value: diag.pressure_check, warn: diag.pressure_check !== 'ok' })
+    }
+  }
+  return rows
+})
 // 保留旧后台离线时的本地手柄预览。已接入但身份不明时不提供 H7 入口。
 const lastModel = ref<'Glider' | 'AUV2' | null>(null)
 watch(vehicle, value => { if (value) lastModel.value = value.model })
@@ -377,11 +445,9 @@ function timeLabel(value: string | null | undefined) {
         <span class="status-label voltage" :class="'tone-' + battery.tone" data-testid="battery-status" :title="'电池 · ' + battery.label">
           <svg viewBox="0 0 22 20" aria-label="电池"><path d="M1 5H18V15H1ZM21 8V12M5 10H9M7 8V12M12 10H15"/></svg>{{ battery.voltage }}
         </span>
-        <span v-if="auv" class="auv-indicator" data-testid="auv-link" :class="{ 'tone-warn': auvEcho.status === 'unknown' }">
+        <span v-if="auv && auvManual" class="auv-indicator" data-testid="auv-link" :class="{ 'tone-warn': auvManual.topbarWarn }">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path :d="icons.gamepad" /></svg>
-          {{ auvEcho.frame ? (auvEcho.frame.source === 'sim' ? '模拟' : '手柄') + ' · 仅回显'
-             : auvEcho.status === 'unknown' ? '回显异常' : auvEcho.status === 'stopped' ? '已收停止确认'
-             : auvEcho.status === 'lost' ? '仅回显' : '等待回显' }}
+          {{ auvManual.topbarLabel }}
         </span>
         <ManualControlPanel v-else v-show="glider" ref="remote" :controller="manual" :core-live="coreLive" :device-session="gliderSession"
                             :now="now" :gamepad-connected="gamepadConnected" :connected-gamepads="connectedGamepads"
@@ -439,7 +505,9 @@ function timeLabel(value: string | null | undefined) {
             </span>
           </div>
         </div>
-        <HomeView v-show="page === 'home'" :auv-echo="auv ? auvEcho : null" :attitude="attitude" :glider="glider"
+        <HomeView v-show="page === 'home'" :auv-echo="auv ? auvEcho : null" :auv-depth="auv ? auvDepth : null"
+                  :auv-pressure="auv ? auvPressure : null" :auv-manual="auv ? auvManual : null"
+                  :auv-sensors="auv ? auvSensors : []" :attitude="attitude" :glider="glider"
                   :last-auv="lastAuv" :telemetry="telemetry" :core-live="coreLive" :device-status="deviceStatus"
                   :gamepad="gamepad" :gamepad-issue="gamepadIssue" :gamepad-slot="controllingSlot ?? selectedGamepadSlot"
                   :slot-in-control="controllingSlot !== null" :connected-gamepads="connectedGamepads"
@@ -448,7 +516,7 @@ function timeLabel(value: string | null | undefined) {
                   :awaiting-result="awaitingStart"
                   :confirming="!!confirmation" @ask-calibration="askCalibration" @cancel-calibration="sendCalibration('cancel')"
                   @navigate="changeView" @finish-input="remote?.finish()" />
-        <GamepadView v-if="page === 'gamepad' && (glider || auv)" :auv-echo="auv ? auvEcho : null" @diagnose="changeView('diagnostic')"
+        <GamepadView v-if="page === 'gamepad' && (glider || auv)" :auv-echo="auv ? auvEcho : null" :auv-manual="auv ? auvManual : null" @diagnose="changeView('diagnostic')"
                      :gamepad="gamepad" :issue="gamepadIssue" :selected-slot="selectedGamepadSlot"
                      :connected-gamepads="connectedGamepads" :controlling-slot="controllingSlot"
                      @select-slot="selectedGamepadSlot = $event" @control="showRemote" />
@@ -495,7 +563,7 @@ function timeLabel(value: string | null | undefined) {
           <section class="panel">
             <header class="panel-heading">
               <h2>{{ page === 'monitor' ? '操纵与推进器' : '收发核对' }}</h2>
-              <span class="panel-meta">仅回显（无推进器输出）</span>
+              <span class="panel-meta" :class="{ 'tone-warn': auvManual?.canActuate }">{{ auvManual?.modeDetail ?? '仅回显（无推进器输出）' }}</span>
             </header>
             <div class="panel-scroll">
               <table class="data-table">
@@ -514,8 +582,13 @@ function timeLabel(value: string | null | undefined) {
               <button class="details-link" @click="changeView('gamepad')">手柄输入 ↗</button>
             </header>
             <dl class="compact-details panel-scroll">
+              <div><dt>操纵模式</dt><dd :class="{ 'tone-warn': auvManual?.canActuate }">{{ auvManual?.modeLabel ?? '仅回显' }}</dd></div>
+              <div v-if="auvManual && auvManual.phase !== 'legacy' && !auvEcho.frame && auvManual.statusLabel !== auvEcho.label">
+                <dt>操纵 / 握手</dt><dd :class="{ 'tone-warn': auvManual.statusWarn }">{{ auvManual.statusLabel }}</dd>
+              </div>
+              <div v-if="auvManual && auvManual.phase !== 'legacy'"><dt>本机手柄</dt><dd :class="{ 'tone-warn': auvManual.statusWarn && !auvEcho.frame }">{{ auvManual.localPadLabel }}</dd></div>
               <div><dt>回显状态</dt><dd :class="{ 'tone-warn': auvEcho.status === 'unknown' || auvEcho.status === 'lost' }">{{ auvEcho.label }}</dd></div>
-              <div><dt>输入来源</dt><dd>{{ auvEcho.frame ? (auvEcho.frame.source === 'sim' ? '模拟输入' : '手柄') : '—' }}</dd></div>
+              <div><dt>输入来源</dt><dd>{{ auvManual?.sourceLabel ?? (auvEcho.frame ? (auvEcho.frame.source === 'sim' ? '模拟输入' : '手柄') : '—') }}</dd></div>
               <div><dt>已发序号</dt><dd>{{ auvEcho.frame?.sent_sequence ?? '—' }}</dd></div>
               <div><dt>回显序号</dt><dd>{{ auvEcho.frame?.sequence ?? '—' }}</dd></div>
               <div><dt>回显年龄</dt><dd>{{ auvEcho.frame ? auvEcho.frame.age_ms + ' ms' : '—' }}</dd></div>
@@ -523,10 +596,27 @@ function timeLabel(value: string | null | undefined) {
                 <div><dt>设备会话</dt><dd>{{ vehicle?.session_id }}</dd></div>
                 <div><dt>操纵连接</dt><dd>{{ vehicle?.control_session_id ?? '—' }}</dd></div>
                 <div><dt>动作 / 回显</dt><dd>{{ auvEcho.frame ? auvEcho.frame.action + ' / ' + auvEcho.frame.state : '—' }}</dd></div>
+                <div v-if="auvEcho.frame?.output_enabled !== undefined">
+                  <dt>执行门控</dt>
+                  <dd :class="{ 'tone-warn': auvEcho.frame.output_enabled }">{{ (auvEcho.frame.output_enabled ? '已使能' : '未使能') + (auvEcho.frame.output_reason ? ' · ' + auvEcho.frame.output_reason : '') }}</dd>
+                </div>
+                <template v-if="auvManual?.manual">
+                  <div><dt>后台通道</dt><dd>{{ (auvManual.manual.mode ?? '—') + ' / ' + (auvManual.manual.transport ?? '—') }}</dd></div>
+                  <div v-if="auvManual.manual.restartRequired"><dt>重启需求</dt><dd class="tone-warn">需要重启后台</dd></div>
+                  <div v-if="auvManual.manual.endReason || auvManual.manual.error">
+                    <dt>结束 / 提示</dt><dd class="tone-warn">{{ auvManual.manual.endReason ?? auvManual.manual.error }}</dd>
+                  </div>
+                </template>
+                <div v-for="item in auvDiagnosticTopics" :key="item.name">
+                  <dt>{{ item.name }}</dt><dd :class="{ 'tone-warn': item.warn }">{{ item.value }}</dd>
+                </div>
               </template>
               <template v-else>
-                <div><dt>俯仰角</dt><dd>{{ attitude ? attitude.pitch.toFixed(2) + '°' : '—' }}</dd></div>
-                <div><dt>横滚角</dt><dd>{{ attitude ? attitude.roll.toFixed(2) + '°' : '—' }}</dd></div>
+                <div><dt>深度</dt><dd>{{ auvDepth && auvDepth.depth !== null ? formatAuvNumber(auvDepth.depth, 2) + ' m' : '—' }}</dd></div>
+                <div><dt>下向速度</dt><dd>{{ auvDepth && auvDepth.verticalSpeed !== null ? formatAuvNumber(auvDepth.verticalSpeed, 2) + ' m/s' : '—' }}</dd></div>
+                <div><dt>外部水压</dt><dd>{{ auvPressure ? formatAuvNumber(auvPressure.pressureKpa, 2) + ' kPa' : '—' }}</dd></div>
+                <div><dt>俯仰角</dt><dd>{{ attitude ? formatAuvNumber(attitude.pitch, 2) + '°' : '—' }}</dd></div>
+                <div><dt>横滚角</dt><dd>{{ attitude ? formatAuvNumber(attitude.roll, 2) + '°' : '—' }}</dd></div>
               </template>
             </dl>
           </section>

@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { axisNames, describeInput, formatAxis, type AuvEcho } from '../domain/vehicle'
+import { axisNames, describeInput, formatAxis, type AuvEcho, type AuvManualSummary } from '../domain/vehicle'
 import AuvThrusters from './AuvThrusters.vue'
 
-const props = defineProps<{ echo: AuvEcho }>()
+const props = defineProps<{ echo: AuvEcho; manual?: AuvManualSummary | null }>()
 const emit = defineEmits<{ diagnose: [] }>()
 const frame = computed(() => props.echo.frame)
 const intent = computed(() => describeInput(props.echo))
-const source = computed(() => frame.value ? (frame.value.source === 'sim' ? '模拟输入' : '手柄输入') : '来源待定')
+const source = computed(() => frame.value
+  ? (frame.value.source === 'sim' ? '模拟输入' : '手柄输入')
+  : (props.manual?.sourceLabel ?? '来源待定'))
 // 对称时可以直接并列读出前后两组，混合输入仍以八路明细为准。
 const pitchPair = computed(() => {
   const t = frame.value?.thrusters
@@ -38,9 +40,10 @@ const sticks = computed(() => [[75, 70], [216, 126]].map(([x, y], i) => {
       <button class="details-link" @click="emit('diagnose')">查看遥测 ↗</button>
     </div>
     <div class="gamepad-state-strip">
-      <strong role="status" :class="{ 'tone-warn': echo.status === 'unknown' || echo.status === 'lost' }">{{ echo.label }}</strong>
+      <strong role="status" :class="{ 'tone-warn': manual ? manual.statusWarn : (echo.status === 'unknown' || echo.status === 'lost') }">{{ manual?.statusLabel ?? echo.label }}</strong>
       <span v-if="frame">已发与回显序号一致</span>
-      <span class="gamepad-state-detail">仅回显（无推进器输出）</span>
+      <span v-else-if="manual && manual.phase !== 'legacy' && manual.localPadLabel !== '—'">本机：{{ manual.localPadLabel }}</span>
+      <span class="gamepad-state-detail" :class="{ 'tone-warn': manual?.canActuate }">{{ manual?.modeDetail ?? '仅回显（无推进器输出）' }}</span>
     </div>
     <div class="gamepad-grid">
       <section class="panel input">
@@ -118,8 +121,8 @@ const sticks = computed(() => [[75, 70], [216, 126]].map(([x, y], i) => {
             <span v-if="intent.detail">{{ intent.detail }}</span>
           </div>
           <div v-else>
-            <strong>{{ echo.status === 'stopped' ? '本次操纵已结束' : '暂无有效读数' }}</strong>
-            <span>{{ echo.status === 'stopped' ? '新的操纵需要重新建立连接' : '等待同一序号的已发输入与艇端回显' }}</span>
+            <strong>{{ echo.status === 'stopped' ? '本次操纵已结束' : manual && manual.phase !== 'legacy' ? manual.statusLabel : '暂无有效读数' }}</strong>
+            <span>{{ manual && manual.phase !== 'legacy' && manual.statusDetail ? manual.statusDetail : echo.status === 'stopped' ? '新的操纵需要重新建立连接' : '等待同一序号的已发输入与艇端回显' }}</span>
           </div>
           <template v-if="pitchPair">
             <div><span>前桨 T5 / T6</span><b class="mono">{{ pitchPair.front }}</b></div>

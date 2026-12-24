@@ -27,7 +27,48 @@ HEALTH_SCHEMA_VERSION = 1
 LOGGER = logging.getLogger(__name__)
 
 
-def probe_health(port: int, timeout_s: float = 0.4) -> str:
+def _requested_flag(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    return default if raw is None else raw.strip().lower() not in {"0", "false", "no", "off"}
+
+
+def requested_profile() -> dict:
+    """按这次启动的环境解析目标，不导入 app 或创建网络、手柄线程。"""
+    vehicle = os.getenv("URGC_VEHICLE", "glider").lower()
+    control = _requested_flag("URGC_CONTROL_ENABLED", False)
+    if vehicle == "auv2":
+        if control:
+            raise ValueError("AUV2 和滑翔机控制入口不得同时启用")
+        from .auv2_link import Settings
+        return Settings.from_env().launch_profile()
+    if vehicle != "glider":
+        raise ValueError("URGC_VEHICLE 仅支持 glider 或 auv2")
+    return {"vehicle": vehicle, "manual": "control" if control else "off",
+            "host": os.getenv("URGC_DEVICE_HOST", "192.168.57.100"),
+            "port": int(os.getenv("URGC_DEVICE_PORT", "8800"))}
+
+
+def _match_running_core(data: dict) -> str:
+    """旧核心没有艇型或已结束操纵时不能复用。只报告原因，不对它发退出或接管指令。"""
+    profile = data.get("launch_profile")
+    if not isinstance(profile, dict):
+        return "legacy"
+    expected = requested_profile()
+    if any(type(profile.get(key)) is not type(value) or profile[key] != value
+           for key, value in expected.items()):
+        return "mismatch"
+    if data.get("device_link_enabled") is not _requested_flag("URGC_DEVICE_LINK_ENABLED", True):
+        return "mismatch"
+    needs_pad = (expected["vehicle"] == "glider" or expected["manual"] in ("pad", "dry", "execute"))
+    if data.get("gamepad_enabled") is not (needs_pad and _requested_flag("URGC_GAMEPAD_ENABLED", True)):
+        return "mismatch"
+    if expected["vehicle"] == "auv2":
+        if data.get("manual_restart_required") is not False:
+            return "ended"
+    return "urgc"
+
+
+def probe_health(port: int, timeout_s: float = 0.4, *, match_launch: bool = False) -> str:
     """仅直连本机，不跟随代理/重定向；区分 URGC、其他服务与尚未应答。"""
     connection = http.client.HTTPConnection(HOST, port, timeout=timeout_s)
     try:
@@ -44,7 +85,7 @@ def probe_health(port: int, timeout_s: float = 0.4) -> str:
                 and type(data.get("schema_version")) is int
                 and data["schema_version"] == HEALTH_SCHEMA_VERSION
                 and data.get("status") == "ok"):
-            return "urgc"
+            return _match_running_core(data) if match_launch else "urgc"
         return "other"
     except (OSError, http.client.HTTPException):
         return "unreachable"
@@ -74,6 +115,9 @@ def make_server(port: int) -> Any:
     return uvicorn.Server(uvicorn.Config(
         # 保留显式应用对象，退出后读取 lifespan 汇总的收尾错误。
         app, host=HOST, port=port, workers=1,
+        # Windows 上同时关网页和核心时，当前 Uvicorn 的自动实现可能重复发关闭帧，
+        # 抛出 InvalidState 并打断 lifespan 收尾。AUV2 双击入口使用已验证的 websockets 实现。
+        ws="websockets" if os.getenv("URGC_VEHICLE", "glider").lower() == "auv2" else "auto",
         log_config=None, log_level="info", access_log=False,
         lifespan="on", timeout_graceful_shutdown=5,
     ))
@@ -93,7 +137,7 @@ class CoreController:
                  startup_timeout_s: float = 15.0, reuse_timeout_s: float = 3.0,
                  server_factory: Callable[[int], Any] = make_server,
                  preflight: Callable[[Path], None] = validate_installation,
-                 health_probe: Callable[[int], str] = probe_health) -> None:
+                 health_probe: Optional[Callable[[int], str]] = None) -> None:
         if type(port) is not int or not 0 <= port <= 65535:
             raise ValueError("端口必须是 0～65535 的整数")
         if startup_timeout_s <= 0 or reuse_timeout_s < 0:
@@ -104,7 +148,9 @@ class CoreController:
         self._reuse_timeout_s = reuse_timeout_s
         self._server_factory = server_factory
         self._preflight = preflight
-        self._health_probe = health_probe
+        # 自己持有监听套接字时只检查启动完成。端口已占用时必须核对别的进程实际使用的配置。
+        self._health_probe = health_probe or probe_health
+        self._reuse_probe = health_probe or (lambda port: probe_health(port, match_launch=True))
         self._lock = threading.Lock()
         self._status = LaunchStatus("idle", "准备启动", self.url)
         self._worker: Optional[threading.Thread] = None
@@ -161,10 +207,18 @@ class CoreController:
         self._set_status("starting", "正在检查已运行的核心…")
         deadline = time.monotonic() + self._reuse_timeout_s
         while not self._stop_requested.is_set():
-            result = self._health_probe(self.port)
+            result = self._reuse_probe(self.port)
             if result == "urgc":
                 self._set_status("existing", "核心已在运行，正在打开网页。")
                 return True
+            if result in ("legacy", "mismatch", "ended"):
+                reason = {
+                    "legacy": "已运行的旧版 URGC 无法核对艇型。",
+                    "mismatch": "已运行的 URGC 与本次艇型、地址或手柄模式不一致。",
+                    "ended": "本次操纵已结束，原后台只能继续看艇况。",
+                }[result]
+                self._fail(reason + "请在原管理窗口点「退出核心」，或在原终端按 Ctrl+C，再双击本入口。仅关网页无效。")
+                return False
             if result == "other" or time.monotonic() >= deadline:
                 break
             self._stop_requested.wait(0.1)
@@ -188,7 +242,15 @@ class CoreController:
                     if self._stop_requested.is_set():
                         server.should_exit = True
                     else:
-                        self._set_status("running", "核心运行中")
+                        profile = requested_profile()
+                        if profile["vehicle"] == "auv2":
+                            mode = {"pad": "Windows 手柄回显，槽位 " + str(profile["pad_index"]),
+                                    "sim": "模拟输入回显", "off": "仅接收艇况",
+                                    "dry": "独立空跑", "execute": "执行模式"}[profile["manual"]]
+                            self._set_status("running", f"AUV2 · {profile['host']} · {mode}")
+                        else:
+                            mode = "允许手动控制" if profile["manual"] == "control" else "只读"
+                            self._set_status("running", f"Glider · 核心运行中 · {mode}")
                     return
             if not self._failed and time.monotonic() >= deadline:
                 self._fail("启动等待超时，正在等待核心收尾；详情见运行日志。")

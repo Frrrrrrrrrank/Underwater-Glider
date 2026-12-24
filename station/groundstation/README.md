@@ -27,8 +27,7 @@ PB3 释放点 0% 测到 PB5 释放点 100%，再回到 50%。只有两轴都成�
 
 ## 双艇快照与当前接入范围
 
-现有启动器 `URGC.cmd` 与 `URGC-Control.cmd` 仍默认连接 Glider，入口、设备端口、控制流程和会话日志不变。
-AUV2 已接入 URGC 后台，由环境变量 `URGC_VEHICLE=auv2` 显式启用，与滑翔机控制入口隔离，不能同时开启。
+双击 [URGC.cmd](../URGC.cmd) 启动 Glider 只读，双击 [URGC-Control.cmd](../URGC-Control.cmd) 启动 Glider 手动控制。[URGC-AUV2.cmd](../URGC-AUV2.cmd) 用于 AUV2 艇况与手柄回显。三个入口各自选择艇型和权限。换艇或换手柄模式时先退出原核心。
 正常启动后没有模拟艇型选择器，AUV2 数据也不写入 Glider 会话日志。笔记本不需要安装 ROS 2。
 
 ### 后台隔离与状态接口
@@ -48,7 +47,23 @@ AUV2 已接入 URGC 后台，由环境变量 `URGC_VEHICLE=auv2` 显式启用，
 
 ### Windows 笔记本 AUV2 后台启动
 
-启动前先退出已占用 `127.0.0.1:8000` 的旧 URGC 进程。建议在 `station` 目录单独打开一个 PowerShell 窗口，避免环境变量带入 Glider 启动。`URGC_AUV2_ORIGIN` 设为 `live` 表示连接实艇的只读估计流。先用 `off` 确认只读艇况，再改用 `sim` 核对固定回显，最后切换到 `pad` 接入本机 XInput 手柄。
+1. 保持无动力联调条件。Jetson 先运行 `auv2_estimate.launch`，另一终端加载同一工作区，运行 `ros2 launch rov_bringup auv2_gateway.launch bind:=192.168.58.2 peer:=192.168.58.1 echo:=true`。已有对应进程时不要重复启动。检查终端出现 `LISTEN 192.168.58.2:17882 PEER 192.168.58.1 ECHO_ONLY`。省略 `echo:=true` 时默认只有艇况。
+2. 手柄插在运行后台的 Windows 笔记本上，使用 XInput 模式。旧后台在管理窗口点「退出核心」，或在原终端按 Ctrl+C。只关闭网页会留下后台。启动器核对已运行的艇型、地址、艇号、来源、端口、手柄模式与槽号，拒绝沿用配置不符、无配置记录或操纵已结束的核心。
+3. 双击 [URGC-AUV2.cmd](../URGC-AUV2.cmd)。默认连接 `auv2-lab`、`live`、`192.168.58.2:8810` 和 `17882`，采集槽位 0。入口仅支持 `pad`、`sim`、`off`。双击不能进入空跑或真实执行。笔记本通过 Git 拉取更新后，先按下方命令构建网页。
+4. 在主页检查深度、下向速度和外部水压。深度与水压各自校验来源和有效期，允许零米。若仍有横线，看「遥测诊断」里的深度遥测、水压遥测、压力检查和 IMU 计数。手柄页会区分本机采样和艇端回显。若 Windows 检测到的槽位与配置不同，退出后台，在 `URGC-AUV2.cmd` 中把 `URGC_AUV2_PAD` 改为对应的 0 至 3 后重开。
+
+无需接手柄时，在入口所在目录运行 `.\URGC-AUV2.cmd sim` 试模拟杆量，或用 `.\URGC-AUV2.cmd off` 只看艇况。两种方式仍接收 Jetson 的实艇估计流。`sim` 会循环演示回中、使能、各轴和输入丢失。推进器栏只显示艇端同序号回显，用百分比表示混控相对量。
+
+**笔记本同步。** 在 `Underwater-Glider` 仓库根目录用 PowerShell 执行。Git 忽略 `station/frontend/dist`，只拉取源码会继续显示上次构建的网页。已有依赖且锁文件未变时可直接执行构建。
+
+```powershell
+git pull --ff-only
+if (-not (Test-Path .\station\frontend\node_modules)) { npm.cmd --prefix station/frontend ci }
+npm.cmd --prefix station/frontend run build
+.\station\URGC-AUV2.cmd
+```
+
+手工调试时也可以在 `station` 下的独立 PowerShell 窗口使用下列环境变量。用浏览器打开 [后台配置](http://127.0.0.1:8000/api/v1/health) 核对 `launch_profile`，在 [当前快照](http://127.0.0.1:8000/api/v1/state) 查看 `auv_manual`、`gamepad.slots` 和 `telemetry`。状态地址须在运行后台的电脑打开。
 
 只读观察（先核对固定回显时，可将 `URGC_AUV2_MANUAL` 改为 `sim` 后重启）
 
@@ -77,10 +92,12 @@ $env:URGC_AUV2_MANUAL = 'pad'
 ### 手柄动作、重连与停止边界
 
 - `pad` 模式先松开 `LB` 并回中，保持回中按住 `LB` 后才能推杆。松开 `LB` 发空档，按 `X` 发送停止并结束本次操纵会话。手柄断开、采样超龄或异常会发清零的丢失状态。
+- `pad` 和 `sim` 的首次 TCP 连接未建立时，后台在同一有效艇况会话内每秒尝试一次，等待时显示回显端口。按 X、退出或艇况失效会取消等待。TCP 一旦接通过，即使未收到第一帧也不再重试。若为补上 `echo:=true` 重启了整个网关，艇况会话也会更换，此时请退出并重启笔记本的 URGC 核心。空跑和执行连接仍只尝试一次。
+- 艇况超过 150 ms 未更新会触发停止请求。收到停止回执时保留触发原因。各组遥测到 250 ms 才撤值，短暂看到姿态和停止提示同时存在符合这两个时限。
 - `auv_manual.restart_required=true` 表示本次操纵结束。只有本次会话收到同序号的停止回执，`stop_confirmed` 才为真。若链路突然断开，撤掉旧回显，仍须按停止未确认处理。回执仅说明艇端软件处理了请求。
 - 艇况断线后后台会自动重连，只恢复只读观测，不会自动重新建立操纵会话。旧会话回显不会带入新连接，需要人工重启后台重新进入。
 - 操纵会话由后台进程维持，网页只做查看。关闭网页不会停止后台，也不会停止正在进行的操纵，结束请按 `X` 并在 PowerShell 窗口按 `Ctrl+C` 退出核心。
-- 当前仅在 MEE 的 Windows 与 WSL 完成回环联调，实机与真手柄尚未实测。
+- 12 月 24 日现场截图显示有姿态、深度和水压为空、手柄等待回显。修订后在 MEE 用 Windows 后台、Edge、模拟 XInput 和模拟艇况接 WSL 的 C++ 回显进程，验证回显晚启动、八路映射、X 停止、深度过期与外压失效。笔记本上真实手柄和艇端读数待复测。
 
 ### 单独核对证书空跑
 

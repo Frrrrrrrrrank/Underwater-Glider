@@ -76,12 +76,32 @@ export interface AuvEchoFrame {
   state: 'neutral' | 'ready' | 'active' | 'lost' | 'stopped' | 'timeout' | 'invalid' | 'closed'
   age_ms: number
   stop_confirmed: boolean
+  output_enabled?: boolean
+  output_reason?: string
+  published_sequence?: string
+  published_kind?: 'none' | 'zero' | 'drive'
+}
+
+export type AuvManualMode = 'off' | 'sim' | 'pad' | 'dry' | 'execute'
+
+export interface AuvManualState {
+  mode?: AuvManualMode | null
+  pad_index?: number | null
+  running?: boolean
+  restart_required?: boolean
+  stop_confirmed?: boolean
+  end_reason?: string | null
+  error?: string | null
+  transport?: string | null
+  count?: number
+  stop_requested?: boolean
 }
 
 export interface GroundStationSnapshot {
   schema_version: number
   vehicle?: VehicleIdentity | null
   auv_echo?: AuvEchoFrame | null
+  auv_manual?: AuvManualState | null
   generated_at: string
   backend: BackendInfo
   device_link: DeviceLinkState

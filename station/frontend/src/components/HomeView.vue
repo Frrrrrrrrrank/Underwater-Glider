@@ -2,7 +2,15 @@
 import { computed, ref, watch } from 'vue'
 import type { DeviceLinkStatus, GamepadPreview, TelemetrySample } from '../types'
 import AuvThrusters from './AuvThrusters.vue'
-import { describeInput, type AuvAttitude, type AuvEcho } from '../domain/vehicle'
+import {
+  describeInput,
+  formatAuvNumber,
+  type AuvAttitude,
+  type AuvDepth,
+  type AuvEcho,
+  type AuvManualSummary,
+  type AuvPressure,
+} from '../domain/vehicle'
 import { gamepadStatusLabel } from '../domain/gamepad'
 import { numeric, travelDisplay } from '../domain/fields'
 import DataValue from './DataValue.vue'
@@ -16,6 +24,10 @@ import type { Track } from '../domain/track'
 const props = defineProps<{
   telemetry: Record<string, TelemetrySample>
   auvEcho: AuvEcho | null
+  auvDepth?: AuvDepth | null
+  auvPressure?: AuvPressure | null
+  auvManual?: AuvManualSummary | null
+  auvSensors?: readonly { name: string; value: string; tone: 'ok' | 'warn' | 'muted' }[]
   lastAuv: { label: string; sequence: string; confirmed: boolean } | null
   attitude: AuvAttitude
   glider: boolean
@@ -62,9 +74,21 @@ const auvTabs = [
 const auvTab = ref<typeof auvTabs[number]['key']>('thrusters')
 const intent = computed(() => props.auvEcho && describeInput(props.auvEcho))
 const auvMetrics = computed(() => [
-  ['深度', '—', 'm'], ['俯仰角', props.attitude?.pitch.toFixed(2) ?? '—', '°'],
-  ['横滚角', props.attitude?.roll.toFixed(2) ?? '—', '°'], ['相对位置', '北 —　东 —', 'm'],
-  ['下向速度', '—', 'm/s'], ['对底速度', '—', 'm/s'], ['离底高度', '—', 'm'], ['外部水压', '—', 'kPa'],
+  ['深度', formatAuvNumber(props.auvDepth?.depth, 2), 'm'],
+  ['俯仰角', formatAuvNumber(props.attitude?.pitch, 2), '°'],
+  ['横滚角', formatAuvNumber(props.attitude?.roll, 2), '°'],
+  ['相对位置', '北 —　东 —', 'm'],
+  ['下向速度', formatAuvNumber(props.auvDepth?.verticalSpeed, 2), 'm/s'],
+  ['对底速度', '—', 'm/s'],
+  ['离底高度', '—', 'm'],
+  ['外部水压', formatAuvNumber(props.auvPressure?.pressureKpa, 2), 'kPa'],
+])
+const auvSensorRows = computed(() => props.auvSensors?.length ? props.auvSensors : [
+  { name: '惯性测量单元', value: '未收到数据', tone: 'muted' as const },
+  { name: '外部水压', value: '未收到数据', tone: 'muted' as const },
+  { name: '深度估计', value: '未收到数据', tone: 'muted' as const },
+  { name: 'DVL', value: '未收到数据', tone: 'muted' as const },
+  { name: 'GPS', value: '未收到数据', tone: 'muted' as const },
 ])
 const selected = ref<'overview' | 'calibration' | 'navigation' | 'rdss'>('overview')
 watch(selected, () => emit('finishInput'))
@@ -174,27 +198,35 @@ const metrics = [
         <div class="operation-content">
           <template v-if="auvEcho">
             <div v-if="auvTab === 'thrusters'" class="auv-mapping" data-testid="auv-mapping">
-              <div class="auv-heading"><h4>推进器映射</h4><span>仅回显（无推进器输出）</span></div>
-              <div class="auv-caption" :class="{ 'tone-warn': auvEcho.status === 'unknown' || auvEcho.status === 'lost' }">
+              <div class="auv-heading">
+                <h4>推进器映射</h4>
+                <span :class="{ 'tone-warn': auvManual?.canActuate }">{{ auvManual?.modeDetail ?? '仅回显（无推进器输出）' }}</span>
+              </div>
+              <div class="auv-caption" :class="{ 'tone-warn': auvManual ? auvManual.statusWarn : (auvEcho.status === 'unknown' || auvEcho.status === 'lost') }">
                 <template v-if="auvEcho.frame">
                   <span class="mono">艇端 #{{ auvEcho.frame.sequence }}</span>
                   <span>{{ auvEcho.frame.age_ms }} ms 前（混控相对量）</span>
                 </template>
-                <span v-else>{{ auvEcho.label }}</span>
+                <span v-else>{{ auvManual?.statusLabel ?? auvEcho.label }}</span>
               </div>
               <AuvThrusters compact :values="auvEcho.frame?.thrusters ?? null" />
               <div v-if="intent" class="auv-intent">
                 <div v-if="auvEcho.frame"><span>{{ intent.detail }}</span><strong>{{ intent.label }}</strong></div>
-                <span v-if="intent.note">{{ intent.note }}</span>
+                <span v-if="auvEcho.frame && intent.note">{{ intent.note }}</span>
+                <span v-else-if="!auvEcho.frame && auvManual && auvManual.phase !== 'legacy' && auvManual.statusDetail">{{ auvManual.statusDetail }}</span>
                 <button class="details-link" @click="emit('navigate', 'gamepad')">手柄输入 ↗</button>
               </div>
             </div>
             <div v-else-if="auvTab === 'overview'">
               <h4>AUV2 <small>八推进器</small></h4>
               <dl class="home-details">
-                <div><dt>显示模式</dt><dd>仅回显</dd></div>
-                <div><dt>输入来源</dt><dd>{{ auvEcho.frame ? (auvEcho.frame.source === 'sim' ? '模拟输入' : '手柄') : '—' }}</dd></div>
-                <div><dt>回显状态</dt><dd>{{ auvEcho.label }}</dd></div>
+                <div><dt>操纵模式</dt><dd :class="{ 'tone-warn': auvManual?.canActuate }">{{ auvManual?.modeLabel ?? '仅回显' }}</dd></div>
+                <div><dt>输入来源</dt><dd>{{ auvManual?.sourceLabel ?? (auvEcho.frame ? (auvEcho.frame.source === 'sim' ? '模拟输入' : '手柄') : '—') }}</dd></div>
+                <div v-if="auvManual && auvManual.phase !== 'legacy'"><dt>本机手柄</dt><dd :class="{ 'tone-warn': auvManual.statusWarn && !auvEcho.frame }">{{ auvManual.localPadLabel }}</dd></div>
+                <div v-if="auvManual && auvManual.phase !== 'legacy' && !auvEcho.frame && auvManual.statusLabel !== auvEcho.label">
+                  <dt>操纵 / 握手</dt><dd :class="{ 'tone-warn': auvManual.statusWarn }">{{ auvManual.statusLabel }}</dd>
+                </div>
+                <div><dt>回显状态</dt><dd :class="{ 'tone-warn': auvEcho.status === 'unknown' || auvEcho.status === 'lost' }">{{ auvEcho.label }}</dd></div>
                 <div><dt>已发序号</dt><dd>{{ auvEcho.frame?.sent_sequence ?? '—' }}</dd></div>
                 <div><dt>回显序号</dt><dd>{{ auvEcho.frame?.sequence ?? '—' }}</dd></div>
               </dl>
@@ -208,8 +240,10 @@ const metrics = [
             </div>
             <div v-else>
               <h4>传感器</h4>
-              <dl class="home-details"><div v-for="name in ['惯性测量单元', '外部水压', 'DVL', 'GPS']" :key="name">
-                <dt>{{ name }}</dt><dd>未收到数据</dd></div></dl>
+              <dl class="home-details"><div v-for="item in auvSensorRows" :key="item.name">
+                <dt>{{ item.name }}</dt>
+                <dd :class="{ 'tone-warn': item.tone === 'warn', unavailable: item.tone === 'muted' }">{{ item.value }}</dd>
+              </div></dl>
             </div>
           </template>
           <div v-else-if="lastAuv" data-testid="auv-last-receipt">

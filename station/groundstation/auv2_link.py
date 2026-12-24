@@ -58,6 +58,19 @@ class Settings:
                                              "17883" if manual in ("dry", "execute") else "17882")),
                    index=int(os.getenv("URGC_AUV2_PAD", "0")))
 
+    def launch_profile(self) -> dict:
+        """供本机启动器逐项比对。只返回公开连接参数，不传证书路径或私钥。"""
+        return {"vehicle": "auv2", "vehicle_id": self.vehicle_id, "origin": self.origin,
+                "host": self.host, "port": self.port, "manual": self.manual,
+                "manual_port": self.manual_port, "pad_index": self.index}
+
+    def idle_manual_status(self) -> dict:
+        """即使关闭手柄或还没收到艇况，界面也能区分当前选项和操纵链路状态。"""
+        transport = {"execute": "live", "dry": "dry", "off": "off"}.get(self.manual, "preview")
+        return {"mode": self.manual, "pad_index": self.index, "transport": transport,
+                "running": False, "restart_required": False, "stop_confirmed": False,
+                "error": None, "end_reason": None, "count": 0, "stop_requested": False}
+
 
 def _unique(pairs):
     result = {}
@@ -167,8 +180,11 @@ class Auv2Link:
         identity = snapshot.get("vehicle")
         manual = self._manual
         if not manual:
+            snapshot["auv_manual"] = self.cfg.idle_manual_status()
+            snapshot["auv_echo"] = None
             return
         state, waiting = manual.state_snapshot()
+        state.update(mode=self.cfg.manual, pad_index=self.cfg.index)
         echo = state.pop("echo")
         stop_confirmed = bool(echo and echo["stop_confirmed"])
         if not identity or identity["session_id"] != manual.session:
@@ -176,14 +192,14 @@ class Auv2Link:
             if identity:
                 identity.pop("control_session_id", None)
             snapshot["auv_echo"] = None
-            snapshot["auv_manual"] = {"running": False, "restart_required": True,
-                                      "stop_confirmed": stop_confirmed,
-                                      "end_reason": state["end_reason"] or "telemetry_disconnected",
-                                      "transport": state["transport"]}
+            snapshot["auv_manual"] = {
+                **self.cfg.idle_manual_status(), "restart_required": True,
+                "stop_confirmed": stop_confirmed,
+                "end_reason": state["end_reason"] or "telemetry_disconnected",
+            }
             return
         if waiting:
-            # dry/execute 建立 TLS 会话前等待手柄上线、松开使能并四轴回中：
-            # 尚未建链不暴露 control_session_id，不影响艇况也不要求重启。
+            # 首次连接回显或等待 dry/execute 的手柄回中。未建链时不暴露操纵会话编号。
             identity.pop("control_session_id", None)
             snapshot["auv_echo"] = None
             state.update(restart_required=False, stop_confirmed=False)

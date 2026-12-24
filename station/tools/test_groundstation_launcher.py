@@ -95,6 +95,90 @@ class HealthProbeTests(unittest.TestCase):
         connection.close.assert_called_once()
 
 
+    def test_auv2_reuse_checks_target_mode_slot_and_terminal_state(self):
+        from groundstation.launcher import _match_running_core, requested_profile
+        env = {"URGC_VEHICLE": "auv2", "URGC_AUV2_HOST": "192.168.58.2",
+               "URGC_AUV2_ID": "auv2-lab", "URGC_AUV2_MANUAL": "pad"}
+        with patch.dict(os.environ, env, clear=True):
+            profile = requested_profile()
+            good = {"launch_profile": profile, "device_link_enabled": True,
+                    "gamepad_enabled": True, "manual_restart_required": False}
+            self.assertEqual(_match_running_core(good), "urgc")
+            self.assertEqual(_match_running_core({}), "legacy")
+            self.assertEqual(_match_running_core(good | {"manual_restart_required": True}), "ended")
+            for key in ("gamepad_enabled", "device_link_enabled"):
+                self.assertEqual(_match_running_core(good | {key: False}), "mismatch")
+            for changes in ({"vehicle": "glider"}, {"manual": "off"}, {"manual": "sim"},
+                            {"manual": "execute"}, {"host": "192.168.58.3"},
+                            {"origin": "sim"}, {"port": 8811}, {"manual_port": 17883},
+                            {"vehicle_id": "other"}, {"pad_index": 1}, {"pad_index": False}):
+                with self.subTest(changes=changes):
+                    self.assertEqual(_match_running_core(good | {"launch_profile": profile | changes}),
+                                     "mismatch")
+
+    def test_glider_read_only_control_and_auv2_cannot_share_one_core(self):
+        from groundstation.launcher import _match_running_core, requested_profile
+        with patch.dict(os.environ, {}, clear=True):
+            owner = {"launch_profile": requested_profile(), "device_link_enabled": True,
+                     "gamepad_enabled": True}
+            self.assertEqual(_match_running_core(owner), "urgc")
+            os.environ["URGC_CONTROL_ENABLED"] = "1"
+            self.assertEqual(_match_running_core(owner), "mismatch")
+            control = owner | {"launch_profile": requested_profile()}
+            os.environ["URGC_CONTROL_ENABLED"] = "0"
+            self.assertEqual(_match_running_core(control), "mismatch")
+            os.environ.update(URGC_VEHICLE="auv2", URGC_AUV2_HOST="192.168.58.2",
+                              URGC_AUV2_ID="auv2-lab")
+            self.assertEqual(_match_running_core(owner), "mismatch")
+
+
+@unittest.skipUnless(os.name == "nt", "使用 Windows cmd.exe 验证三个双击入口")
+class WindowsEntryTests(unittest.TestCase):
+    def test_entry_profiles_do_not_inherit_actuation_or_a_disabled_pad(self):
+        # 仅替换临时副本启动 pythonw 的一行。实际执行环境选择和 call，不开 GUI 或设备连接。
+        with tempfile.TemporaryDirectory(prefix="URGC entry ") as tmp:
+            folder = Path(tmp)
+            fake = folder / ".venv" / "Scripts" / "pythonw.exe"
+            fake.parent.mkdir(parents=True)
+            fake.touch()
+            for name in ("URGC.cmd", "URGC-Control.cmd", "URGC-AUV2.cmd"):
+                source = (STATION_DIR / name).read_text(encoding="ascii")
+                if name == "URGC.cmd":
+                    start = r'start "URGC" "%~dp0.venv\Scripts\pythonw.exe" -B -m groundstation.launcher'
+                    self.assertEqual(source.count(start), 1)
+                    source = source.replace(start, "set URGC_")
+                (folder / name).write_text(source, encoding="ascii")
+            env = {key: value for key, value in os.environ.items() if not key.startswith("URGC_")}
+            env.update(URGC_VEHICLE="auv2", URGC_CONTROL_ENABLED="1", URGC_AUV2_MANUAL="execute",
+                       URGC_AUV2_MANUAL_PORT="17883", URGC_GAMEPAD_ENABLED="0", URGC_AUV2_PAD="3",
+                       URGC_AUV2_HOST="127.0.0.1", URGC_AUV2_ORIGIN="sim", URGC_DEVICE_LINK_ENABLED="0")
+            for command, vehicle, control, manual in (
+                    ("URGC.cmd", "glider", "0", None), ("URGC-Control.cmd", "glider", "1", None),
+                    ("URGC-AUV2.cmd", "auv2", "0", "pad"),
+                    ("URGC-AUV2.cmd sim", "auv2", "0", "sim"),
+                    ("URGC-AUV2.cmd off", "auv2", "0", "off")):
+                with self.subTest(command=command):
+                    run = subprocess.run([os.environ["COMSPEC"], "/d", "/v:off", "/c",
+                                          *(".\\" + command).split()],
+                                         cwd=folder, env=env, capture_output=True, text=True, timeout=5)
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    values = dict(line.split("=", 1) for line in run.stdout.splitlines()
+                                  if line.startswith("URGC_") and "=" in line)
+                    self.assertEqual(values["URGC_VEHICLE"], vehicle)
+                    self.assertEqual(values["URGC_CONTROL_ENABLED"], control)
+                    if manual:
+                        for key, value in {"MANUAL": manual, "MANUAL_PORT": "17882", "PORT": "8810",
+                                           "HOST": "192.168.58.2", "ORIGIN": "live",
+                                           "ID": "auv2-lab", "PAD": "0"}.items():
+                            self.assertEqual(values["URGC_AUV2_" + key], value)
+                        self.assertEqual(values["URGC_DEVICE_LINK_ENABLED"], "1")
+                        self.assertEqual(values["URGC_GAMEPAD_ENABLED"], "1")
+            run = subprocess.run([os.environ["COMSPEC"], "/d", "/c", r".\URGC-AUV2.cmd", "execute"],
+                                 cwd=folder, env=env, capture_output=True, text=True, timeout=5)
+            self.assertEqual(run.returncode, 2)
+            self.assertNotIn("URGC_VEHICLE=", run.stdout)
+
+
 class InstallationTests(unittest.TestCase):
     def test_missing_dist_reports_build_instruction(self):
         with tempfile.TemporaryDirectory(prefix="urgc-launcher-") as directory:
@@ -120,6 +204,15 @@ class InstallationTests(unittest.TestCase):
         self.assertIsNone(kwargs["log_config"])
         self.assertEqual(kwargs["lifespan"], "on")
         server.assert_called_once()
+
+    def test_auv2_windows_websocket_shutdown_backend_is_scoped_to_auv2(self):
+        for vehicle, protocol in (("glider", "auto"), ("auv2", "websockets")):
+            with self.subTest(vehicle=vehicle), patch.dict(os.environ, {
+                    "URGC_VEHICLE": vehicle, "URGC_AUV2_HOST": "127.0.0.1",
+                    "URGC_AUV2_ID": "auv2-lab", "URGC_CONTROL_ENABLED": "0"}):
+                server = make_server(12345)
+                self.assertEqual(server.config.ws, protocol)
+                self.assertEqual(server.config.host, "127.0.0.1")
 
 
 class CoreControllerTests(unittest.TestCase):
@@ -313,10 +406,18 @@ class RealCoreIntegrationTests(unittest.TestCase):
             self.assertEqual(health["service"], SERVICE_NAME)
             self.assertFalse(health["device_link_enabled"])
             blocked_factory = Mock(side_effect=AssertionError("重复实例不得创建核心"))
-            second = CoreController(port=owner.port, server_factory=blocked_factory)
-            second.start()
-            self.assertTrue(second.wait(2))
-            self.assertEqual(second.snapshot().phase, "existing")
+            # 禁用设备的离线核心不能被在线启动器复用，拒绝时不影响原核心。
+            with patch.dict(os.environ, {"URGC_DEVICE_LINK_ENABLED": "1"}):
+                mismatch = CoreController(port=owner.port, server_factory=blocked_factory)
+                mismatch.start()
+                self.assertTrue(mismatch.wait(2))
+                self.assertEqual(mismatch.snapshot().phase, "error")
+                self.assertIn("退出核心", mismatch.snapshot().message)
+            with patch.dict(os.environ, {"URGC_DEVICE_LINK_ENABLED": "0", "URGC_GAMEPAD_ENABLED": "0"}):
+                second = CoreController(port=owner.port, server_factory=blocked_factory)
+                second.start()
+                self.assertTrue(second.wait(2))
+                self.assertEqual(second.snapshot().phase, "existing")
             second.request_stop()
             self.assertEqual(probe_health(owner.port), "urgc")
             blocked_factory.assert_not_called()
