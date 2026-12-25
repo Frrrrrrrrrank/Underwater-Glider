@@ -70,8 +70,9 @@ export interface AuvEchoFrame {
   sent_sequence: string
   sequence: string
   source: 'pad' | 'sim'
-  action: 'idle' | 'hold' | 'lost' | 'stop'
+  action: 'idle' | 'hold' | 'lost' | 'stop' | 'steer' | 'both' | 'shoulder' | 'disarm'
   axes: readonly number[]       // LX、LY、RX、RY，死区处理前
+  triggers?: readonly number[]  // LT、RT 各自保留，不能用差值判断回中
   thrusters: readonly number[]  // T1–T8 的艇端混控回显，未换算物理量
   state: 'neutral' | 'ready' | 'active' | 'lost' | 'stopped' | 'timeout' | 'invalid' | 'closed'
   age_ms: number
@@ -80,12 +81,27 @@ export interface AuvEchoFrame {
   output_reason?: string
   published_sequence?: string
   published_kind?: 'none' | 'zero' | 'drive'
+  lock_state?: 'armed' | 'disarmed' | 'unknown'
+  held_ms?: number
+}
+
+export interface AuvPower {
+  phase: 'preview' | 'connecting' | 'connected' | 'stopping'
+  attempt: number
+  can_start: boolean
+  reason: string | null
+  last_reason: string | null
+  outcome: 'locked' | 'not_connected' | 'unconfirmed' | null
+  lock_state: 'armed' | 'disarmed' | 'unknown'
+  held_ms: number
 }
 
 export type AuvManualMode = 'off' | 'sim' | 'pad' | 'dry' | 'execute'
 
 export interface AuvManualState {
   mode?: AuvManualMode | null
+  attempt?: number
+  can_connect?: boolean
   pad_index?: number | null
   running?: boolean
   restart_required?: boolean
@@ -102,6 +118,7 @@ export interface GroundStationSnapshot {
   vehicle?: VehicleIdentity | null
   auv_echo?: AuvEchoFrame | null
   auv_manual?: AuvManualState | null
+  auv_power?: AuvPower | null
   generated_at: string
   backend: BackendInfo
   device_link: DeviceLinkState
@@ -132,6 +149,10 @@ export interface GamepadConfig {
 export interface GamepadInputSample {
   left_x: number
   forward: number
+  right_x?: number
+  right_y?: number
+  left_bumper?: boolean
+  right_bumper?: boolean
   left_trigger: number
   right_trigger: number
   button_x: boolean

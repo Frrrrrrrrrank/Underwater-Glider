@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, Response, WebSocket, WebSocketDisconnect, HTTPException, Query
+from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect, HTTPException, Query
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -195,6 +195,83 @@ def create_app(
         allow_headers=["*"],
     )
 
+    power_button = bool(auv and auv.power_button and link_manager is not None)
+    preview_reconnect = bool(auv and not power_button and auv.manual in ("pad", "sim")
+                             and link_manager is not None)
+
+    if power_button:
+        @app.websocket("/api/v1/auv2/power")
+        async def power_session(ws: WebSocket):
+            # 浏览器只能确认这一次连接和退出。逐桨量、肩键、X 均从后台 XInput 采样，
+            # 不允许网页传轴值、发解锁请求、修改目标主机，或自动恢复驾驶。
+            local = {"127.0.0.1", "::1", "localhost"}
+            scheme = "https" if ws.url.scheme == "wss" else "http"
+            if (ws.client is None or ws.client.host not in local or ws.url.hostname not in local
+                    or ws.headers.get("origin") != f"{scheme}://{ws.url.netloc}"):
+                await ws.close(code=1008)
+                return
+            await ws.accept()
+            owner = None
+            try:
+                text = await asyncio.wait_for(ws.receive_text(), timeout=2.)
+                body = json.loads(text) if len(text) <= 240 else None
+                if not isinstance(body, dict) or set(body) != {"session_id", "attempt"}:
+                    raise ValueError("只能确认当前艇况和回显编号")
+                session, attempt = body["session_id"], body["attempt"]
+                if not isinstance(session, str) or not session or type(attempt) is not int or attempt < 1:
+                    raise ValueError("艇况或回显编号无效")
+                # 只启动线程，不在事件循环里做 TLS、磁盘或网络等待。
+                owner = link_manager.connect_power(session, attempt)
+                await ws.send_json({"accepted": True})
+                while owner.shutdown_pending:
+                    # 关闭页面或丢失网页连接也退出。此心跳只维持页面，不替代艇端 150 ms 检查。
+                    event = await asyncio.wait_for(ws.receive_text(), timeout=2.)
+                    if event != "keep":
+                        break
+            except (WebSocketDisconnect, asyncio.TimeoutError, KeyError, RuntimeError):
+                return
+            except (ValueError, RecursionError) as exc:
+                reason = str(exc) if type(exc) is ValueError else "动力连接请求格式错误"
+                await ws.send_json({"error": reason})
+            finally:
+                if owner is not None:
+                    link_manager.exit_power(owner)
+                try:
+                    await ws.close()
+                except (WebSocketDisconnect, RuntimeError):
+                    pass
+
+        @app.post("/api/v1/auv2/power/exit", status_code=202)
+        async def power_exit(request: Request):
+            # 任一本机同源工作台都可以停止，哪怕此时收不到新的遥测。
+            local = {"127.0.0.1", "::1", "localhost"}
+            if (request.client is None or request.client.host not in local
+                    or request.url.hostname not in local
+                    or request.headers.get("origin") != f"{request.url.scheme}://{request.url.netloc}"):
+                raise HTTPException(403, "仅允许从本机 URGC 页面退出")
+            link_manager.exit_power()
+            return {"requested": True}
+
+    if preview_reconnect:
+        @app.post("/api/v1/auv2/gamepad/connect", status_code=202)
+        async def reconnect_pad(request: Request, body: dict) -> dict:
+            # 只允许本机同源页面发起。Vite 开发模式也通过已有 /api 代理，不放宽 CORS。
+            loopback = {"127.0.0.1", "::1", "localhost"}
+            if (request.client is None or request.client.host not in loopback
+                    or request.url.hostname not in loopback
+                    or request.headers.get("origin") != f"{request.url.scheme}://{request.url.netloc}"):
+                raise HTTPException(403, "仅允许从本机 URGC 页面连接")
+            session, attempt = body.get("session_id"), body.get("attempt")
+            if (set(body) != {"session_id", "attempt"} or not isinstance(session, str)
+                    or not session or type(attempt) is not int or attempt < 1):
+                raise HTTPException(422, "需要当前艇况会话和回显连接编号")
+            try:
+                number = await asyncio.to_thread(link_manager.reconnect_pad, session, attempt)
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            # 已受理不等于已连接，是否收到了回显仍以同一轮快照为准。
+            return {"attempt": number}
+
     @app.get("/api/v1/health")
     async def health() -> dict:
         generation, snapshot = station_store.read()
@@ -211,7 +288,9 @@ def create_app(
             "device_link_enabled": link_manager is not None,
             "launch_profile": launch_profile,
             "gamepad_enabled": bool(getattr(input_preview, "enabled", False)),
-            "manual_restart_required": snapshot.get("auv_manual", {}).get("restart_required", False),
+            "power_active": snapshot.get("auv_power", {}).get("phase", "preview") != "preview",
+            "manual_restart_required": (not preview_reconnect and not power_button
+                                        and snapshot.get("auv_manual", {}).get("restart_required", False)),
         }
 
     @app.get("/api/v1/state")
@@ -252,7 +331,7 @@ def create_app(
     @app.websocket("/api/v1/ws/control")
     async def websocket_control(websocket: WebSocket) -> None:
         if auv:
-            # 该路由只服务 H7。AUV2 后台没有通过浏览器获取动力权限的入口。
+            # 该路由只服务 H7。AUV2 通过独立连接确认，网页不能发送杆量。
             await websocket.close(code=1008)
             return
         # 浏览器必须来自本机工作台；任意网站不能借本机端口发控制消息。

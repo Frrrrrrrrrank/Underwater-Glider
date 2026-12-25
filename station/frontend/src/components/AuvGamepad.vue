@@ -2,10 +2,26 @@
 import { computed } from 'vue'
 import { axisNames, describeInput, formatAxis, type AuvEcho, type AuvManualSummary } from '../domain/vehicle'
 import AuvThrusters from './AuvThrusters.vue'
+import AuvConnectButton from './AuvConnectButton.vue'
+import type { PadConnection } from '../composables/useStationState'
+import type { GamepadPreview } from '../types'
 
-const props = defineProps<{ echo: AuvEcho; manual?: AuvManualSummary | null }>()
+const props = defineProps<{ echo: AuvEcho; manual?: AuvManualSummary | null; padConnection: PadConnection | null; gamepad?: GamepadPreview | null }>()
 const emit = defineEmits<{ diagnose: [] }>()
 const frame = computed(() => props.echo.frame)
+// 本机输入独立于网线。只有指定槽位的新鲜样本才移动图标，八桨和已发表格仍由艇端回执驱动。
+const sample = computed(() => {
+  if (!props.padConnection?.power || props.gamepad?.status !== 'running') return null
+  const slot = props.gamepad.slots.find(s => s.index === props.padConnection?.slot)
+  return slot?.fresh && slot.connected ? slot.sample : null
+})
+const axes = computed(() => {
+  if (!props.padConnection?.power) return frame.value?.axes
+  const s = sample.value
+  if (!s || s.right_x === undefined || s.right_y === undefined) return null
+  return [s.left_x, s.forward, s.right_x, s.right_y].map(n => Math.round(n * 1000))
+})
+const trigger = (n?: number) => n === undefined ? '—' : Math.round(n * 100) + '%'
 const intent = computed(() => describeInput(props.echo))
 const source = computed(() => frame.value
   ? (frame.value.source === 'sim' ? '模拟输入' : '手柄输入')
@@ -21,9 +37,9 @@ const buttons = [
   { key: 'A', x: 260, y: 94, color: '#96e156' }, { key: 'B', x: 285, y: 70, color: '#ff655e' },
 ]
 
-// 轴值来自同一已发帧。屏幕的 y 轴朝下，所以前推只在画摇杆时反转符号。
+// 屏幕的 y 轴朝下，所以前推只在画摇杆时反转符号。
 const sticks = computed(() => [[75, 70], [216, 126]].map(([x, y], i) => {
-  const a = frame.value?.axes
+  const a = axes.value
   const dx = a?.[2 * i] ?? 0
   const dy = a?.[2 * i + 1] ?? 0
   const direction = [dy ? (dy > 0 ? '前推 ' : '后拉 ') + formatAxis(Math.abs(dy)).slice(1) : '',
@@ -37,7 +53,10 @@ const sticks = computed(() => [[75, 70], [216, 126]].map(([x, y], i) => {
   <section class="gamepad-view auv-gamepad" data-testid="auv-gamepad" :data-status="echo.status">
     <div class="gamepad-toolbar">
       <strong>输入来源　{{ source }}</strong>
-      <button class="details-link" @click="emit('diagnose')">查看遥测 ↗</button>
+      <div class="gamepad-actions">
+        <AuvConnectButton v-if="padConnection" :action="padConnection" />
+        <button class="details-link" @click="emit('diagnose')">查看遥测 ↗</button>
+      </div>
     </div>
     <div class="gamepad-state-strip">
       <strong role="status" :class="{ 'tone-warn': manual ? manual.statusWarn : (echo.status === 'unknown' || echo.status === 'lost') }">{{ manual?.statusLabel ?? echo.label }}</strong>
@@ -47,10 +66,10 @@ const sticks = computed(() => [[75, 70], [216, 126]].map(([x, y], i) => {
     </div>
     <div class="gamepad-grid">
       <section class="panel input">
-        <header class="panel-heading"><h2>本帧输入</h2><span class="panel-meta">Xbox 手柄（{{ source }}）</span></header>
+        <header class="panel-heading"><h2>{{ padConnection?.power ? '本机输入' : '本帧输入' }}</h2><span class="panel-meta">{{ padConnection?.power ? (sample ? 'XInput 槽位 ' + padConnection.slot : '等待本机手柄') : source }}</span></header>
         <div class="controller">
-          <svg viewBox="0 0 567 252" role="img" aria-label="双摇杆已发位置，左杆控制进退和偏航，右杆控制俯仰和横滚">
-            <g transform="translate(116 16)" :opacity="frame ? 1 : .5" stroke-linejoin="round">
+          <svg viewBox="0 0 567 252" role="img" aria-label="左杆控制进退和偏航，右杆控制俯仰和横滚">
+            <g transform="translate(116 16)" :opacity="axes ? 1 : .5" stroke-linejoin="round">
               <path d="M35 40Q45 6 86 2Q99 1 107 14H228Q236 1 249 2Q290 6 300 40Z" fill="#282730" stroke="#777681"/>
               <path d="M54 18Q76 7 127 10H208Q259 7 281 18C296 25 303 39 311 62C322 93 334 147 333 185Q333 213 315 217C296 221 284 203 258 164Q249 149 239 149H96Q86 149 77 164C51 203 39 221 20 217Q2 213 2 185C1 147 13 93 24 62C32 39 39 25 54 18Z" fill="#303037" stroke="#8d8b98" stroke-width="1.2"/>
               <path d="M25 63Q41 15 104 14H231Q294 15 310 63Q285 111 243 144L238 148H97L92 144Q50 111 25 63Z" fill="#38383f"/>
@@ -78,7 +97,7 @@ const sticks = computed(() => [[75, 70], [216, 126]].map(([x, y], i) => {
               <g v-for="(s, i) in sticks" :key="i" :transform="'translate(' + s.x + ' ' + s.y + ')'">
                 <circle r="31.5" fill="#18181c" :stroke="s.active ? '#d8adff' : '#52525d'" :stroke-width="s.active ? 1.8 : 1"/>
                 <circle r="28" fill="#0b0b0f" stroke="#030304"/>
-                <g v-if="frame" :transform="s.offset" :data-stick="i">
+                <g v-if="axes" :transform="s.offset" :data-stick="i">
                   <circle r="22.5" fill="#25252b" :stroke="s.active ? '#d6b5ff' : '#65646d'" stroke-width="1.2"/>
                   <circle r="19.5" fill="#15151b" stroke="#414147" stroke-width="2"/>
                   <circle r="16" :fill="s.active ? '#3e3051' : '#28282d'" stroke="#101015"/>
@@ -94,9 +113,17 @@ const sticks = computed(() => [[75, 70], [216, 126]].map(([x, y], i) => {
             </g>
           </svg>
         </div>
+        <div v-if="padConnection?.power" class="local-input mono">
+          <span :class="{ pressed: sample?.left_trigger }">LT 下潜 {{ trigger(sample?.left_trigger) }}</span>
+          <b :class="{ pressed: sample?.left_bumper }">LB</b>
+          <b :class="{ pressed: sample?.button_x }">X</b>
+          <b :class="{ pressed: sample?.right_bumper }">RB</b>
+          <span :class="{ pressed: sample?.right_trigger }">RT 上升 {{ trigger(sample?.right_trigger) }}</span>
+        </div>
         <header class="panel-heading sent">
           <h2>地面站已发 <span class="mono" data-testid="sent-sequence">{{ frame ? '#' + frame.sent_sequence : '—' }}</span></h2>
-          <span class="panel-meta">满杆 ±100%</span>
+          <span v-if="frame?.triggers" class="panel-meta">LT {{ formatAxis(frame.triggers[0]) }}　RT {{ formatAxis(frame.triggers[1]) }}</span>
+          <span v-else class="panel-meta">满杆 ±100%</span>
         </header>
         <table class="data-table">
           <thead><tr><th>输入通道</th><th>操纵</th><th>正向</th><th class="numeric">已发杆量（死区前）</th></tr></thead>
@@ -135,11 +162,14 @@ const sticks = computed(() => [[75, 70], [216, 126]].map(([x, y], i) => {
       </section>
       <details class="panel reference">
         <summary>映射参数</summary>
-        <p>四轴均以满行程的百分比显示。艇端按每轴 10% 死区重新换算，水平桨与垂直桨分别限幅。亮层只表示同一序号的非零回显，不能据此判断实际转速或推力。</p>
+        <p>双摇杆各轴死区 10%。RT 上升，LT 下潜，升沉按行程差线性混控。水平桨与垂直桨分别限幅。亮层只表示本帧混控请求，实际转速与推力需另测。</p>
       </details>
       <details class="panel reference">
         <summary>按键映射</summary>
-        <p>使能　未绑定　　　停止　未绑定</p>
+        <p v-if="padConnection?.power">插入手柄自动回显。确认连接动力后松开扳机、双杆回中，同时按住 LB 和 RB 满 2 秒。确认解锁后松开双肩并回中，即可操纵。按 X 上锁并保留连接，点「退出动力」上锁并断开。</p>
+        <p v-else-if="manual?.manual?.mode === 'pad'">旧版回显入口需按住 LB 推杆。按 X 停止，松开 X 和 LB、回中后可恢复回显。</p>
+        <p v-else-if="manual?.manual?.mode === 'sim'">模拟输入自动演示回中、使能、推杆和输入丢失。连接中断后可点击「连接模拟输入」。</p>
+        <p v-else>当前模式不提供网页重连。</p>
       </details>
     </div>
   </section>
@@ -149,6 +179,8 @@ const sticks = computed(() => [[75, 70], [216, 126]].map(([x, y], i) => {
 .auv-gamepad { font-variant-numeric:tabular-nums; }
 .gamepad-toolbar strong,.panel-heading h2 { font-size:14px; }
 .gamepad-toolbar { min-height:42px; }
+.gamepad-actions { display:grid; justify-items:end; gap:5px; }
+.gamepad-actions .details-link { margin:0; }
 .gamepad-state-strip,.panel-meta { font-size:12px; }
 .gamepad-state-strip strong { color:var(--text); }
 .gamepad-state-detail,.panel-heading .mono { color:var(--violet); }
@@ -156,6 +188,9 @@ const sticks = computed(() => [[75, 70], [216, 126]].map(([x, y], i) => {
 .panel-heading .mono { margin-left:16px; }
 .controller { display:grid; place-items:center; min-height:0; flex:1; }
 .controller svg { width:100%; height:100%; min-height:0; }
+.local-input { display:flex; justify-content:space-between; align-items:center; color:var(--muted); font-size:12px; padding:5px 12px; gap:4px; }
+.local-input b { border:1px solid var(--selected-edge); border-radius:6px; padding:2px 6px; }
+.local-input .pressed { color:var(--violet); border-color:currentColor; }
 .sent,.analysis { border-top:1px solid var(--line); }
 .data-table td { font-size:14px; }
 .data-table :is(td,th) { padding-block:clamp(7px,1.1vh,15px); }

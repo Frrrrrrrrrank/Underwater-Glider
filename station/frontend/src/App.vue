@@ -46,7 +46,7 @@ function toggleTheme() {
 
 const { snapshot, coreConnection, coreLive, deviceStatus, lastEventAt, errorMessage, telemetry: samples,
   events, now, gamepad, gamepadIssue, vehicle, auvEcho, auvReceipt,
-  auvAttitude: attitude, auvDepth, auvPressure, auvManual } = useStationState()
+  auvAttitude: attitude, auvDepth, auvPressure, auvManual, padConnection, powerWarning } = useStationState()
 const auv = computed(() => vehicle.value?.model === 'AUV2')
 const auvSensors = computed(() => {
   if (!auv.value) return []
@@ -121,6 +121,7 @@ const lastModel = ref<'Glider' | 'AUV2' | null>(null)
 watch(vehicle, value => { if (value) lastModel.value = value.model })
 const disconnected = computed(() => deviceStatus.value !== 'connected')
 const glider = computed(() => {
+  if (padConnection.value?.power) return false
   if (!disconnected.value) return vehicle.value?.model === 'Glider'
   // 新会话还未识别就断开时，本次 AUV2 声明仍可排除旧艇入口。残留在别的会话的声明不参与判断。
   const declared = snapshot.value?.vehicle
@@ -495,10 +496,11 @@ function timeLabel(value: string | null | undefined) {
       <main class="main-workspace" :class="{ 'home-workspace': page === 'home' }">
         <div class="workspace-heading">
           <h2>{{ pages.find(item => item.key === page)?.label }}</h2>
+          <strong v-if="powerWarning" role="alert" class="tone-warn">{{ powerWarning }}</strong>
           <ViewModeSwitch v-if="page === 'home'" :mode="mode" @select="setViewMode" />
           <span v-if="page === 'home' && mode === 'video'" class="time-label">无视频信号</span>
           <span v-if="page !== 'home' && glider" class="time-label">更新 {{ timeLabel(lastEventAt) }}</span>
-          <div v-if="auv && auvEcho.frame" class="auv-summary" aria-label="地面站本帧已发">
+          <div v-if="auv && auvEcho.frame && !powerWarning" class="auv-summary" aria-label="地面站本帧已发">
             <span class="mono">已发 #{{ auvEcho.frame.sent_sequence }}</span>
             <span v-for="i in [1, 0, 3, 2]" :key="i" :class="{ moved: auvEcho.frame.axes[i] }">
               {{ axisNames[i].axis }} <b class="mono">{{ formatAxis(auvEcho.frame.axes[i]) }}</b>
@@ -506,7 +508,7 @@ function timeLabel(value: string | null | undefined) {
           </div>
         </div>
         <HomeView v-show="page === 'home'" :auv-echo="auv ? auvEcho : null" :auv-depth="auv ? auvDepth : null"
-                  :auv-pressure="auv ? auvPressure : null" :auv-manual="auv ? auvManual : null"
+                  :auv-pressure="auv ? auvPressure : null" :auv-manual="auv ? auvManual : null" :pad-connection="padConnection"
                   :auv-sensors="auv ? auvSensors : []" :attitude="attitude" :glider="glider"
                   :last-auv="lastAuv" :telemetry="telemetry" :core-live="coreLive" :device-status="deviceStatus"
                   :gamepad="gamepad" :gamepad-issue="gamepadIssue" :gamepad-slot="controllingSlot ?? selectedGamepadSlot"
@@ -516,7 +518,8 @@ function timeLabel(value: string | null | undefined) {
                   :awaiting-result="awaitingStart"
                   :confirming="!!confirmation" @ask-calibration="askCalibration" @cancel-calibration="sendCalibration('cancel')"
                   @navigate="changeView" @finish-input="remote?.finish()" />
-        <GamepadView v-if="page === 'gamepad' && (glider || auv)" :auv-echo="auv ? auvEcho : null" :auv-manual="auv ? auvManual : null" @diagnose="changeView('diagnostic')"
+        <GamepadView v-if="page === 'gamepad' && (glider || auv || padConnection?.power)" :auv-echo="auv || padConnection?.power ? auvEcho : null" :auv-manual="auv ? auvManual : null" @diagnose="changeView('diagnostic')"
+                     :pad-connection="padConnection"
                      :gamepad="gamepad" :issue="gamepadIssue" :selected-slot="selectedGamepadSlot"
                      :connected-gamepads="connectedGamepads" :controlling-slot="controllingSlot"
                      @select-slot="selectedGamepadSlot = $event" @control="showRemote" />
@@ -549,7 +552,7 @@ function timeLabel(value: string | null | undefined) {
           <section class="panel event-panel"><header class="panel-heading"><h2>连接事件</h2><span class="panel-meta">当前浏览器 · 最近 {{ events.length }} 条</span></header><ol class="panel-scroll event-list"><li v-for="event in events" :key="event.id"><time>{{ event.time }}</time><span :class="'tone-' + event.tone">{{ event.text }}</span></li></ol></section>
         </div>
         <DiagnosticView v-if="!auv && page === 'diagnostic'" v-show="glider" :telemetry="telemetry" :snapshot="snapshot" :core-live="coreLive" />
-        <section v-if="!glider && !auv && page !== 'home' && page !== 'recording'" class="panel">
+        <section v-if="!glider && !auv && page !== 'home' && page !== 'recording' && !(page === 'gamepad' && padConnection?.power)" class="panel">
           <header class="panel-heading"><h2>{{ idleReason }}</h2><span class="panel-meta">连接事件</span></header>
           <dl class="compact-details">
             <div><dt>对端</dt><dd>{{ snapshot?.device_link.peer ?? '—' }}</dd></div>
@@ -602,7 +605,7 @@ function timeLabel(value: string | null | undefined) {
                 </div>
                 <template v-if="auvManual?.manual">
                   <div><dt>后台通道</dt><dd>{{ (auvManual.manual.mode ?? '—') + ' / ' + (auvManual.manual.transport ?? '—') }}</dd></div>
-                  <div v-if="auvManual.manual.restartRequired"><dt>重启需求</dt><dd class="tone-warn">需要重启后台</dd></div>
+                  <div v-if="auvManual.manual.restartRequired"><dt>重新连接</dt><dd class="tone-warn">{{ padConnection?.power ? '等待自动回显' : padConnection ? '前往手柄输入页连接' : '需要重启后台' }}</dd></div>
                   <div v-if="auvManual.manual.endReason || auvManual.manual.error">
                     <dt>结束 / 提示</dt><dd class="tone-warn">{{ auvManual.manual.endReason ?? auvManual.manual.error }}</dd>
                   </div>

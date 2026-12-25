@@ -2,6 +2,8 @@
 import { computed, ref, watch } from 'vue'
 import type { DeviceLinkStatus, GamepadPreview, TelemetrySample } from '../types'
 import AuvThrusters from './AuvThrusters.vue'
+import AuvConnectButton from './AuvConnectButton.vue'
+import type { PadConnection } from '../composables/useStationState'
 import {
   describeInput,
   formatAuvNumber,
@@ -27,6 +29,7 @@ const props = defineProps<{
   auvDepth?: AuvDepth | null
   auvPressure?: AuvPressure | null
   auvManual?: AuvManualSummary | null
+  padConnection: PadConnection | null
   auvSensors?: readonly { name: string; value: string; tone: 'ok' | 'warn' | 'muted' }[]
   lastAuv: { label: string; sequence: string; confirmed: boolean } | null
   attitude: AuvAttitude
@@ -203,11 +206,12 @@ const metrics = [
                 <span :class="{ 'tone-warn': auvManual?.canActuate }">{{ auvManual?.modeDetail ?? '仅回显（无推进器输出）' }}</span>
               </div>
               <div class="auv-caption" :class="{ 'tone-warn': auvManual ? auvManual.statusWarn : (auvEcho.status === 'unknown' || auvEcho.status === 'lost') }">
-                <template v-if="auvEcho.frame">
+                <div v-if="auvEcho.frame" class="auv-sequence">
                   <span class="mono">艇端 #{{ auvEcho.frame.sequence }}</span>
                   <span>{{ auvEcho.frame.age_ms }} ms 前（混控相对量）</span>
-                </template>
+                </div>
                 <span v-else>{{ auvManual?.statusLabel ?? auvEcho.label }}</span>
+                <AuvConnectButton v-if="padConnection" :action="padConnection" />
               </div>
               <AuvThrusters compact :values="auvEcho.frame?.thrusters ?? null" />
               <div v-if="intent" class="auv-intent">
@@ -409,7 +413,8 @@ const metrics = [
 .auv-mapping { display:flex; flex-direction:column; min-height:100%; }
 .auv-heading, .auv-caption, .auv-intent div { display:flex; align-items:baseline; justify-content:space-between; gap:6px; flex-wrap:wrap; }
 .auv-heading span { color:var(--violet); font-size:12px; }
-.auv-caption { color:var(--label); font-size:12px; border-bottom:1px solid var(--line); padding-bottom:10px; margin-bottom:10px; }
+.auv-caption { align-items:center; color:var(--label); font-size:12px; border-bottom:1px solid var(--line); padding-bottom:10px; margin-bottom:10px; }
+.auv-sequence { display:flex; flex:1; flex-wrap:wrap; gap:3px 10px; align-items:baseline; }
 .auv-caption .mono { font-size:14px; overflow-wrap:anywhere; }
 .auv-intent { margin-top:auto; border-top:1px solid var(--line); display:grid; gap:7px; justify-items:start; padding-top:9px; color:var(--muted); font-size:12px; }
 .auv-intent div { width:100%; color:var(--label); }

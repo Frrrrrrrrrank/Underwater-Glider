@@ -17,6 +17,8 @@ function validConfig(value: unknown): value is GamepadConfig {
 function validSample(value: unknown): value is GamepadInputSample {
   if (!record(value)) return false
   return ['left_x', 'forward'].every(key => bounded(value[key], -1, 1))
+    && ['right_x', 'right_y'].every(key => !(key in value) || bounded(value[key], -1, 1))
+    && ['left_bumper', 'right_bumper'].every(key => !(key in value) || typeof value[key] === 'boolean')
     && ['left_trigger', 'right_trigger'].every(key => bounded(value[key], 0, 1))
     && ['button_x', 'button_y', 'button_a', 'button_b', 'dpad_left', 'dpad_right'].every(key => typeof value[key] === 'boolean')
     && ['exit_seq', 'loss_seq', 'rudder_center_seq'].every(key => integer(value[key], 0))

@@ -24,7 +24,7 @@ except ImportError:
 _SAMPLE_FIELDS = (
     "left_x", "forward", "left_trigger", "right_trigger", "button_x", "button_y",
     "button_a", "button_b", "dpad_left", "dpad_right", "exit_seq", "loss_seq",
-    "rudder_center_seq",
+    "rudder_center_seq", "right_x", "right_y", "left_bumper", "right_bumper",
 )
 
 

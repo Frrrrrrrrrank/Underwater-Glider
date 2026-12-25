@@ -106,6 +106,9 @@ class GamepadSnapshot:
     right_x: float = 0.0
     right_y: float = 0.0
     left_bumper: bool = False
+    right_bumper: bool = False
+    # 双肩长按期间即使短暂松手/动杆后又恢复，也要让下一次网络取样看到中断。
+    arm_break_seq: int = 0
     release_seq: int = 0  # 两次艇端询问之间松开又按住 LB 也必须重新回中。
 
 
@@ -168,8 +171,9 @@ def _validate_connected_sample(sample, index):
     _bounded_number(sample.forward, "forward", -1, 1)
     _bounded_number(sample.right_x, "right_x", -1, 1)
     _bounded_number(sample.right_y, "right_y", -1, 1)
-    if type(sample.left_bumper) is not bool:
-        raise ValueError("left_bumper 必须是布尔值")
+    for name in ("left_bumper", "right_bumper"):
+        if type(getattr(sample, name)) is not bool:
+            raise ValueError(name + " 必须是布尔值")
     _bounded_number(sample.left_trigger, "left_trigger", 0, 1)
     _bounded_number(sample.right_trigger, "right_trigger", 0, 1)
     for name in ("button_x", "button_y", "button_a", "dpad_left", "dpad_right", "button_b"):
@@ -288,6 +292,7 @@ class XInputBackend:
             right_x=self._normalize_axis(gamepad.sThumbRX),
             right_y=self._normalize_axis(gamepad.sThumbRY),
             left_bumper=bool(gamepad.wButtons & 0x0100),
+            right_bumper=bool(gamepad.wButtons & 0x0200),
             button_x=bool(gamepad.wButtons & 0x4000),
             button_y=bool(gamepad.wButtons & 0x8000),
             button_a=bool(gamepad.wButtons & 0x1000),
@@ -368,15 +373,23 @@ class GamepadService:
                             index=index, sample_time=previous.sample_time,
                             exit_seq=previous.exit_seq, loss_seq=loss_seq, error=error,
                             release_seq=previous.release_seq,
+                            arm_break_seq=previous.arm_break_seq,
                             rudder_center_seq=previous.rudder_center_seq,
                         )
                     else:
                         rising_x = sample.button_x and (not previous.connected or not previous.button_x)
                         rising_b = sample.button_b and (not previous.connected or not previous.button_b)
+                        # 两个扳机必须分别释放。回中阈值与艇端摇杆的 100/1000 一致。
+                        interrupted = previous.left_bumper and previous.right_bumper and (
+                            not sample.left_bumper or not sample.right_bumper
+                            or sample.left_trigger > 0 or sample.right_trigger > 0
+                            or max(abs(sample.left_x), abs(sample.forward), abs(sample.right_x),
+                                   abs(sample.right_y)) > .1)
                         updated = replace(
                             sample, sample_time=sample_time,
                             exit_seq=previous.exit_seq + int(rising_x),
                             loss_seq=previous.loss_seq, error="",
+                            arm_break_seq=previous.arm_break_seq + int(interrupted),
                             release_seq=previous.release_seq + int(
                                 previous.left_bumper and not sample.left_bumper),
                             rudder_center_seq=previous.rudder_center_seq + int(rising_b),

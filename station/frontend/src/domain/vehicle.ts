@@ -1,6 +1,7 @@
 import type {
   AuvEchoFrame,
   AuvManualMode,
+  AuvPower,
   GamepadPreview,
   GroundStationSnapshot,
   TelemetrySample,
@@ -95,15 +96,23 @@ export function readAuvEcho(identity: VehicleIdentity | null, frame: AuvEchoFram
       || typeof frame.stop_confirmed !== 'boolean') return missing('回显格式错误')
 
   const age = frame.age_ms + elapsed
+  const six = ['steer', 'both', 'shoulder', 'disarm'].includes(frame.action)
+  if ((six || frame.triggers !== undefined) && (!vector(frame.triggers, 2)
+      || frame.triggers.some(n => n < 0))) return missing('扳机数据无效')
+  const centered = frame.axes.every(n => Math.abs(n) <= 100) && !frame.triggers?.some(Boolean)
+  if (six && frame.source !== 'pad') return missing('手柄来源不符')
   const zero = frame.thrusters.every(n => n === 0)
   // 同一操纵连接内，已核验的停止回执是历史事件，不属于需要连续刷新的推力指令。
-  if (frame.action === 'stop' && frame.state === 'stopped' && frame.stop_confirmed && zero && frame.axes.every(n => n === 0))
+  if (frame.action === 'stop' && frame.state === 'stopped' && frame.stop_confirmed && zero && frame.axes.every(n => n === 0) && !frame.triggers?.some(Boolean))
     return { status: 'stopped', label: '已收到停止确认', frame: null }
   if (age >= ECHO_TIMEOUT_MS) return missing('回显中断，停止待确认')
   if (frame.action === 'stop') return missing('停止待确认')
   if (frame.stop_confirmed || (frame.state !== 'active' && !zero)) return missing('回显状态冲突')
   let label: string
-  if (frame.state === 'active' && frame.action === 'hold') label = '使能已按住'
+  if (frame.state === 'active' && frame.action === 'steer' && !centered) label = '已收到混控回显'
+  else if (frame.state === 'ready' && frame.action === 'steer' && centered) label = '输入已回中'
+  else if (frame.state === 'neutral' && six) label = '本帧输出受限'
+  else if (frame.state === 'active' && frame.action === 'hold') label = '使能已按住'
   else if (frame.state === 'ready' && frame.action === 'idle' && frame.axes.every(v => Math.abs(v) <= 100)) label = '已回中，等待使能'
   else if (frame.state === 'neutral' && (frame.action === 'hold' || frame.action === 'idle')) label = '请松开使能并回中'
   else if (frame.state === 'lost' && frame.action === 'lost')
@@ -204,6 +213,8 @@ export function describeAuvTopic(identity: VehicleIdentity | null, sample: Telem
 
 export interface ParsedAuvManual {
   valid: boolean
+  attempt: number | null
+  canConnect: boolean
   mode: AuvManualMode | null
   padIndex: number | null
   running: boolean
@@ -219,7 +230,7 @@ export function parseAuvManual(raw: unknown): ParsedAuvManual | null {
   if (raw === undefined || raw === null) return null
   if (!isRecord(raw)) {
     return {
-      valid: false, mode: null, padIndex: null, running: false, restartRequired: false,
+      valid: false, mode: null, attempt: null, canConnect: false, padIndex: null, running: false, restartRequired: false,
       stopConfirmed: false, endReason: null, error: null, transport: null, stopRequested: false,
     }
   }
@@ -263,7 +274,11 @@ export function parseAuvManual(raw: unknown): ParsedAuvManual | null {
     if (typeof raw.stop_requested === 'boolean') stopRequested = raw.stop_requested
     else valid = false
   }
-  return { valid, mode, padIndex, running, restartRequired, stopConfirmed, endReason, error, transport, stopRequested }
+  // 老版本没有 attempt。即使旧会话已结束，也不能向不支持该操作的核心发送请求。
+  const attempt = typeof raw.attempt === 'number' && Number.isSafeInteger(raw.attempt) && raw.attempt > 0
+    && (mode === 'pad' || mode === 'sim') && transport === 'preview' ? raw.attempt : null
+  const canConnect = valid && attempt !== null && restartRequired && !running && raw.can_connect === true
+  return { valid, mode, padIndex, attempt, canConnect, running, restartRequired, stopConfirmed, endReason, error, transport, stopRequested }
 }
 
 const manualReasonLabels: Record<string, string> = {
@@ -360,6 +375,14 @@ export function describeAuvManual(
 
   const isOff = !!(manual?.valid && (manual.mode === 'off' || (manual.mode === null && manual.transport === 'off')))
   const isSim = !!(manual?.valid && manual.mode === 'sim')
+  const reconnectable = manual?.valid && manual.attempt != null && !canActuate
+  // 收到停止确认只能说明本次停止请求得到了应答。艇况超时触发的停止仍要提示查线。
+  const staleStop = manual?.valid && manual.endReason === 'telemetry_stale'
+  const reconnectHint = isSim ? '点击「连接模拟输入」重新开始回显' : '松开 X 和 LB，摇杆回中后点击「恢复回显」'
+  const reasonText = manual?.valid ? formatManualReason(manual.endReason ?? manual.error) : null
+  const reconnectReason = staleStop ? '艇况超过 150 ms 未更新，请检查网线和网关。'
+    : reasonText && manual?.endReason !== 'stopped' && manual?.endReason !== 'operator_stop'
+      ? reasonText + '。' : ''
   const usesPad = !!(manual?.valid && (
     manual.mode === 'pad' || manual.mode === 'dry' || manual.mode === 'execute'
     || (manual.mode === null && (manual.transport === 'dry' || manual.transport === 'live'))
@@ -419,12 +442,12 @@ export function describeAuvManual(
   if (echo.status === 'stopped') {
     return {
       phase: 'echo_stopped', modeLabel, modeDetail, canActuate,
-      topbarLabel: '已收停止确认', topbarWarn: false,
-      statusLabel: echo.label,
-      statusDetail: manual?.endReason === 'telemetry_stale'
+      topbarLabel: staleStop ? '艇况超时 · 已收停止确认' : '已收停止确认', topbarWarn: !!staleStop,
+      statusLabel: staleStop ? '艇况超时，已收到停止确认' : echo.label,
+      statusDetail: reconnectable ? reconnectReason + reconnectHint : staleStop
         ? '艇况超过 150 ms 未更新，回显已停止。请检查网线并重启后台'
         : manual?.valid && manual.restartRequired ? '操纵已结束，如需再次操纵请重启后台' : '新的操纵需要重新建立连接',
-      statusWarn: false, sourceLabel, localPadLabel, manual,
+      statusWarn: !!staleStop, sourceLabel, localPadLabel, manual,
     }
   }
   if (echo.status === 'lost') {
@@ -436,8 +459,9 @@ export function describeAuvManual(
     }
   }
   if (echo.status === 'unknown') {
-    const reasonText = manual?.valid ? formatManualReason(manual.endReason ?? manual.error) : null
-    const detail = manual?.valid && manual.restartRequired
+    const detail = reconnectable && manual.restartRequired
+      ? reconnectReason + '未收到艇端停止确认。' + reconnectHint
+      : manual?.valid && manual.restartRequired
       ? (reasonText ? '原因：' + reasonText + '；需重启后台重新建立操纵' : '操纵已中断，需重启后台重新建立操纵')
       : ''
     return {
@@ -476,7 +500,16 @@ export function describeAuvManual(
     }
   }
   if (manual.restartRequired) {
-    const reasonText = formatManualReason(manual.endReason ?? manual.error)
+    if (reconnectable) {
+      const cancelled = manual.endReason === 'operator_stop'
+      return {
+        phase: 'restart_required', modeLabel, modeDetail, canActuate,
+        topbarLabel: '回显已结束', topbarWarn: !cancelled,
+        statusLabel: cancelled ? '已取消连接' : '回显已中断',
+        statusDetail: reconnectReason + (cancelled || manual.stopConfirmed ? '' : '未收到艇端停止确认。') + reconnectHint,
+        statusWarn: !cancelled, sourceLabel, localPadLabel, manual,
+      }
+    }
     const label = manual.endReason === 'operator_stop'
       ? '已取消操纵，需重启后台'
       : manual.endReason === 'telemetry_disconnected'
@@ -579,7 +612,63 @@ export function describeInput(echo: AuvEcho) {
     const direction = i % 2 ? (value > 0 ? '前推' : '后拉') : (value > 0 ? '右推' : '左推')
     return [{ axis: axisNames[i], value, detail: (i < 2 ? '左杆' : '右杆') + direction + ' ' + formatAxis(Math.abs(value)).slice(1) }]
   })
-  if (!active.length) return { label: frame.axes.every(n => n === 0) ? '双杆回中' : '死区内', detail: '四轴均在死区内', note: '艇端死区 10%' }
-  const label = active.map(({ axis, value }) => value > 0 ? axis.positive : axis.negative).join(' · ')
-  return { label, detail: active.map(a => a.detail).join('，'), note: active.length === 1 ? '艇端死区 10%' : '各通道读数以艇端回显为准' }
+  const [lt, rt] = frame.triggers ?? [0, 0]
+  const labels: string[] = active.map(({ axis, value }) => value > 0 ? axis.positive : axis.negative)
+  const details = active.map(a => a.detail)
+  if (lt || rt) {
+    labels.push(rt > lt ? '上升' : rt < lt ? '下潜' : '升沉抵消')
+    details.push('RT − LT ' + formatAxis(rt - lt))
+  }
+  if (!labels.length) return { label: frame.axes.every(n => n === 0) ? '双杆回中' : '死区内', detail: '四轴均在死区内', note: '艇端死区 10%' }
+  return { label: labels.join(' · '), detail: details.join('，'), note: lt || rt ? '扳机行程按比例混控' : active.length === 1 ? '艇端死区 10%' : '各通道读数以艇端回显为准' }
+}
+
+export function readPower(value: unknown): AuvPower | null {
+  if (!isRecord(value) || !['preview', 'connecting', 'connected', 'stopping'].includes(String(value.phase))
+      || !['armed', 'disarmed', 'unknown'].includes(String(value.lock_state))
+      || !(value.outcome === null || ['locked', 'not_connected', 'unconfirmed'].includes(String(value.outcome)))
+      || typeof value.can_start !== 'boolean' || (value.can_start && value.phase !== 'preview')
+      || typeof value.attempt !== 'number' || !Number.isSafeInteger(value.attempt) || value.attempt < 0
+      || typeof value.held_ms !== 'number' || !Number.isInteger(value.held_ms) || value.held_ms < 0 || value.held_ms > 2000
+      || ![value.reason, value.last_reason].every(v => v === null || typeof v === 'string')) return null
+  return value as unknown as AuvPower
+}
+
+// 只将本艇、本次操纵的新鲜执行回执解释为飞控状态。网页不计时，也不推断解锁成功。
+export function powerHint(p: AuvPower, echo: AuvEcho): string {
+  if (p.phase === 'preview') {
+    if (p.outcome === 'unconfirmed') {
+      const fault: Record<string, string> = {
+        flight_disarmed: '飞控自行上锁，动力会话已结束，请核对当前锁态',
+        disarm_timeout: '上锁超时，请检查飞控',
+        flight_state_lost: '飞控退出控制或进入保护，上锁未确认',
+        flight_epoch_changed: '飞控重新解锁或改变模式，上锁未确认',
+        status_source_invalid: '飞控状态源变化，上锁未确认',
+        command_timeout: '飞控未及时确认命令，请核对锁态',
+        mode_rejected: '飞控拒绝 Offboard，请核对锁态',
+        arm_rejected: '飞控拒绝解锁，请核对锁态',
+      }
+      return fault[p.last_reason || ''] || '上锁未确认，请检查飞控'
+    }
+    if (p.reason) return p.reason
+    if (p.outcome === 'not_connected') return '动力未连接，请检查执行服务和证书'
+    return p.outcome === 'locked' ? '已上锁，动力已断开' : '输入自动回显'
+  }
+  if (p.phase === 'stopping') return '正在上锁并退出'
+  if (p.phase === 'connecting') return '正在连接动力'
+  const f = echo.frame
+  if (!f || f.lock_state !== p.lock_state || f.output_reason !== p.reason) return '等待飞控确认'
+  if (p.reason === 'holding' && f.lock_state === 'disarmed')
+    return '双肩按住 ' + (p.held_ms / 1000).toFixed(1) + ' / 2.0 秒'
+  if (p.reason === 'selecting_mode') return '等待 Offboard 确认'
+  if (p.reason === 'arming') return '等待解锁确认'
+  if (p.reason === 'disarming') return '正在上锁'
+  if (p.reason === 'disarm_rejected') return '飞控拒绝上锁，正在重试'
+  if (p.reason === 'flight_failsafe') return '飞控保护中'
+  if (p.reason === 'prestream') return '零指令准备中'
+  if (p.reason === 'release_and_center') return (p.lock_state === 'armed' ? '已解锁，' : '') + '请松开双肩和扳机并回中'
+  if (p.reason === 'disarmed' && p.lock_state === 'disarmed') return '已上锁，LB + RB 同按 2 秒解锁'
+  if (p.lock_state === 'armed' && (p.reason === 'armed_ready' || (p.reason === 'active' && f.output_enabled)))
+    return p.reason === 'active' ? '已解锁，输出已使能' : '已解锁，可操纵'
+  return p.reason === 'need_disarmed' ? '未接管，按 X 请求上锁' : '等待飞控确认'
 }

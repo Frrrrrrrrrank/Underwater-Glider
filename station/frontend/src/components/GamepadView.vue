@@ -2,12 +2,14 @@
 import { computed } from 'vue'
 import type { GamepadInputSample, GamepadIntent, GamepadPreview } from '../types'
 import AuvGamepad from './AuvGamepad.vue'
+import type { PadConnection } from '../composables/useStationState'
 import type { AuvEcho, AuvManualSummary } from '../domain/vehicle'
 import { gamepadStatusLabel } from '../domain/gamepad'
 
 const props = defineProps<{
   auvEcho: AuvEcho | null
   auvManual?: AuvManualSummary | null
+  padConnection: PadConnection | null
   gamepad: GamepadPreview | null; issue: string | null; selectedSlot: number
   connectedGamepads: number[]; controllingSlot: number | null
 }>()
@@ -52,11 +54,11 @@ const mappings = [
   ['泵 / 校准', '未映射'],
 ]
 function format(value: number | null | undefined, digits = 1) { return typeof value === 'number' ? value.toFixed(digits) : '—' }
-// 页面只展示后台提供的基础映射，不重复混控、不积分舵角、不发控制请求。
+// 滑翔机页只展示基础映射。AUV2 子页的连接按钮只申请新的回显会话。
 </script>
 
 <template>
-  <AuvGamepad v-if="auvEcho" :echo="auvEcho" :manual="auvManual" @diagnose="emit('diagnose')" />
+  <AuvGamepad v-if="auvEcho" :echo="auvEcho" :manual="auvManual" :pad-connection="padConnection" :gamepad="gamepad" @diagnose="emit('diagnose')" />
   <section v-else class="gamepad-view" data-testid="gamepad-view" :data-available="slot?.fresh === true">
     <div class="gamepad-toolbar">
       <div><strong>手柄预览</strong> <button class="details-link" @click="emit('control')">打开遥控 ↗</button></div>

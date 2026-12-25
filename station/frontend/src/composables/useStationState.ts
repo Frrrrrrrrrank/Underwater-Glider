@@ -5,10 +5,13 @@ import {
   ECHO_TIMEOUT_MS,
   describeAuvManual,
   identifyVehicle,
+  parseAuvManual,
   readAuvAttitude,
   readAuvDepth,
   readAuvEcho,
   readAuvPressure,
+  readPower,
+  powerHint,
   validSequence,
   type AuvEcho,
   type AuvReceipt,
@@ -17,6 +20,8 @@ import { ageGamepadPreview, parseGamepadPreview } from '../domain/gamepad'
 
 const HEARTBEAT_TIMEOUT_MS = 3_500
 const REQUEST_TIMEOUT_MS = 3_000
+const POWER_KEEP_INTERVAL_MS = 500
+const POWER_STREAM_TIMEOUT_MS = 1_000
 const LINK_STATUSES = ['stopped', 'waiting', 'connected', 'disconnected', 'error']
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -48,6 +53,15 @@ export function isSnapshot(value: unknown): value is GroundStationSnapshot {
 }
 
 export interface StationLogEvent { id: number; time: string; text: string; tone: string }
+export interface PadConnection {
+  label: string
+  disabled: boolean
+  pending: boolean
+  power?: boolean
+  slot?: number | null
+  error: string | null
+  connect: () => Promise<void>
+}
 
 // 只在 App 创建一次；所有面板接收同一份状态，不各自打开 WebSocket。
 export function useStationState() {
@@ -98,19 +112,25 @@ export function useStationState() {
   })
   // 只保存本操纵连接最后一帧的校验信息；拔线时只留回执序号，不复用实时输入。
   const auvReceipt = shallowRef<AuvReceipt | null>(null)
+  let previousAttempt: number | null = null
   let last: { device: string; control: string; source: string; seq: bigint; origin: number;
     payload: string | null; ending: boolean } | null = null
 
   function acceptEcho(data: GroundStationSnapshot, time: number): AuvEcho {
     const id = identifyVehicle(data, true)
+    const manual = parseAuvManual(data.auv_manual)
+    const attempt = id?.model === 'AUV2' && manual?.valid ? manual.attempt : null
     const f = data.auv_echo
     const result = readAuvEcho(id, f, 0)
     const link = data.device_link
-    if (id?.model === 'Glider' || (link.status === 'connected' && link.session_id && link.session_id !== last?.device)
+    // 手动重连后 TCP 可能仍在等待，尚无 control_session_id。此时旧停止确认也应撤下。
+    if ((attempt !== null && previousAttempt !== null && attempt !== previousAttempt)
+        || id?.model === 'Glider' || (link.status === 'connected' && link.session_id && link.session_id !== last?.device)
         || (id?.control_session_id && id.control_session_id !== last?.control)) {
       last = null
       auvReceipt.value = null
     }
+    if (attempt !== null || id?.model === 'Glider') previousAttempt = attempt
 
     // 停止回执只对这次操纵有效。可重复展示同一回执，但随后出现矛盾信息时，
     // 即使再推旧回执、清空字段或断开连接，也不能重新宣称已停止。
@@ -142,7 +162,8 @@ export function useStationState() {
     }
     const seq = BigInt(f.sequence)
     const timed = result.frame !== null || result.status === 'lost'
-    const payload = timed ? JSON.stringify([f.action, f.axes, f.state, f.thrusters]) : null
+    const payload = timed ? JSON.stringify([f.action, f.axes, f.triggers, f.state, f.thrusters,
+      f.lock_state, f.held_ms, f.output_enabled, f.output_reason, f.published_sequence, f.published_kind]) : null
     let origin = time - f.age_ms
     if (last && last.device === id.session_id && last.control === id.control_session_id) {
       const repeated = seq === last.seq
@@ -186,9 +207,196 @@ export function useStationState() {
   const auvAttitude = computed(() => readAuvAttitude(vehicle.value, telemetry.value.auv_attitude))
   const auvDepth = computed(() => readAuvDepth(vehicle.value, telemetry.value.auv_depth))
   const auvPressure = computed(() => readAuvPressure(vehicle.value, telemetry.value.auv_pressure))
-  const auvManual = computed(() => vehicle.value?.model === 'AUV2'
-    ? describeAuvManual(vehicle.value, auvEcho.value, snapshot.value?.auv_manual, gamepad.value, gamepadIssue.value)
-    : null)
+  const power = computed(() => readPower(snapshot.value?.auv_power))
+  const powerSocket = shallowRef<WebSocket | null>(null)
+  const powerError = ref<string | null>(null)
+  const exiting = ref(false)
+  // 只有本页已确认的这一轮连接能保活。切页、重连或其他页收到快照均不能取得它。
+  let powerOwner: { session: string; attempt: number; lastState: number; lastKeep: number } | null = null
+  const powerWarning = computed(() => {
+    if (power.value?.phase === 'preview' && power.value.outcome === 'unconfirmed')
+      return '上次退出未确认上锁，请核对飞控'
+    if (power.value && power.value.phase !== 'preview' && (!coreLive.value || !vehicle.value))
+      return '动力状态未知，请核对飞控'
+    return null
+  })
+  const auvManual = computed(() => {
+    if (vehicle.value?.model !== 'AUV2') return null
+    const base = describeAuvManual(vehicle.value, auvEcho.value, snapshot.value?.auv_manual, gamepad.value, gamepadIssue.value)
+    const p = power.value
+    if (!p) return base
+    const hint = powerHint(p, auvEcho.value)
+    if (p.phase === 'preview') {
+      if (powerWarning.value) return { ...base, topbarLabel: '上锁未确认', topbarWarn: true,
+        statusLabel: hint, statusDetail: '', statusWarn: true, modeDetail: '回显中 · 上次上锁未确认' }
+      if (base.manual?.restartRequired) return { ...base, statusDetail: '正在恢复普通回显' }
+      return base
+    }
+    return { ...base, canActuate: true, topbarLabel: hint, topbarWarn: true, modeLabel: '动力连接',
+      modeDetail: 'X 上锁 · 网页退出动力并断开', statusLabel: hint, statusDetail: '', statusWarn: true }
+  })
+
+  // 只有点击确认才创建动力连接。遥测重连和手柄回显都不能重新取得动力。
+  function releasePower() {
+    const ws = powerSocket.value
+    if (!ws || exiting.value) return
+    exiting.value = true
+    powerOwner = null
+    if (ws.readyState === WebSocket.OPEN) ws.send('exit')
+    ws.close()
+  }
+  function keepPowerOnSnapshot(at: number) {
+    // 后台页签的定时器可能被浏览器暂停。保活只随有效的实时 WebSocket 推送发送，
+    // 不响应首次 REST、超时定时器或不属于本轮的快照。先核对上一帧，避免迟到续期。
+    const owner = powerOwner
+    const ws = powerSocket.value
+    if (!owner || !ws || exiting.value) return
+    const current = power.value
+    if (at - owner.lastState >= POWER_STREAM_TIMEOUT_MS || ws.readyState !== WebSocket.OPEN
+        || !coreLive.value || errorMessage.value || vehicle.value?.model !== 'AUV2'
+        || vehicle.value.session_id !== owner.session || !current) {
+      releasePower()
+      return
+    }
+    // 两条连接可能交错。连接动力前已经发出的最后一份回显不能给新会话续期。
+    if (current.phase === 'preview' && current.attempt === owner.attempt - 1) return
+    if (current.attempt !== owner.attempt || current.phase === 'preview') {
+      releasePower()
+      return
+    }
+    owner.lastState = at
+    if (current.phase !== 'stopping' && at - owner.lastKeep >= POWER_KEEP_INTERVAL_MS) {
+      ws.send('keep')
+      owner.lastKeep = at
+    }
+  }
+  async function togglePower() {
+    const p = power.value
+    if (powerSocket.value) { releasePower(); return }
+    if (!p || disposed) return
+    powerError.value = null
+    if (p.phase !== 'preview') {
+      // 另一个本机页签也能退出，但不能接替原页签维持连接。
+      try {
+        const result = await fetch('/api/v1/auv2/power/exit', { method: 'POST', redirect: 'error' })
+        if (!result.ok) throw new Error()
+      } catch { powerError.value = '退出请求未送达，请核对飞控' }
+      return
+    }
+    const session = vehicle.value?.session_id
+    if (padConnection.value?.disabled !== false || !session) return
+    if (!window.confirm('确认连接 AUV2 动力？请确保推进器周围无人。连接后仍需双杆回中、松开扳机，再同时按住 LB 和 RB 满 2 秒解锁。')) return
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+    const ws = new WebSocket(protocol + '//' + window.location.host + '/api/v1/auv2/power')
+    powerSocket.value = ws
+    let accepted = false
+    ws.addEventListener('open', () => {
+      if (powerSocket.value !== ws || exiting.value || session !== vehicle.value?.session_id
+          || !power.value?.can_start || p.attempt !== power.value.attempt) { ws.close(); return }
+      ws.send(JSON.stringify({ session_id: session, attempt: p.attempt }))
+    })
+    ws.addEventListener('message', event => {
+      if (powerSocket.value !== ws || exiting.value) return
+      let result: unknown
+      try { result = JSON.parse(String(event.data)) } catch { result = null }
+      if (!isRecord(result) || result.accepted !== true || accepted) {
+        powerError.value = isRecord(result) && typeof result.error === 'string' ? result.error : '动力请求未确认'
+        releasePower()
+        return
+      }
+      accepted = true
+      const at = performance.now()
+      if (!coreLive.value || errorMessage.value || vehicle.value?.session_id !== session
+          || acceptedAt.value === null || at - acceptedAt.value >= POWER_STREAM_TIMEOUT_MS) {
+        releasePower()
+        return
+      }
+      // connect_power() 接受当前回显编号后恰好加一。旧页不能替新连接保活。
+      powerOwner = { session, attempt: p.attempt + 1, lastState: acceptedAt.value, lastKeep: at }
+    })
+    ws.addEventListener('close', () => {
+      if (powerSocket.value !== ws) return
+      powerOwner = null
+      if (!accepted && !exiting.value && !powerError.value) powerError.value = '动力连接未建立'
+      powerSocket.value = null
+      exiting.value = false
+    })
+  }
+  // 两处入口共享一条请求。收到 202 只表示线程已启动，连接状态始终由新一轮艇端回显决定。
+  const connectPending = ref(false)
+  const connectError = ref<string | null>(null)
+  const connectionKey = computed(() => {
+    const manual = auvManual.value?.manual
+    return vehicle.value && manual?.valid && manual.attempt !== null && !auvManual.value?.canActuate
+      ? vehicle.value.session_id + '/' + manual.attempt : null
+  })
+  let connectRequest: AbortController | null = null
+  watch(connectionKey, () => {
+    connectPending.value = false
+    connectError.value = null
+  })
+  const padConnection = computed<PadConnection | null>(() => {
+    const manual = auvManual.value?.manual
+    const p = power.value
+    if (p || powerSocket.value) {
+      const leaving = exiting.value || p?.phase === 'stopping'
+      const active = !!powerSocket.value || p?.phase !== 'preview'
+      const eligible = p?.can_start && manual?.valid && manual.mode === 'pad'
+        && manual.transport === 'preview' && manual.attempt === p.attempt
+        && coreLive.value && !errorMessage.value && acceptedAt.value !== null
+        && now.value - acceptedAt.value < AUV_TELEMETRY_TIMEOUT_MS
+      return { label: leaving ? '退出中…' : active ? '退出动力' : '连接动力',
+        power: true, slot: snapshot.value?.auv_manual?.pad_index, pending: leaving,
+        disabled: leaving || (!active && !eligible), connect: togglePower,
+        error: powerError.value ?? (!active && p && (p.reason || p.outcome)
+          ? powerHint(p, auvEcho.value) : null) }
+    }
+    if (!connectionKey.value || !manual) return null
+    const sim = manual.mode === 'sim'
+    const pending = connectPending.value || (!manual.restartRequired && !manual.running)
+    const canClick = manual.canConnect && !pending && !errorMessage.value && acceptedAt.value !== null
+      && now.value - acceptedAt.value < AUV_TELEMETRY_TIMEOUT_MS
+    let label = sim ? '连接模拟输入' : '恢复回显'
+    if (pending) label = '正在连接…'
+    else if (manual.running) {
+      if (auvEcho.value.status === 'valid') label = sim ? '模拟已连接' : '手柄已连接'
+      else label = !sim && auvEcho.value.status === 'lost' ? '等待手柄' : '等待回显'
+    }
+    return { label, disabled: !canClick, pending, error: connectError.value, connect: connectPad }
+  })
+
+  async function connectPad() {
+    const key = connectionKey.value
+    if (!key || padConnection.value?.disabled !== false) return
+    const body = { session_id: vehicle.value?.session_id, attempt: auvManual.value?.manual?.attempt }
+    const request = new AbortController()
+    connectRequest = request
+    connectPending.value = true
+    connectError.value = null
+    const timer = window.setTimeout(() => request.abort(), REQUEST_TIMEOUT_MS)
+    try {
+      const response = await fetch('/api/v1/auv2/gamepad/connect', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        signal: request.signal, redirect: 'error',
+      })
+      if (response.status !== 202) {
+        const result: unknown = await response.json().catch(() => null)
+        throw new Error(isRecord(result) && typeof result.detail === 'string'
+          ? result.detail : '重连请求失败，请检查 URGC 后台')
+      }
+      // 保持等待，下一次快照更换 attempt 时解除。浏览器不会自行重发这个请求。
+    } catch (error) {
+      if (!disposed && key === connectionKey.value && connectRequest === request) {
+        connectPending.value = false
+        connectError.value = error instanceof Error && !(error instanceof TypeError) && !request.signal.aborted
+          ? error.message : '未收到后台回复，请核对回显状态'
+        recordEvent(connectError.value, 'warn')
+      }
+    } finally {
+      window.clearTimeout(timer)
+      if (connectRequest === request) connectRequest = null
+    }
+  }
   const requiredTopics = computed(() => snapshot.value?.state.required_topics ?? ['ugekf', 'ugctl', 'ugwrm'])
   const missingTopics = computed(() => requiredTopics.value.filter(topic => !telemetry.value[topic]))
   const allFresh = computed(() => coreLive.value && deviceStatus.value === 'connected' && missingTopics.value.length === 0 && requiredTopics.value.every(topic => telemetry.value[topic]?.fresh))
@@ -228,6 +436,7 @@ export function useStationState() {
     } finally { window.clearTimeout(timer); initialRequest = null }
   }
   function scheduleReconnect() {
+    releasePower()
     if (disposed || reconnectTimer !== null) return
     coreConnection.value = snapshot.value ? 'reconnecting' : 'offline'
     reconnectTimer = window.setTimeout(() => { reconnectTimer = null; connectWebSocket() }, Math.min(500 * 2 ** reconnectAttempt++, 10_000))
@@ -249,12 +458,15 @@ export function useStationState() {
           reconnectAttempt = 0
           errorMessage.value = null
           coreConnection.value = 'live'
+          keepPowerOnSnapshot(now.value)
         } else if (message.type === 'error' && typeof message.message === 'string') {
+          releasePower()
           gamepadSnapshot.value = null
           gamepadParseIssue.value = '后台异常'
           errorMessage.value = message.message
         }
       } catch (error) {
+        releasePower()
         gamepadSnapshot.value = null
         gamepadParseIssue.value = '状态消息格式错误'
         errorMessage.value = error instanceof Error ? error.message : '无法解析状态消息'
@@ -262,6 +474,7 @@ export function useStationState() {
     })
     connection.addEventListener('error', () => {
       if (socket === connection && !disposed) {
+        releasePower()
         gamepadSnapshot.value = null
         gamepadParseIssue.value = '状态连接异常'
         errorMessage.value = '状态推送连接异常'
@@ -270,6 +483,7 @@ export function useStationState() {
     connection.addEventListener('close', () => { if (socket === connection) { socket = null; scheduleReconnect() } })
   }
   function closePageStream() {
+    releasePower()
     // 刷新整页时 Vue 不一定卸载。先结束只读推送，避免旧连接在后台继续写已销毁的页面。
     initialRequest?.abort()
     if (reconnectTimer !== null) window.clearTimeout(reconnectTimer)
@@ -291,6 +505,8 @@ export function useStationState() {
     connectWebSocket()
     clockTimer = window.setInterval(() => {
       now.value = performance.now()
+      // 定时器只检查断流。若整个页面挂起，后台还有独立的 2 秒超时。
+      if (powerOwner && now.value - powerOwner.lastState >= POWER_STREAM_TIMEOUT_MS) releasePower()
       const lastActivity = Math.max(socketStartedAt, acceptedAt.value ?? socketStartedAt)
       if (socket && now.value - lastActivity >= HEARTBEAT_TIMEOUT_MS) {
         errorMessage.value = '后台推送超时'
@@ -303,10 +519,11 @@ export function useStationState() {
   })
   onUnmounted(() => {
     disposed = true
+    connectRequest?.abort()
     window.removeEventListener('pagehide', closePageStream)
     window.removeEventListener('pageshow', resumePage)
     closePageStream()
     if (clockTimer !== null) window.clearInterval(clockTimer)
   })
-  return { snapshot, coreConnection, coreLive, deviceStatus, lastEventAt, errorMessage, telemetry, allFresh, missingTopics, events, now, gamepad, gamepadIssue, vehicle, auvEcho, auvReceipt, auvAttitude, auvDepth, auvPressure, auvManual }
+  return { snapshot, coreConnection, coreLive, deviceStatus, lastEventAt, errorMessage, telemetry, allFresh, missingTopics, events, now, gamepad, gamepadIssue, vehicle, auvEcho, auvReceipt, auvAttitude, auvDepth, auvPressure, auvManual, padConnection, powerWarning }
 }

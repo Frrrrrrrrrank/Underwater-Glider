@@ -164,6 +164,7 @@ class WindowsEntryTests(unittest.TestCase):
                     self.assertEqual(run.returncode, 0, run.stderr)
                     values = dict(line.split("=", 1) for line in run.stdout.splitlines()
                                   if line.startswith("URGC_") and "=" in line)
+                    self.assertEqual(values["URGC_AUV2_POWER_BUTTON"], "1" if manual == "pad" else "0")
                     self.assertEqual(values["URGC_VEHICLE"], vehicle)
                     self.assertEqual(values["URGC_CONTROL_ENABLED"], control)
                     if manual:

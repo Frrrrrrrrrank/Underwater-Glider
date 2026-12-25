@@ -1060,6 +1060,26 @@ const staleStop = api.describeAuvManual(id, stoppedEcho,
   { ...manualBase, running: false, restart_required: true, stop_confirmed: true, end_reason: 'telemetry_stale' },
   makePad('running', { 0: freshSlot }), null);
 assert.match(staleStop.statusDetail, /150 ms/);
+// 新核心会返回连接编号。重连操作不能遮住自动停止的原因，也不能把按 X 误报为断网。
+const reconnect = { ...manualBase, running: false, restart_required: true, attempt: 1, can_connect: true };
+const staleConfirmed = api.describeAuvManual(id, stoppedEcho,
+  { ...reconnect, stop_confirmed: true, end_reason: 'telemetry_stale' }, null, null);
+assert.match(staleConfirmed.statusLabel, /艇况超时.*停止确认/);
+assert.match(staleConfirmed.statusDetail, /150 ms.*网线.*恢复回显/);
+assert.equal(staleConfirmed.statusWarn && staleConfirmed.topbarWarn, true);
+assert.doesNotMatch(staleConfirmed.statusDetail, /重启|未收到/);
+const xConfirmed = api.describeAuvManual(id, stoppedEcho,
+  { ...reconnect, stop_confirmed: true, end_reason: 'stopped' }, null, null);
+assert.equal(xConfirmed.statusLabel, '已收到停止确认');
+assert.equal(xConfirmed.statusWarn, false);
+assert.doesNotMatch(xConfirmed.statusDetail, /超时|重启/);
+const interrupted = api.describeAuvManual(id, waitingEcho,
+  { ...reconnect, mode: 'sim', end_reason: '艇端询问或回显超时' }, null, null);
+assert.match(interrupted.statusDetail, /艇端询问或回显超时.*未收到.*连接模拟输入/);
+const changed = api.describeAuvManual(id, waitingEcho,
+  { ...reconnect, end_reason: 'telemetry_disconnected', stop_confirmed: true }, null, null);
+assert.match(changed.statusDetail, /艇况遥测曾断开.*恢复回显/);
+assert.doesNotMatch(changed.statusDetail, /未收到|重启/);
 const conflict = api.describeAuvManual(id, { ...activeEcho, frame: { ...activeEcho.frame, output_enabled: true } },
   manualBase, null, null);
 assert.equal(conflict.canActuate, true);
@@ -1163,9 +1183,145 @@ async function push(patch = {}) {
   assert.equal(station.auvManual.value.phase, 'echo_live');
   assert.equal(station.auvManual.value.canActuate, true);
   assert.doesNotMatch(station.auvManual.value.modeDetail, /仅回显|无推进器输出/);
+  assert.equal(station.padConnection.value, null);
+
+  // 同一艇况按 X 后可重连。HTTP 受理时不提前宣称连上，也不能复用上一轮的停止确认。
+  const ended = {mode:'pad',pad_index:0,transport:'preview',attempt:1,can_connect:true,
+    running:false,restart_required:true,stop_confirmed:true,error:null,end_reason:'stopped'};
+  const stoppedFrame = {...fixture.echo, source:'pad', sequence:'11', sent_sequence:'11',
+    age_ms:1, action:'stop', state:'stopped', axes:[0,0,0,0],thrusters:Array(8).fill(0),stop_confirmed:true};
+  await push({auv_manual:ended,auv_echo:stoppedFrame,gamepad:padSnapshot(0)});
+  assert.equal(station.auvReceipt.value.status,'confirmed');
+  assert.equal(station.padConnection.value.label,'恢复回显');
+  assert.equal(station.padConnection.value.disabled,false);
+  assert.doesNotMatch(station.auvManual.value.statusDetail,/重启/);
+  let posts=0;
+  global.fetch = async (url,opts) => {
+    assert.equal(url,'/api/v1/auv2/gamepad/connect');
+    assert.equal(opts.method,'POST');
+    assert.deepEqual(JSON.parse(opts.body),{session_id:fixture.identity.session_id,attempt:1});
+    return ++posts === 1 ? {status:409,json:async()=>({detail:'请先松开 X'})} : {status:202};
+  };
+  await station.padConnection.value.connect();
+  assert.equal(station.padConnection.value.error,'请先松开 X');
+  await Promise.all([station.padConnection.value.connect(),station.padConnection.value.connect()]);
+  assert.equal(posts,2);
+  assert.equal(station.padConnection.value.pending,true);
+  const fresh = {...ended,attempt:2,can_connect:false,restart_required:false,stop_confirmed:false,
+    end_reason:null,error:'回显端口 17882 未连通，正在重试'};
+  await push({vehicle:{...fixture.identity,control_session_id:null},auv_manual:fresh,
+    auv_echo:null,gamepad:padSnapshot(0)});
+  assert.equal(station.auvReceipt.value,null);
+  assert.equal(station.auvEcho.value.frame,null);
+  assert.match(station.auvManual.value.statusLabel,/17882/);
+  assert.equal(station.padConnection.value.error,null);
+  await push({vehicle:{...fixture.identity,control_session_id:'next'},
+    auv_manual:{...fresh,running:true,error:null},gamepad:padSnapshot(0),
+    auv_echo:{...fixture.echo,source:'pad',control_session_id:'next',sequence:'1',sent_sequence:'1',age_ms:1}});
+  assert.equal(station.padConnection.value.label,'手柄已连接');
+  assert.equal(station.padConnection.value.disabled,true);
+  assert.equal(station.auvEcho.value.status,'valid');
+  await push({auv_manual:{...ended,mode:'sim',attempt:3},auv_echo:null});
+  assert.equal(station.padConnection.value.label,'连接模拟输入');
+  for (const mode of ['off','dry','execute']) {
+    await push({auv_manual:{...ended,mode},auv_echo:null});
+    assert.equal(station.padConnection.value,null);
+  }
+
+  // 新入口只能确认当前一次接管。拒绝和退出都不得自动恢复动力。
+  const power = { phase:'preview',attempt:4,can_start:true,reason:null,outcome:null,last_reason:null,
+    lock_state:'unknown',held_ms:0 };
+  const liveManual = {...fresh,attempt:4,running:true,error:null};
+  const preview = {...fixture.echo,source:'pad',state:'active',action:'steer',sequence:'12',sent_sequence:'12',
+    axes:[0,0,0,0],triggers:[0,500],thrusters:[0,0,0,0,500,500,500,500],age_ms:0};
+  await push({auv_manual:liveManual,auv_power:power,auv_echo:preview,gamepad:padSnapshot(0)});
+  assert.equal(station.auvEcho.value.status,'valid');
+  assert.equal(station.padConnection.value.label,'连接动力');
+  assert.equal(station.padConnection.value.disabled,false);
+  let driver=null, prompts=0;
+  const commands=[];
+  window.confirm=()=>++prompts>1;
+  // 模拟后台标签的所有定时器都暂停。只有 WebSocket 仍持续收到正常的状态推送。
+  window.setInterval=()=>{ throw new Error('动力保活不应依赖独立定时器'); };
+  global.WebSocket=class {
+    static OPEN=1;
+    constructor(url){ assert.equal(url,'ws://127.0.0.1/api/v1/auv2/power'); driver=this; this.listeners={}; this.readyState=1; }
+    addEventListener(k,fn){this.listeners[k]=fn;}
+    send(v){commands.push(v);}
+    close(){this.readyState=3;this.listeners.close();}
+  };
+  await station.padConnection.value.connect();
+  assert.equal(driver,null);
+  await station.padConnection.value.connect();
+  driver.listeners.open();
+  assert.deepEqual(JSON.parse(commands[0]),{session_id:fixture.identity.session_id,attempt:4});
+  driver.listeners.message({data:'{"accepted":true}'});
+  const session = {...fixture.identity,control_session_id:'power-session'};
+  const armed = {...power,phase:'connected',attempt:5,can_start:false,lock_state:'armed',reason:'active'};
+  const output = {...liveManual,mode:'execute',transport:'live',attempt:5};
+  await push({vehicle:session,auv_power:armed,auv_manual:output,auv_echo:{...preview,lock_state:'armed',
+    control_session_id:'power-session',output_enabled:true,output_reason:'active',held_ms:0}});
+  assert.match(station.auvManual.value.statusLabel,/已解锁/);
+  assert.equal(station.padConnection.value.label,'退出动力');
+  const driving={vehicle:session,auv_power:armed,auv_manual:output,gamepad:padSnapshot(0)};
+  const start=time;
+  for (let i=1;i<=3100;++i){
+    time=start+100*i;
+    await push({...driving,auv_echo:{...preview,lock_state:'armed',
+      control_session_id:'power-session',output_enabled:true,output_reason:'active',held_ms:0,
+      sequence:String(12+i),sent_sequence:String(12+i)}});
+    assert.equal(commands.length,1+Math.floor(i/5),'每 500 ms 一次，不能按推送帧率发送');
+  }
+  assert.ok(commands.slice(1).every(v=>v==='keep'));
+  const afterBackground=commands.length;
+  time+=500;
+  pulse(); // 只有定时器，没有新状态，不得发保活
+  assert.equal(commands.length,afterBackground);
+  await push({vehicle:session,auv_power:{...armed,reason:'disarm_rejected'},auv_manual:output,
+    auv_echo:{...preview,action:'disarm',state:'neutral',control_session_id:'power-session',triggers:[0,0],
+    thrusters:Array(8).fill(0),sequence:'3113',sent_sequence:'3113',lock_state:'armed',output_enabled:false,
+    output_reason:'disarm_rejected',held_ms:0}});
+  assert.match(station.auvManual.value.statusLabel,/拒绝上锁/);
+  const lock = {...armed,lock_state:'disarmed',reason:'disarmed'};
+  await push({vehicle:session,auv_power:lock,auv_manual:output,auv_echo:{...preview,action:'disarm',state:'neutral',
+    control_session_id:'power-session',triggers:[0,0],thrusters:Array(8).fill(0),sequence:'3114',sent_sequence:'3114',
+    lock_state:'disarmed',output_enabled:false,output_reason:'disarmed',held_ms:0}});
+  assert.match(station.auvManual.value.statusLabel,/已上锁/);
+  assert.equal(station.padConnection.value.label,'退出动力');
+  await station.padConnection.value.connect();
+  assert.equal(prompts,2);
+  assert.deepEqual(commands.slice(afterBackground),['keep','exit']);
+  await push({auv_manual:{...liveManual,attempt:6},auv_power:{...power,attempt:6,outcome:'unconfirmed'},
+    auv_echo:{...preview,sequence:'15',sent_sequence:'15',triggers:[0,1001]}});
+  assert.equal(station.auvEcho.value.frame,null);
+  assert.match(station.powerWarning.value,/未确认上锁/);
+  assert.equal(station.padConnection.value.label,'连接动力');
+  assert.equal(commands.length,afterBackground+2);
+  await push({auv_manual:{...liveManual,attempt:6},auv_power:{...power,attempt:6,outcome:'unconfirmed',
+    last_reason:'flight_disarmed'},auv_echo:null});
+  assert.match(station.auvManual.value.statusLabel,/自行上锁/);
+
+  // 计时器停摆时，迟到的数据也不能把断流已满 1 秒的旧操纵重新激活。
+  for (const reason of ['late','clock','attempt','session','invalid']) {
+    await push({auv_manual:liveManual,auv_power:power,auv_echo:preview,gamepad:padSnapshot(0)});
+    const before=commands.length;
+    await station.padConnection.value.connect();
+    driver.listeners.open();
+    driver.listeners.message({data:'{"accepted":true}'});
+    await push(driving);
+    if (reason==='late') {time+=1000; await push(driving);}
+    if (reason==='clock') {time+=1000; pulse();}
+    if (reason==='attempt') {time+=500; await push({...driving,auv_power:{...armed,attempt:7}});}
+    if (reason==='session') {time+=500; await push({...driving,vehicle:{...session,session_id:'other'}});}
+    if (reason==='invalid') {time+=500; socket.listeners.message({data:'broken'});}
+    assert.deepEqual(commands.slice(before+1),['exit'],reason);
+    time+=500;
+    await push(driving);
+    assert.equal(commands.length,before+2,'恢复推送不能自动恢复动力');
+  }
 
   // 切换到 Glider 会话后，AUV2 深度/水压/姿态/操纵摘要立即清空，绝不跨艇残留。
-  at(500);
+  at(time+50);
   await push({
     vehicle: { model: 'Glider', session_id: 'sess-glider' },
     device_link: { ...fixture.snapshot.device_link, session_id: 'sess-glider' },
@@ -1178,6 +1334,7 @@ async function push(patch = {}) {
   assert.equal(station.auvPressure.value, null);
   assert.equal(station.auvAttitude.value, null);
   assert.equal(station.auvManual.value, null);
+  assert.equal(station.padConnection.value, null);
 
   app.unmount();
   await vue.nextTick();

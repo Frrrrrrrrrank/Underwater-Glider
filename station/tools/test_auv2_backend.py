@@ -132,11 +132,11 @@ class Integration(unittest.TestCase):
         self.assertFalse(snapshot["auv_manual"]["stop_confirmed"])
         self.assertEqual(snapshot["auv_manual"]["end_reason"], "telemetry_disconnected")
 
-        # 同艇况会话下，若操纵以非 stopped 终态（如 v2 lost）退出，也必须撤掉旧控制会话且标记未确认。
+        # 同艇况会话下，若操纵以非 stopped 终态（如 v3 lost）退出，也必须撤掉旧控制会话且标记未确认。
         lost_manual = ManualClient("127.0.0.1", 17882, "same", lambda: True)
         lost_echo = parse_echo(
-            "ECHO/2 2 lost 0 0 0 0 0 0 0 0 blocked pad_lost 1 zero",
-            "2", Command("lost"), 2,
+            "ECHO/3 2 lost 0 0 0 0 0 0 0 0 blocked pad_lost 1 zero disarmed 0",
+            "2", Command("lost"), 3,
         )
         lost_echo.update(source="pad", session_id="same", control_session_id=lost_manual.control_session)
         lost_manual._last, lost_manual._received = lost_echo, monotonic()
@@ -661,24 +661,47 @@ class PadAndWire(unittest.TestCase):
                 reader.read(monotonic()+.01)
             self.assertEqual(str(ctx.exception), "艇端询问或回显超时")
 
+    def test_six_axes_and_short_events_sampled_between_polls(self):
+        pad = _MutablePreview(GamepadSnapshot(0, connected=True))
+        echo, power = PadReader(pad, direct=True), PadReader(pad, operator=True)
+        self.assertEqual(power(), Command("steer"))
+        both = GamepadSnapshot(0, connected=True, left_bumper=True, right_bumper=True)
+        pad.set_state(both)
+        self.assertEqual(echo().action, "steer")
+        self.assertEqual(power().action, "both")
+        pad.set_state(replace(both, arm_break_seq=1))
+        self.assertEqual(power().action, "shoulder")
+        self.assertEqual(power().action, "both")
+        pad.set_state(GamepadSnapshot(0, connected=True, exit_seq=1, right_trigger=1.))
+        self.assertEqual(power(), Command("disarm"))
+        self.assertEqual(power(), Command("steer", triggers=(0, 1000)))
+        pad.set_state(GamepadSnapshot(0, connected=True, loss_seq=1, exit_seq=2))
+        self.assertEqual(power(), Command("lost"))
+        for bad in ((-1, 0), (0, 1001), (True, 0), (1,)):
+            with self.assertRaises(ValueError):
+                Command("steer", triggers=bad)
+        with self.assertRaises(ValueError):
+            parse_echo("ECHO/2 3 ready 0 0 0 0 0 0 0 0 blocked prestream 2 zero",
+                       "3", Command("steer"), 2)
+
     def test_operator_feedback_is_separate_from_intent(self):
-        drive = Command("hold", (0, 1000, 0, 0))
-        line = "ECHO/2 3 active 1000 1000 1000 1000 0 0 0 0 blocked prestream 2 zero"
-        parsed = parse_echo(line, "3", drive, 2)
+        drive = Command("steer", (0, 1000, 0, 0))
+        line = "ECHO/3 3 active 1000 1000 1000 1000 0 0 0 0 blocked prestream 2 zero disarmed 0"
+        parsed = parse_echo(line, "3", drive, 3)
         self.assertFalse(parsed["output_enabled"])
         self.assertEqual(parsed["published_kind"], "zero")
         self.assertEqual(parsed["published_sequence"], "2")
         self.assertFalse(parsed["terminal"])
         # 即使笔记本仍在请求非零量，艇端也可以自行撤销。上一次发布和本次响应分开。
-        stopped = "ECHO/2 4 stopped 0 0 0 0 0 0 0 0 blocked status_timeout 3 drive"
-        parsed = parse_echo(stopped, "4", drive, 2)
+        stopped = "ECHO/3 4 stopped 0 0 0 0 0 0 0 0 blocked status_timeout 3 drive disarmed 0"
+        parsed = parse_echo(stopped, "4", drive, 3)
         self.assertTrue(parsed["terminal"])
         self.assertEqual(parsed["output_reason"], "status_timeout")
         for bad in (stopped.replace("blocked", "enabled"), stopped.replace("3 drive", "4 drive"),
                     stopped.replace("3 drive", "3 none"), stopped.replace("3 drive", "0 zero"),
                     stopped.replace("stopped 0", "stopped 1")):
             with self.assertRaises(ValueError):
-                parse_echo(bad, "4", drive, 2)
+                parse_echo(bad, "4", drive, 3)
 
     def test_strict_echo_and_stop(self):
         complete = "ECHO/1 3 stopped 0 0 0 0 0 0 0 0"
@@ -852,6 +875,163 @@ class _MutablePreview:
         return snap, running
 
 
+class PreviewReconnect(unittest.TestCase):
+    """同一后台里的显式回显重连。用可控的手柄快照和回环 TCP，不访问硬件。"""
+    def setUp(self):
+        self.pad = GamepadSnapshot(2, connected=True)
+        self.preview = _MutablePreview(self.pad)
+        self.server = socket.socket()
+        self.addCleanup(self.server.close)
+        self.server.bind(("127.0.0.1", 0))
+        self.server.listen(4)
+        self.server.settimeout(1)
+        self.session = "telem-current"
+
+    def ended(self, mode="pad"):
+        cfg = Settings("127.0.0.1", "auv2-lab", manual=mode, manual_port=self.server.getsockname()[1],
+                       index=2)
+        link = Auv2Link(StateStore(), cfg, self.preview)
+        self.addCleanup(link.stop)
+        # 模拟旧线程已收尾，保留它的身份。不把 _manual 清空冒充首次启动。
+        link._manual = ManualClient(cfg.host, cfg.manual_port, self.session, lambda: False)
+        link._attempt = 1
+        link._session, link._latest = self.session, monotonic()
+        return link
+
+    def test_reconnect_twice_clears_receipt_and_starts_from_idle(self):
+        link = self.ended()
+        for attempt in (1, 2):
+            link._latest = monotonic()
+            prior = link._manual
+            self.assertEqual(link.reconnect_pad(self.session, attempt), attempt + 1)
+            with self.server.accept()[0] as conn:
+                self.assertNotEqual(link._manual.control_session, prior.control_session)
+                snap = {"vehicle": {"session_id": self.session}}
+                link.decorate(snap)
+                self.assertEqual(snap["auv_manual"]["attempt"], attempt + 1)
+                self.assertIsNone(snap["auv_echo"])
+                self.assertFalse(snap["auv_manual"]["can_connect"])
+                conn.sendall(b"POLL/1 10\n")
+                self.assertEqual(_read_line(conn), "AUV2/1 10 pad idle 0 0 0 0")
+                self.preview.set_state(replace(self.pad, button_x=True, exit_seq=attempt))
+                conn.sendall(b"ECHO/1 10 ready 0 0 0 0 0 0 0 0\nPOLL/1 11\n")
+                self.assertEqual(_read_line(conn), "AUV2/1 11 pad stop 0 0 0 0")
+                conn.sendall(b"ECHO/1 11 stopped 0 0 0 0 0 0 0 0\n")
+                self.assertTrue(_wait_until(lambda: not link._manual.shutdown_pending))
+                self.pad = replace(self.pad, exit_seq=attempt)
+                self.preview.set_state(self.pad)
+                link.decorate(snap)
+                self.assertTrue(snap["auv_manual"]["stop_confirmed"])
+                self.assertTrue(snap["auv_manual"]["can_connect"])
+                self.assertEqual(snap["auv_echo"]["state"], "stopped")
+                with self.assertRaises(ValueError):
+                    link.reconnect_pad(self.session, attempt)  # 迟到的重复请求
+
+    def test_only_one_sim_attempt_even_for_concurrent_clicks(self):
+        from concurrent.futures import ThreadPoolExecutor
+        link = self.ended("sim")
+        self.preview.set_state(self.pad, running=False)
+        link._session = "new-telem"
+        with self.assertRaises(ValueError):
+            link.reconnect_pad(self.session, 1)
+        snap = {"vehicle": {"session_id": "new-telem"}}
+        link.decorate(snap)
+        self.assertTrue(snap["auv_manual"]["can_connect"])
+        self.assertIsNone(snap["auv_echo"])
+
+        def click(_):
+            try:
+                return link.reconnect_pad("new-telem", 1)
+            except ValueError:
+                return None
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            self.assertEqual(list(pool.map(click, range(8))).count(2), 1)
+        with self.server.accept()[0] as conn:
+            conn.sendall(b"POLL/1 1\n")
+            self.assertEqual(_read_line(conn), "AUV2/1 1 sim idle 0 0 0 0")
+            with self.assertRaises(ValueError):
+                link.reconnect_pad("new-telem", 2)  # 已有线程
+            link._manual.request_stop()
+            conn.sendall(b"ECHO/1 1 ready 0 0 0 0 0 0 0 0\nPOLL/1 2\n")
+            self.assertEqual(_read_line(conn), "AUV2/1 2 sim stop 0 0 0 0")
+            conn.sendall(b"ECHO/1 2 stopped 0 0 0 0 0 0 0 0\n")
+            self.assertTrue(_wait_until(lambda: not link._manual.shutdown_pending))
+        self.server.settimeout(.05)
+        with self.assertRaises(TimeoutError):
+            self.server.accept()
+
+    def test_block_stale_telemetry_unready_pad_shutdown_and_wrong_mode(self):
+        link = self.ended()
+        old = link._manual
+        for patch_pad, hint in (({"connected": False}, "槽位"), ({"button_x": True}, "松开 X"),
+                                ({"left_bumper": True}, "松开 LB"), ({"right_y": -.101}, "回中"),
+                                ({"index": 0}, "槽位")):
+            self.preview.set_state(replace(self.pad, **patch_pad))
+            with self.assertRaisesRegex(ValueError, hint):
+                link.reconnect_pad(self.session, 1)
+        self.preview.set_state(self.pad, fresh=False)
+        with self.assertRaises(ValueError):
+            link.reconnect_pad(self.session, 1)
+        self.preview.set_state(self.pad)
+        link._latest = monotonic() - .16
+        with self.assertRaises(ValueError):
+            link.reconnect_pad(self.session, 1)
+        link._latest = monotonic()
+        for mode in ("off", "dry", "execute"):
+            link.cfg = replace(link.cfg, manual=mode, manual_port=17883)
+            with self.assertRaises(ValueError):
+                link.reconnect_pad(self.session, 1)
+        link.cfg = replace(link.cfg, manual="pad")
+        link.stop()
+        with self.assertRaises(ValueError):
+            link.reconnect_pad(self.session, 1)
+        self.assertIs(link._manual, old)
+
+    def test_api_local_origin_request_binding_and_launcher_reuse(self):
+        from fastapi import Request, HTTPException
+        from groundstation.app import create_app
+        path = "/api/v1/auv2/gamepad/connect"
+        env = {"URGC_VEHICLE": "auv2", "URGC_AUV2_ID": "auv2-lab", "URGC_AUV2_HOST": "127.0.0.1"}
+        for vehicle, mode in (("glider", "off"), ("auv2", "off"), ("auv2", "pad"), ("auv2", "sim")):
+            with patch.dict(os.environ, {**env, "URGC_VEHICLE": vehicle, "URGC_AUV2_MANUAL": mode}, clear=True):
+                app = create_app()
+            routes = {r.path: r for r in app.routes}
+            if mode == "off":
+                self.assertNotIn(path, routes)
+                continue
+            self.assertEqual(routes[path].methods, {"POST"})
+            link = app.state.device_link
+            link._manual = ManualClient(link.cfg.host, link.cfg.manual_port, "ended", lambda: False)
+            self.assertFalse(asyncio.run(routes["/api/v1/health"].endpoint())["manual_restart_required"])
+            body = {"session_id": "s", "attempt": 1}
+
+            def send(payload, origin=b"http://127.0.0.1:8000", remote="127.0.0.1"):
+                request = Request({"type": "http", "path": path, "scheme": "http",
+                                   "client": (remote, 2048), "headers": [(b"host", b"127.0.0.1:8000")]
+                                   + ([(b"origin", origin)] if origin else [])})
+                return asyncio.run(routes[path].endpoint(request, payload))
+
+            with patch.object(link, "reconnect_pad", return_value=2) as start:
+                for origin in (None, b"http://localhost:9000", b"https://example.com"):
+                    with self.assertRaises(HTTPException) as error:
+                        send(body, origin)
+                    self.assertEqual(error.exception.status_code, 403)
+                with self.assertRaises(HTTPException):
+                    send(body, remote="192.168.58.99")
+                for bad in ({}, body | {"attempt": True}, body | {"mode": "execute"}):
+                    with self.assertRaises(HTTPException) as error:
+                        send(bad)
+                    self.assertEqual(error.exception.status_code, 422)
+                start.assert_not_called()
+                self.assertEqual(send(body), {"attempt": 2})
+                start.assert_called_once_with("s", 1)
+                start.side_effect = ValueError("已断线")
+                with self.assertRaises(HTTPException) as error:
+                    send(body)
+                self.assertEqual(error.exception.status_code, 409)
+
+
 class DryExecutePreconnect(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -879,7 +1059,7 @@ class DryExecutePreconnect(unittest.TestCase):
         return ctx
 
     def _start_harness(self, *, manual: str, origin: str, preview: _MutablePreview,
-                       manual_handler):
+                       manual_handler, preview_port=None):
         stop_srv = threading.Event()
         drop_telem_1 = threading.Event()
         counts = {"telem": 0, "manual": 0}
@@ -947,9 +1127,29 @@ class DryExecutePreconnect(unittest.TestCase):
         store = StateStore(required_topics=("auv_estimator", "auv_attitude"))
         cfg = Settings("127.0.0.1", "auv2-lab", origin=origin,
                        port=telem_srv.getsockname()[1], manual=manual,
-                       manual_port=manual_srv.getsockname()[1])
+                       manual_port=preview_port or manual_srv.getsockname()[1],
+                       power_button=preview_port is not None)
+        if preview_port is not None:
+            override = patch("groundstation.auv2_link.POWER_PORT", manual_srv.getsockname()[1])
+            override.start()
+            self.addCleanup(override.stop)
         with patch.dict(os.environ, self._tls_env(), clear=False):
-            link = Auv2Link(store, cfg, preview)
+            if preview_port is None:
+                link = Auv2Link(store, cfg, preview)
+            else:
+                # 在相同的艇况、回显和执行三条 TCP 上走网页真实入口。TestClient 不开启
+                # 桌面进程或 XInput。手柄为可控的本机快照，只有端口和证书是测试值。
+                from fastapi.testclient import TestClient
+                from groundstation.app import create_app
+                env = {"URGC_VEHICLE": "auv2", "URGC_CONTROL_ENABLED": "0",
+                       "URGC_AUV2_ID": cfg.vehicle_id, "URGC_AUV2_HOST": cfg.host,
+                       "URGC_AUV2_ORIGIN": cfg.origin, "URGC_AUV2_PORT": str(cfg.port),
+                       "URGC_AUV2_PAD": str(cfg.index), "URGC_AUV2_MANUAL": manual,
+                       "URGC_AUV2_MANUAL_PORT": str(preview_port), "URGC_AUV2_POWER_BUTTON": "1"}
+                with patch.dict(os.environ, env):
+                    app = create_app(store, device_link_enabled=True, gamepad_preview=preview)
+                link = app.state.device_link
+                self.page = TestClient(app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 3777))
 
         def read_decorated():
             snap = store.read()[1]
@@ -967,21 +1167,192 @@ class DryExecutePreconnect(unittest.TestCase):
 
         return link, read_decorated, counts, errors, drop_telem_1, cleanup
 
+    def test_live_client_rejects_wrong_hello_before_sending_take(self):
+        # 证书正确仍要核对艇号、当前开机编号、live/dry 及协议版本。
+        # 这四类错误都必须在发送 TAKE 以前结束，不能有任何操纵帧。
+        server_context = self._server_tls()
+        client_context = ssl.create_default_context(cafile=str(self.certs / "ca.pem"))
+        client_context.load_cert_chain(str(self.certs / "operator-lab.pem"),
+                                       str(self.certs / "operator-lab.key"))
+        neutral = _MutablePreview(GamepadSnapshot(0, connected=True))
+        for hello in ("BOAT/3 auv2-lab boot-1 dry", "BOAT/3 auv2-lab old-boot live",
+                      "BOAT/3 other-boat boot-1 live", "BOAT/2 auv2-lab boot-1 live"):
+            with self.subTest(hello=hello), socket.socket() as server:
+                server.bind(("127.0.0.1", 0))
+                server.listen(1)
+                server.settimeout(2.)
+                client = ManualClient("127.0.0.1", server.getsockname()[1], "session", lambda: True,
+                                      reader=PadReader(neutral, operator=True), tls=client_context,
+                                      vehicle_id="auv2-lab", boot_id="boot-1", target="live")
+                client.start()
+                try:
+                    with server.accept()[0] as peer:
+                        peer.settimeout(2.)
+                        with server_context.wrap_socket(peer, server_side=True) as tls:
+                            tls.sendall((hello + "\n").encode("ascii"))
+                            self.assertEqual(tls.recv(128), b"")
+                    self.assertTrue(_wait_until(lambda: not client.shutdown_pending))
+                    self.assertFalse(client.take_sent)
+                    self.assertIn("不符", client.snapshot()["error"])
+                finally:
+                    client.stop()
+
+    def test_explicit_power_x_retake_and_unconfirmed_disconnect(self):
+        # 笔记本后台的三条真实回环 TCP。艇况与操作端模拟，执行端要求双向证书。
+        # 为区分“没有停止确认”和“已上锁”，第二次接管后由模拟端直接断开。
+        srv = socket.socket()
+        self.addCleanup(srv.close)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        srv.settimeout(2.)
+        inputs, sessions = [], []
+
+        def operator(tls, number):
+            tls.sendall(b"BOAT/3 auv2-lab boot-1 live\n")
+            sessions.append(_read_line(tls))
+            if number == 2:
+                return
+            for n in range(1, 151):
+                tls.sendall(f"POLL/3 {n}\n".encode())
+                request = _read_line(tls)
+                inputs.append(request)
+                action = request.split()[3]
+                state = {"steer": "ready", "disarm": "neutral", "stop": "stopped"}[action]
+                reason = "operator_stop" if action == "stop" else "disarmed"
+                tls.sendall(f"ECHO/3 {n} {state} 0 0 0 0 0 0 0 0 blocked {reason} 0 none disarmed 0\n".encode())
+                if action == "stop":
+                    return
+                sleep(.015)
+
+        neutral = GamepadSnapshot(0, connected=True)
+        preview = _MutablePreview(neutral)
+        link, read, counts, errors, _, cleanup = self._start_harness(
+            manual="pad", origin="live", preview=preview, manual_handler=operator,
+            preview_port=srv.getsockname()[1])
+        self.addCleanup(cleanup)
+        from contextlib import ExitStack
+        connections = ExitStack()
+        self.addCleanup(connections.close)
+        ws = connections.enter_context(self.page.websocket_connect(
+            "ws://127.0.0.1:8000/api/v1/auv2/power", headers={"origin": "http://127.0.0.1:8000"}))
+        link.start()
+        with srv.accept()[0] as ordinary:
+            ordinary.sendall(b"POLL/1 1\n")
+            self.assertEqual(_read_line(ordinary), "AUV2/1 1 pad steer 0 0 0 0 0 0")
+            ordinary.sendall(b"ECHO/1 1 ready 0 0 0 0 0 0 0 0\n")
+            snap = read()
+            session = snap["vehicle"]["session_id"]
+            attempt = snap["auv_power"]["attempt"]
+            self.assertTrue(snap["auv_power"]["can_start"])
+            self.assertEqual(counts["manual"], 0)
+            for bad in (dict(right_bumper=True), dict(left_trigger=.1, right_trigger=.1)):
+                preview.set_state(replace(neutral, **bad))
+                with self.assertRaises(ValueError):
+                    link.connect_power(session, attempt)
+            preview.set_state(neutral)
+            with self.assertRaises(ValueError):
+                link.connect_power("other", attempt)
+            ws.send_json({"session_id": session, "attempt": attempt})
+            self.assertTrue(ws.receive_json()["accepted"])
+            owner = link._power
+            ordinary.sendall(b"POLL/1 2\n")
+            self.assertIn("pad stop", _read_line(ordinary))
+            ordinary.sendall(b"ECHO/1 2 stopped 0 0 0 0 0 0 0 0\n")
+        self.assertTrue(_wait_until(lambda: read()["auv_power"]["phase"] == "connected"))
+        with self.assertRaises(ValueError):
+            link.connect_power(session, attempt)
+        preview.set_state(replace(neutral, button_x=True, exit_seq=1))
+        self.assertTrue(_wait_until(lambda: (read()["auv_echo"] or {}).get("action") == "disarm"))
+        preview.set_state(replace(neutral, exit_seq=1))
+        self.assertTrue(_wait_until(lambda: (read()["auv_echo"] or {}).get("action") == "steer"))
+        self.assertEqual(counts["manual"], 1)
+        ws.send_text("keep")
+        link.exit_power(object())
+        self.assertFalse(owner.snapshot()["stop_requested"])
+        ws.send_text("exit")
+        self.assertTrue(_wait_until(lambda: read()["auv_power"]["outcome"] == "locked"))
+        self.assertEqual([s.split()[3] for s in inputs[-2:]], ["disarm", "stop"])
+        self.assertTrue(_wait_until(lambda: read()["auv_power"]["can_start"]))
+        second = read()["auv_power"]["attempt"]
+        self.assertGreater(second, attempt)
+        with srv.accept()[0] as ordinary:
+            link.connect_power(session, second)
+            ordinary.sendall(b"POLL/1 1\n")
+            self.assertIn("pad stop", _read_line(ordinary))
+            ordinary.sendall(b"ECHO/1 1 stopped 0 0 0 0 0 0 0 0\n")
+        self.assertTrue(_wait_until(lambda: read()["auv_power"]["outcome"] == "unconfirmed"))
+        self.assertEqual(len(set(sessions)), 2)
+        self.assertTrue(all(s.startswith("TAKE/3 ") for s in sessions))
+        self.assertEqual(errors, [])
+        self.assertTrue(_wait_until(lambda: read()["auv_manual"]["mode"] == "pad"))
+        self.assertEqual(counts["manual"], 2)
+
+    def test_power_ws_checks_origin_ownership_and_exit(self):
+        from fastapi.testclient import TestClient
+        from starlette.websockets import WebSocketDisconnect
+        from groundstation.app import create_app
+        from unittest.mock import Mock
+        path = "/api/v1/auv2/power"
+        env = {"URGC_VEHICLE": "auv2", "URGC_AUV2_ID": "auv2-lab", "URGC_AUV2_HOST": "127.0.0.1",
+               "URGC_AUV2_MANUAL": "pad", "URGC_AUV2_POWER_BUTTON": "1"}
+        with patch.dict(os.environ, env, clear=True):
+            app = create_app()
+        # 不触发生命周期，既不启动 XInput，也不连接硬件。
+        with patch.dict(os.environ, {**env, "URGC_AUV2_MANUAL": "execute"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "网页确认"):
+                create_app()
+        link = app.state.device_link
+        self.assertIsNone(link._power_tls)
+        link._attempt = 1  # 通过回显编号校验后应被缺证书拦下
+        self.assertNotIn("/api/v1/auv2/gamepad/connect", [r.path for r in app.routes])
+        origin = "http://127.0.0.1:8000"
+        client = TestClient(app, base_url=origin, client=("127.0.0.1", 3777))
+        headers = {"origin": origin}
+        websocket = "ws://127.0.0.1:8000" + path
+        body = {"session_id": "one", "attempt": 1}
+        with self.assertRaises(WebSocketDisconnect):
+            with client.websocket_connect(websocket, headers={"origin": "https://example.com"}):
+                self.fail("错误来源")
+        with client.websocket_connect(websocket, headers=headers) as ws:
+            ws.send_json(body)
+            self.assertIn("证书", ws.receive_json()["error"])
+        owner = Mock(shutdown_pending=True)
+        with patch.object(link, "connect_power", return_value=owner) as begin, patch.object(link, "exit_power") as end:
+            for extra in ({"arm": True}, {"attempt": True}, {"axes": [0] * 6}):
+                with client.websocket_connect(websocket, headers=headers) as ws:
+                    ws.send_json(body | extra)
+                    self.assertIn("error", ws.receive_json())
+            begin.assert_not_called()
+            for event in ("exit", "arm", None):
+                end.reset_mock()
+                with client.websocket_connect(websocket, headers=headers) as ws:
+                    ws.send_json(body)
+                    self.assertTrue(ws.receive_json()["accepted"])
+                    ws.send_text("keep")
+                    if event is not None:
+                        ws.send_text(event)
+                    with self.assertRaises(WebSocketDisconnect):
+                        ws.receive_text()
+                end.assert_called_once_with(owner)
+            self.assertEqual(client.post(path + "/exit").status_code, 403)
+            self.assertEqual(client.post(path + "/exit", headers=headers).status_code, 202)
+            end.assert_called_with()
+
     def test_dry_waits_for_late_pad_release_and_center_then_stops_on_session_pad_lost(self):
         pad_drop_ready = threading.Event()
         received_take: list[str] = []
         received_cmds: list[str] = []
 
         def handle_manual(conn, _index):
-            conn.sendall(b"BOAT/2 auv2-lab boot-1 dry\n")
+            conn.sendall(b"BOAT/3 auv2-lab boot-1 dry\n")
             received_take.append(_read_line(conn))
-            conn.sendall(b"POLL/2 1\n")
+            conn.sendall(b"POLL/3 1\n")
             received_cmds.append(_read_line(conn))
-            conn.sendall(b"ECHO/2 1 ready 0 0 0 0 0 0 0 0 blocked prestream 0 none\n")
+            conn.sendall(b"ECHO/3 1 ready 0 0 0 0 0 0 0 0 blocked prestream 0 none disarmed 0\n")
             if pad_drop_ready.wait(2.0):
-                conn.sendall(b"POLL/2 2\n")
+                conn.sendall(b"POLL/3 2\n")
                 received_cmds.append(_read_line(conn))
-                conn.sendall(b"ECHO/2 2 lost 0 0 0 0 0 0 0 0 blocked pad_lost 0 none\n")
+                conn.sendall(b"ECHO/3 2 lost 0 0 0 0 0 0 0 0 blocked pad_lost 0 none disarmed 0\n")
 
         preview = _MutablePreview(GamepadSnapshot(0, connected=False, loss_seq=1))
         link, read_decorated, counts, errors, drop_telem_1, cleanup = self._start_harness(
@@ -1002,7 +1373,7 @@ class DryExecutePreconnect(unittest.TestCase):
             self.assertFalse(waiting["auv_manual"]["stop_confirmed"])
             self.assertIsNone(waiting["auv_manual"]["end_reason"])
             self.assertEqual(waiting["auv_manual"]["transport"], "dry")
-            self.assertEqual(waiting["auv_manual"]["error"], "等待指定手柄上线并松开使能回中")
+            self.assertEqual(waiting["auv_manual"]["error"], "等待手柄上线、双杆回中并松开肩键和扳机")
             sleep(0.42)
             self.assertEqual(counts["manual"], 0)
             self.assertTrue(read_decorated()["state"]["overall_fresh"])
@@ -1023,7 +1394,7 @@ class DryExecutePreconnect(unittest.TestCase):
                 0, connected=True, left_bumper=True, loss_seq=1,
             ))
             self.assertTrue(_wait_until(
-                lambda: (read_decorated().get("auv_manual") or {}).get("error") == "等待松开使能并四轴回中"))
+                lambda: (read_decorated().get("auv_manual") or {}).get("error") == "请松开 LB、RB 和两扳机，双杆回中"))
             sleep(0.06)
             self.assertEqual(counts["manual"], 0)
             self.assertFalse(read_decorated()["auv_manual"]["restart_required"])
@@ -1033,12 +1404,12 @@ class DryExecutePreconnect(unittest.TestCase):
                 0, connected=True, left_bumper=False, right_y=0.25, loss_seq=1, release_seq=1,
             ))
             self.assertTrue(_wait_until(
-                lambda: (read_decorated().get("auv_manual") or {}).get("error") == "等待手柄四轴回中"))
+                lambda: (read_decorated().get("auv_manual") or {}).get("error") == "请松开 LB、RB 和两扳机，双杆回中"))
             sleep(0.06)
             self.assertEqual(counts["manual"], 0)
             self.assertFalse(read_decorated()["auv_manual"]["restart_required"])
 
-            # 4) 四轴全部回中且松开 LB：此刻才建链并消耗唯一 TAKE/2。
+            # 4) 四轴全部回中且松开 LB：此刻才建链并消耗唯一 TAKE/3。
             preview.set_state(GamepadSnapshot(
                 0, connected=True, left_bumper=False,
                 left_x=0.05, forward=-0.08, right_x=0.10, right_y=-0.10,
@@ -1048,8 +1419,8 @@ class DryExecutePreconnect(unittest.TestCase):
             active = read_decorated()
             first_session = active["vehicle"]["session_id"]
             self.assertEqual(counts["manual"], 1)
-            self.assertEqual(received_take, [f"TAKE/2 {active['vehicle']['control_session_id']}"])
-            self.assertEqual(received_cmds, ["AUV2/2 1 pad idle 50 -80 100 -100"])
+            self.assertEqual(received_take, [f"TAKE/3 {active['vehicle']['control_session_id']}"])
+            self.assertEqual(received_cmds, ["AUV2/3 1 pad steer 50 -80 100 -100 0 0"])
             self.assertTrue(active["auv_manual"]["running"])
             self.assertFalse(active["auv_manual"]["restart_required"])
             self.assertIsNone(active["auv_manual"]["error"])
@@ -1062,7 +1433,7 @@ class DryExecutePreconnect(unittest.TestCase):
             self.assertTrue(_wait_until(
                 lambda: read_decorated().get("auv_manual", {}).get("restart_required") is True))
             ended = read_decorated()
-            self.assertEqual(received_cmds[1], "AUV2/2 2 pad lost 0 0 0 0")
+            self.assertEqual(received_cmds[1], "AUV2/3 2 pad lost 0 0 0 0 0 0")
             self.assertFalse(ended["auv_manual"]["running"])
             self.assertTrue(ended["auv_manual"]["restart_required"])
             self.assertFalse(ended["auv_manual"]["stop_confirmed"])
@@ -1129,7 +1500,7 @@ class DryExecutePreconnect(unittest.TestCase):
             try:
                 link.start()
                 self.assertTrue(_wait_until(
-                    lambda: (read_decorated().get("auv_manual") or {}).get("error") == "等待指定手柄上线并松开使能回中"))
+                    lambda: (read_decorated().get("auv_manual") or {}).get("error") == "等待手柄上线、双杆回中并松开肩键和扳机"))
                 waiting = read_decorated()
                 self.assertEqual(waiting["auv_manual"]["transport"], "live")
                 self.assertFalse(waiting["auv_manual"]["restart_required"])
@@ -1192,11 +1563,11 @@ class DryExecutePreconnect(unittest.TestCase):
 
         def handle_manual(conn, index):
             if index == 1:
-                conn.sendall(b"BOAT/2 auv2-lab boot-1 dry\n")
+                conn.sendall(b"BOAT/3 auv2-lab boot-1 dry\n")
                 _read_line(conn)
-                conn.sendall(b"POLL/2 1\n")
+                conn.sendall(b"POLL/3 1\n")
                 _read_line(conn)
-                conn.sendall(b"ECHO/2 1 ready 0 0 0 0 0 0 0 0 blocked prestream 0 none\n")
+                conn.sendall(b"ECHO/3 1 ready 0 0 0 0 0 0 0 0 blocked prestream 0 none disarmed 0\n")
                 drop_control.wait(2.0)
 
         preview = _MutablePreview(GamepadSnapshot(0, connected=True))

@@ -63,6 +63,8 @@ def _match_running_core(data: dict) -> str:
     if data.get("gamepad_enabled") is not (needs_pad and _requested_flag("URGC_GAMEPAD_ENABLED", True)):
         return "mismatch"
     if expected["vehicle"] == "auv2":
+        if data.get("power_active"):
+            return "power_active"
         if data.get("manual_restart_required") is not False:
             return "ended"
     return "urgc"
@@ -211,13 +213,15 @@ class CoreController:
             if result == "urgc":
                 self._set_status("existing", "核心已在运行，正在打开网页。")
                 return True
-            if result in ("legacy", "mismatch", "ended"):
+            if result in ("legacy", "mismatch", "ended", "power_active"):
                 reason = {
                     "legacy": "已运行的旧版 URGC 无法核对艇型。",
                     "mismatch": "已运行的 URGC 与本次艇型、地址或手柄模式不一致。",
                     "ended": "本次操纵已结束，原后台只能继续看艇况。",
+                    "power_active": "已有 AUV2 动力会话。请先在原页面退出动力并核对停止回执。",
                 }[result]
-                self._fail(reason + "请在原管理窗口点「退出核心」，或在原终端按 Ctrl+C，再双击本入口。仅关网页无效。")
+                self._fail(reason if result == "power_active" else reason +
+                           "请在原管理窗口点「退出核心」，或在原终端按 Ctrl+C，再双击本入口。仅关网页无效。")
                 return False
             if result == "other" or time.monotonic() >= deadline:
                 break
@@ -247,6 +251,8 @@ class CoreController:
                             mode = {"pad": "Windows 手柄回显，槽位 " + str(profile["pad_index"]),
                                     "sim": "模拟输入回显", "off": "仅接收艇况",
                                     "dry": "独立空跑", "execute": "执行模式"}[profile["manual"]]
+                            if profile.get("power_button"):
+                                mode = f"手柄槽位 {profile['pad_index']} · 网页管理动力"
                             self._set_status("running", f"AUV2 · {profile['host']} · {mode}")
                         else:
                             mode = "允许手动控制" if profile["manual"] == "control" else "只读"

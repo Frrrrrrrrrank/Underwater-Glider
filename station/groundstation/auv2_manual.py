@@ -1,4 +1,4 @@
-"""URGC 的 AUV2 操纵端。一次显式启动只建立一条会话，网页不负责给艇续期。"""
+"""URGC 的 AUV2 操纵端。艇端只接收本机采样，网页只能申请或撤销动力会话。"""
 from __future__ import annotations
 
 from copy import deepcopy
@@ -24,52 +24,81 @@ U64_MAX = (1 << 64) - 1
 
 @dataclass(frozen=True)
 class Command:
-    """顺序为 LX、LY、RX、RY。输入在艇端只做一次死区和混控。"""
+    """双杆 LX、LY、RX、RY 和独立扳机 LT、RT。艇端完成死区和混控。"""
     action: str
     axes: tuple[int, int, int, int] = ZERO
+    triggers: tuple[int, int] = (0, 0)
 
     def __post_init__(self):
-        if self.action not in ("idle", "hold", "lost", "stop") or len(self.axes) != 4:
+        if self.action not in ("idle", "hold", "lost", "stop", "steer", "both", "shoulder", "disarm") or len(self.axes) != 4:
             raise ValueError("需要合法动作和四轴")
         if any(type(v) is not int or abs(v) > 1000 for v in self.axes):
             raise ValueError("轴值必须是 [-1000, 1000] 的整数")
-        if self.action in ("lost", "stop") and self.axes != ZERO:
+        if len(self.triggers) != 2 or any(type(v) is not int or not 0 <= v <= 1000 for v in self.triggers):
+            raise ValueError("扳机值必须是 [0, 1000] 的整数")
+        if self.action in ("lost", "stop", "disarm") and (self.axes != ZERO or any(self.triggers)):
             raise ValueError("停止和丢失输入必须清零")
 
 
 class PadReader:
     """只读选定槽位。短按停止、短暂拔出和松开使能都留有事件计数。"""
-    def __init__(self, preview, index: int = 0, clock=monotonic):
+    def __init__(self, preview, index: int = 0, clock=monotonic, *, direct=False, operator=False):
         if type(index) is not int or not 0 <= index <= 3:
             raise ValueError("需要固定的 XInput 槽位 0..3")
         self.preview, self.index, self.clock = preview, index, clock
         self._events = None
+        self.direct, self.operator = direct or operator, operator
 
     def __call__(self) -> Command:
         sample, running = self.preview.control_sample(self.index)
-        events = (sample.exit_seq, sample.loss_seq, sample.release_seq)
+        events = (sample.exit_seq, sample.loss_seq, sample.release_seq, sample.arm_break_seq)
         old = self._events or events
         self._events = events
-        if sample.button_x or events[0] != old[0]:
-            return Command("stop")
         axes = (sample.left_x, sample.forward, sample.right_x, sample.right_y)
+        triggers = (sample.left_trigger, sample.right_trigger)
+        # 回显可以由短按 X 终止，即使采样同时过期。执行通道遇到失联必须撤销整个会话。
+        if not self.direct and (sample.button_x or events[0] != old[0]):
+            return Command("stop")
         if (not running or sample.index != self.index or not sample.connected
                 or not 0 <= self.clock() - sample.sample_time < 0.100
-                or events[1] != old[1] or (events[2] != old[2] and sample.left_bumper)
-                or any(type(v) not in (float, int) or not isfinite(v) or abs(v) > 1 for v in axes)):
+                or events[1] != old[1]
+                or any(type(v) is not bool for v in (sample.left_bumper, sample.right_bumper, sample.button_x))
+                or any(type(v) not in (float, int) or not isfinite(v) or abs(v) > 1 for v in axes)
+                or any(type(v) not in (float, int) or not 0 <= v <= 1 for v in triggers)):
             return Command("lost")
-        return Command("hold" if sample.left_bumper else "idle", tuple(round(x * 1000) for x in axes))
+        if sample.button_x or events[0] != old[0]:
+            return Command("disarm" if self.operator else "steer")
+        scaled = tuple(round(x * 1000) for x in axes)
+        if not self.direct:
+            if events[2] != old[2] and sample.left_bumper:
+                return Command("lost")
+            return Command("hold" if sample.left_bumper else "idle", scaled)
+        # 只有已认证的执行通道传肩键。回显能够直接显示六轴输入，永远不能解锁。
+        action = "steer"
+        if self.operator and (sample.left_bumper or sample.right_bumper):
+            both = sample.left_bumper and sample.right_bumper
+            action = "both" if both and events[3] == old[3] else "shoulder"
+        return Command(action, scaled, tuple(round(x * 1000) for x in triggers))
 
 
-def _pad_wait_reason(command: Command) -> str | None:
-    """dry/execute 建链前只接受新鲜、松开使能且四轴在死区内的手柄输入。"""
-    if command.action == "idle" and all(abs(axis) <= DEADBAND for axis in command.axes):
+def pad_wait_reason(command: Command, *, reconnect: bool = False) -> str | None:
+    """手动重连只检查一次，空跑和执行持续等待。艇端独立检查回中和重新按下使能。"""
+    if (command.action in ("idle", "steer") and not any(command.triggers)
+            and all(abs(axis) <= DEADBAND for axis in command.axes)):
         return None
+    if command.action in ("stop", "disarm"):
+        return "请先松开 X"
+    if command.action in ("steer", "shoulder", "both"):
+        return "请松开 LB、RB 和两扳机，双杆回中"
+    if reconnect:
+        if command.action == "lost":
+            return "请检查本机手柄连接和槽位后重试"
+        return "请松开 LB，将两根摇杆回中后重试"
     if command.action == "hold":
         return "等待松开使能并四轴回中"
     if command.action == "idle":
         return "等待手柄四轴回中"
-    return "等待指定手柄上线并松开使能回中"
+    return "等待手柄上线、双杆回中并松开肩键和扳机"
 
 
 def demo_input(number: int) -> Command:
@@ -118,36 +147,43 @@ def sequence_of(line: str, previous: int, version: int) -> str:
 def parse_echo(line: str, seq: str, sent: Command, version: int) -> dict:
     """只配对，绝不从轴值反推回显。停止确认仅表示艇端撤销了命令。"""
     fields = line.split(" ")
-    if version not in (1, 2) or len(fields) != (15 if version == 2 else 11) or (
+    if version not in (1, 3) or len(fields) != (17 if version == 3 else 11) or (
             fields[:2] != ["ECHO/" + str(version), seq]):
         raise ValueError("回显和发送序号不一致")
     state = fields[2]
     execution = {}
-    if version == 2:
-        # 仅在双向证书连接上解析执行状态。首 8 路始终是请求，后四项单列实际门控
+    if version == 3:
+        # 仅在双向证书连接上解析执行状态。首 8 路始终是请求，附加字段单列实际门控
         # 和最近一次交给 ROS 的输入序号与类型。不能用它们推断 PWM 或桨的转速。
-        permission, reason, last, kind = fields[11:]
+        permission, reason, last, kind, lock_state, held = fields[11:]
         if (permission not in ("blocked", "enabled") or not re.fullmatch(r"[a-z_]{1,48}", reason)
                 or not re.fullmatch(r"0|[1-9][0-9]{0,19}", last) or int(last) >= int(seq)
                 or kind not in ("none", "zero", "drive") or (kind == "none") != (last == "0")
-                or (permission == "enabled" and state != "active")):
+                or lock_state not in ("armed", "disarmed", "unknown")
+                or not re.fullmatch(r"0|[1-9][0-9]{0,3}", held) or int(held) > 2000
+                or (int(held) and (reason != "holding" or sent.action != "both"))
+                or (permission == "enabled" and (state != "active" or lock_state != "armed"
+                                                 or sent.action != "steer" or reason != "active"))):
             raise ValueError("执行门控或已发布序号不合法")
         execution = {"output_enabled": permission == "enabled", "output_reason": reason,
-                     "published_sequence": last, "published_kind": kind}
+                     "published_sequence": last, "published_kind": kind,
+                     "lock_state": lock_state, "held_ms": int(held)}
     allowed = {"hold": ("neutral", "active"), "idle": ("neutral", "ready"),
+               "steer": ("ready", "active", "neutral"), "shoulder": ("neutral",),
+               "both": ("neutral",), "disarm": ("neutral",),
                "stop": ("stopped",), "lost": ("lost",)}
-    terminated = version == 2 and state in ("lost", "stopped")
-    if (state not in allowed[sent.action] and not (version == 2 and state == "stopped")) or any(
+    terminated = version == 3 and state in ("lost", "stopped")
+    if (state not in allowed[sent.action] and not (version == 3 and state == "stopped")) or any(
             not re.fullmatch(r"-?(0|[1-9][0-9]{0,3})", v) for v in fields[3:11]):
         raise ValueError("回显状态或通道格式错误")
     values = list(map(int, fields[3:11]))
     if any(abs(x) > 1000 for x in values) or (state != "active" and any(values)):
         raise ValueError("回显越界或撤销时有非零意图")
-    if state == "ready" and any(abs(x) > DEADBAND for x in sent.axes):
+    if state == "ready" and (any(abs(x) > DEADBAND for x in sent.axes) or any(sent.triggers)):
         raise ValueError("未回中却报告就绪")
     return {"sent_sequence": seq, "sequence": fields[1], "action": sent.action,
-            "state": state, "axes": list(sent.axes), "thrusters": values,
-            "stop_confirmed": state == "stopped", "terminal": terminated or state == "stopped",
+            "state": state, "axes": list(sent.axes), "triggers": list(sent.triggers), "thrusters": values,
+            "stop_confirmed": sent.action == "stop" and state == "stopped", "terminal": terminated or state == "stopped",
             **execution}
 
 
@@ -155,15 +191,24 @@ class ManualClient:
     """由已确认的艇况会话拥有。断开或换艇后结束，不自动重新取得操纵。"""
     def __init__(self, host: str, port: int, session: str, current: Callable[[], bool],
                  *, reader: PadReader | None = None, tls: ssl.SSLContext | None = None,
-                 vehicle_id: str = "", boot_id: str = "", simulation=demo_input, target="dry"):
+                 vehicle_id: str = "", boot_id: str = "", simulation=demo_input, target="dry",
+                 replace_preview: ManualClient | None = None):
         if target not in ("dry", "live") or (target == "live" and not tls):
             raise ValueError("真实执行必须走显式选择的专用连接")
         self._target = target
         if tls is not None and (not isinstance(reader, PadReader) or not vehicle_id or not boot_id
                                 or tls.verify_mode != ssl.CERT_REQUIRED or not tls.check_hostname):
             raise ValueError("执行连接必须校验艇端身份并使用手柄")
+        if replace_preview is not None and (target != "live" or replace_preview._tls is not None):
+            raise ValueError("只能从回显切入实艇执行")
+        self._previous = replace_preview
+        self._from_button = replace_preview is not None
+        self.take_sent = False
+        self.exit_locked = False
         self._host, self._port, self._current = host, port, current
         self._reader, self._tls, self._sim = reader, tls, simulation
+        if tls is not None:
+            reader.direct = reader.operator = True
         self._vehicle_id, self._boot_id = vehicle_id, boot_id
         self.session, self.control_session = session, uuid4().hex
         self._stop = threading.Event()
@@ -173,19 +218,23 @@ class ManualClient:
         self._received = 0.0
         self._error = None
         self._end_reason = None
-        self._waiting = "等待指定手柄上线并松开使能回中" if tls is not None else "正在连接艇端回显"
+        self._stop_cause = None
+        self._waiting = "等待手柄上线、双杆回中并松开肩键和扳机" if tls is not None else "正在连接艇端回显"
         self._count = 0
 
     def start(self):
         self._thread.start()
 
-    def request_stop(self):
+    def request_stop(self, cause=None):
+        if cause is not None:
+            with self._lock:
+                self._stop_cause = self._stop_cause or cause
         self._stop.set()
 
     def stop(self):
         self.request_stop()
         if self._thread.ident is not None:
-            self._thread.join(1.5)
+            self._thread.join(2.8 if self._from_button else 1.5)
 
     @property
     def shutdown_pending(self):
@@ -200,7 +249,7 @@ class ManualClient:
                     frame = None
             alive = self._thread.is_alive()
             waiting = self._waiting if alive else None
-            end_reason = self._end_reason or (self._last.get("output_reason", self._last["state"])
+            end_reason = self._end_reason or (self._stop_cause if not alive else None) or (self._last.get("output_reason", self._last["state"])
                                               if self._last and self._last["terminal"] else self._error)
             return ({"echo": frame, "error": waiting or self._error, "count": self._count,
                      "end_reason": end_reason,
@@ -222,14 +271,18 @@ class ManualClient:
                         self._end_reason = "telemetry_disconnected"
                 return False
             command = self._reader()
-            if command.action == "stop":
+            if command.action in ("stop", "disarm"):
                 with self._lock:
                     self._waiting = None
                     self._end_reason = "operator_stop"
                 self._stop.set()
                 LOGGER.info("AUV2 操纵尚未连接，收到手柄停止请求，已取消本轮接管。")
                 return False
-            reason = _pad_wait_reason(command)
+            reason = pad_wait_reason(command)
+            if reason and self._from_button:
+                # 操作员点击时已经检查过一次。之后如果掉线、按住使能或离开中位，
+                # 取消本次授权，不能等到手柄重新插入或恢复中位就继续执行。
+                raise ValueError("接入期间手柄状态已变化，请松开肩键和扳机、双杆回中后重新确认")
             if reason is None:
                 if self._stop.is_set() or not self._current():
                     with self._lock:
@@ -251,6 +304,12 @@ class ManualClient:
         try:
             address = (self._host, self._port)
             if self._tls is not None:
+                if self._previous is not None:
+                    # 等待在本线程内完成。艇况接收与网页退出请求不能被 join 阻塞。
+                    self._previous.stop()
+                    if self._previous.shutdown_pending:
+                        raise RuntimeError("旧回显还未退出，本次动力连接已取消")
+                    self._previous = None
                 # dry / execute 始终只试一次。不得在握手、接管或断线后重试。
                 if not self._wait_pad_ready():
                     return
@@ -281,7 +340,7 @@ class ManualClient:
                         connection = socket.create_connection(address, timeout=0.5)
                     except OSError as exc:
                         with self._lock:
-                            self._waiting = f"回显端口 {self._port} 未连通，正在重试。检查 echo:=true，若重启网关也要重启 URGC"
+                            self._waiting = f"回显端口 {self._port} 未连通，正在重试。请检查艇端 echo:=true"
                         LOGGER.debug("AUV2 首次连接 %s:%d 失败：%s", *address, exc)
                         continue
                     break
@@ -296,12 +355,16 @@ class ManualClient:
                         # 证书与艇号对应。握手再绑定这次艇况启动标识和新操纵会话。
                         lines = LineReader(secure)
                         hello = lines.read(monotonic() + 0.5, 256)
-                        if hello != f"BOAT/2 {self._vehicle_id} {self._boot_id} {self._target}" or lines.buffer:
-                            raise ValueError("执行端和艇况身份不符")
+                        if hello != f"BOAT/3 {self._vehicle_id} {self._boot_id} {self._target}" or lines.buffer:
+                            raise ValueError("执行端艇号、启动标识或空跑/实桨模式不符")
+                        if self._from_button and not self._wait_pad_ready():
+                            return
                         if not self._current() or self._stop.is_set():
                             raise ValueError("操纵握手时艇况会话已失效")
-                        secure.sendall(f"TAKE/2 {self.control_session}\n".encode("ascii"))
-                        self._exchange(secure, 2, lines)
+                        # 发送异常也可能已有部分字节送达。此后若没有停止回执，按未确认处理。
+                        self.take_sent = True
+                        secure.sendall(f"TAKE/3 {self.control_session}\n".encode("ascii"))
+                        self._exchange(secure, 3, lines)
                 else:
                     self._exchange(sock, 1, LineReader(sock))
         except Exception as exc:
@@ -313,6 +376,7 @@ class ManualClient:
     def _exchange(self, sock, version, lines):
         source = "pad" if self._reader else "sim"
         previous = 0
+        exiting_at = None
         deadline = monotonic() + LIMIT_S
         while True:
             seq = sequence_of(lines.read(deadline), previous, version)
@@ -320,10 +384,20 @@ class ManualClient:
                 raise ValueError("发送前收到预先生成的应答")
             previous = int(seq)
             request = self._reader() if self._reader else self._sim(self._count)
-            telemetry_stale = not self._stop.is_set() and not self._current()
-            if self._stop.is_set() or telemetry_stale:
+            telemetry_stale = not self._current()
+            if (version == 3 and self._from_button and self._stop.is_set()
+                    and not self.exit_locked and not telemetry_stale):
+                # 退出先锁再断。只发零输入，最多等一次命令窗口，失败时保留未确认。
+                if exiting_at is None:
+                    exiting_at = monotonic()
+                request = Command("disarm" if monotonic() - exiting_at < 2.1 else "stop")
+            elif self._stop.is_set() or telemetry_stale:
                 request = Command("stop")
-            axes = " ".join(map(str, request.axes))
+            values = request.axes
+            if version == 3 or request.action == "steer":
+                values += request.triggers
+            axes = " ".join(map(str, values))
+            # 整帧只有一次应答，X 的 disarm 不结束 TCP。
             payload = f"AUV2/{version} {seq} {source} {request.action} {axes}\n".encode("ascii")
             sent = monotonic()
             if sent >= deadline:
@@ -333,10 +407,15 @@ class ManualClient:
             sent_ns = perf_counter_ns()
             sock.sendall(payload)
             deadline = sent + LIMIT_S
-            echo = parse_echo(lines.read(deadline, 192 if version == 2 else 128),
+            echo = parse_echo(lines.read(deadline, 192 if version == 3 else 128),
                               seq, request, version)
-            if version == 2 and self._target == "dry" and echo["published_kind"] != "none":
-                raise ValueError("空跑连接不应回报真实发布")
+            if version == 3 and self._target == "dry":
+                if echo["published_kind"] != "none":
+                    raise ValueError("空跑连接不应回报真实发布")
+                # 空跑与执行复用同一个艇端门控。空跑的 enabled 仅是计算结果。
+                echo["output_enabled"] = False
+            if exiting_at is not None and request.action == "disarm":
+                self.exit_locked = echo.get("output_reason") == "disarmed" and echo.get("lock_state") == "disarmed"
             received = monotonic()
             echo.update(source=source, session_id=self.session, control_session_id=self.control_session,
                         response_ms=round((perf_counter_ns() - sent_ns) / 1e6, 3))
@@ -344,7 +423,7 @@ class ManualClient:
                 self._last, self._received = echo, received
                 self._count += 1
                 # 保留停止确认和它的触发原因。150 ms 艇况中断与操作者主动按 X 分开显示。
-                if telemetry_stale and version == 1 and echo["stop_confirmed"]:
+                if telemetry_stale and echo["stop_confirmed"]:
                     self._end_reason = "telemetry_stale"
             if echo["terminal"]:
                 LOGGER.info("AUV2 已撤销操纵，序号 %s，原因 %s。", seq,

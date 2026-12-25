@@ -1,6 +1,6 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
-rem Connect to the Jetson from this Windows PC. No actuator output.
+rem Start with preview only. Live takeover requires a separate local operator action.
 set "URGC_VEHICLE=auv2"
 set "URGC_CONTROL_ENABLED=0"
 set "URGC_DEVICE_LINK_ENABLED=1"
@@ -19,5 +19,5 @@ if not "%~1"=="" if /i not "%~1"=="pad" if /i not "%~1"=="sim" if /i not "%~1"==
 )
 if /i "%~1"=="sim" set "URGC_AUV2_MANUAL=sim"
 if /i "%~1"=="off" set "URGC_AUV2_MANUAL=off"
-call "%~dp0URGC.cmd" auv2
+call "%~dp0URGC.cmd" auv2 power-button
 exit /b %errorlevel%

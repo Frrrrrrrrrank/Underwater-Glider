@@ -7,6 +7,7 @@ import json
 import logging
 from math import isfinite
 import os
+from pathlib import Path
 import re
 import socket
 import ssl
@@ -14,13 +15,14 @@ from threading import Event, Lock, Thread
 from time import monotonic
 from uuid import uuid4
 
-from .auv2_manual import ManualClient, PadReader, U64_MAX
+from .auv2_manual import ManualClient, PadReader, U64_MAX, pad_wait_reason
 from .models import LinkStatus
 from .session_recorder import disabled_recording_snapshot
 
 LOGGER = logging.getLogger(__name__)
 TOPICS = {"auv_estimator": 250, "auv_attitude": 250, "auv_pressure": 250, "auv_depth": 250}
 MAX_FRAME = 16384
+POWER_PORT = 17883
 ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}")
 
 
@@ -33,6 +35,7 @@ class Settings:
     manual: str = "off"
     manual_port: int = 17882
     index: int = 0
+    power_button: bool = False
 
     def __post_init__(self):
         ip = IPv4Address(self.host)
@@ -44,6 +47,9 @@ class Settings:
             raise ValueError("操纵模式必须是 off/sim/pad/dry/execute")
         if self.manual == "execute" and (self.origin != "live" or self.manual_port == 17882):
             raise ValueError("执行模式只能接本艇 live 专用端口")
+        if self.power_button and (self.manual != "pad" or self.origin != "live"
+                                  or POWER_PORT in (self.port, self.manual_port)):
+            raise ValueError("网页动力入口仅供实艇手柄，回显与执行端口必须分离")
         if not 0 <= self.index <= 3 or self.manual_port == self.port or any(
                 not 1024 <= port <= 65535 for port in (self.port, self.manual_port)):
             raise ValueError("手柄编号或 TCP 端口配置不合法")
@@ -51,23 +57,29 @@ class Settings:
     @classmethod
     def from_env(cls):
         manual = os.getenv("URGC_AUV2_MANUAL", "off")
+        # 旧终端遗留的环境变量不能绕过本轮网页确认。只允许网页把 pad 切到 live。
+        if manual == "execute":
+            raise ValueError("不能直接启动动力连接，请用 URGC-AUV2.cmd 在网页确认")
         return cls(host=os.environ["URGC_AUV2_HOST"], vehicle_id=os.environ["URGC_AUV2_ID"],
                    origin=os.getenv("URGC_AUV2_ORIGIN", "live"),
                    port=int(os.getenv("URGC_AUV2_PORT", "8810")), manual=manual,
                    manual_port=int(os.getenv("URGC_AUV2_MANUAL_PORT",
                                              "17883" if manual in ("dry", "execute") else "17882")),
-                   index=int(os.getenv("URGC_AUV2_PAD", "0")))
+                   index=int(os.getenv("URGC_AUV2_PAD", "0")),
+                   power_button=os.getenv("URGC_AUV2_POWER_BUTTON") == "1")
 
     def launch_profile(self) -> dict:
         """供本机启动器逐项比对。只返回公开连接参数，不传证书路径或私钥。"""
         return {"vehicle": "auv2", "vehicle_id": self.vehicle_id, "origin": self.origin,
                 "host": self.host, "port": self.port, "manual": self.manual,
-                "manual_port": self.manual_port, "pad_index": self.index}
+                "manual_port": self.manual_port, "pad_index": self.index,
+                "power_button": self.power_button}
 
     def idle_manual_status(self) -> dict:
         """即使关闭手柄或还没收到艇况，界面也能区分当前选项和操纵链路状态。"""
         transport = {"execute": "live", "dry": "dry", "off": "off"}.get(self.manual, "preview")
         return {"mode": self.manual, "pad_index": self.index, "transport": transport,
+                "attempt": 0, "can_connect": False,
                 "running": False, "restart_required": False, "stop_confirmed": False,
                 "error": None, "end_reason": None, "count": 0, "stop_requested": False}
 
@@ -135,28 +147,53 @@ def parse_frame(raw: bytes, cfg: Settings) -> dict:
     return frame
 
 
+def operator_context(vehicle_id=None):
+    """仅在互认证通过时建立动力连接，不使用回显端口兜底。"""
+    keys = ("URGC_AUV2_CA", "URGC_AUV2_CERT", "URGC_AUV2_KEY")
+    if vehicle_id and not any(key in os.environ for key in keys):
+        folder = Path(os.environ["LOCALAPPDATA"]) / "URGC" / "certs" / vehicle_id
+        ca, cert, private = folder / "ca.pem", folder / "operator-lab.pem", folder / "operator-lab.key"
+    else:
+        # 不混用不同来源的证书组。显式配置缺少任意一项时只允许回显。
+        ca, cert, private = (os.environ[key] for key in keys)
+    context = ssl.create_default_context(cafile=ca)
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    context.load_cert_chain(cert, private, password=lambda: b"")
+    return context
+
+
 class Auv2Link:
-    """断线自动恢复只读艇况。一次启动至多取一次操纵，重连须人工重新启动操纵端。"""
+    """艇况和双击入口的只读回显可恢复。执行连接始终逐次人工确认。"""
     def __init__(self, store, cfg: Settings, preview):
         self._store, self.cfg, self._preview = store, cfg, preview
         self._stop = Event()
         self._lock = Lock()
         self._manual = None
+        self._attempt = 0
         self._session = None
+        self._boot = None
         self._latest = 0.0
         self._thread = Thread(target=self._run, daemon=True, name="auv2-telemetry")
         self._tls = None
+        self._power_tls = None
+        self._power = None
+        self._outcome = None
+        self._last_reason = None
+        self._retry_at = 0.
         if cfg.manual in ("dry", "execute"):
-            # 使用实验室为这艘艇签发的专用证书。任何校验失败都不降级为明文。
-            self._tls = ssl.create_default_context(cafile=os.environ["URGC_AUV2_CA"])
-            self._tls.minimum_version = ssl.TLSVersion.TLSv1_3
-            self._tls.load_cert_chain(os.environ["URGC_AUV2_CERT"], os.environ["URGC_AUV2_KEY"])
+            self._tls = operator_context()
+        elif cfg.power_button:
+            try:
+                self._power_tls = operator_context(cfg.vehicle_id)
+            except (KeyError, OSError, ValueError):
+                LOGGER.warning("本机 AUV2 证书未就绪，保留艇况和回显。")
 
     def start(self):
         self._thread.start()
 
     def stop(self):
-        self._stop.set()
+        with self._lock:
+            self._stop.set()
         if self._thread.ident is not None:
             self._thread.join(2.0)
         if self._manual:
@@ -172,19 +209,141 @@ class Auv2Link:
 
     def _current(self, session):
         with self._lock:
-            return (not self._stop.is_set() and self._session == session
-                    and 0 <= monotonic() - self._latest < 0.150)
+            return self._fresh_locked(session)
+
+    def _fresh_locked(self, session):
+        return (not self._stop.is_set() and session is not None and self._session == session
+                and 0 <= monotonic() - self._latest < 0.150)
+
+    def _start_manual_locked(self, session, reader):
+        """首次连接与手动重连走同一构造路径。新线程首次检查艇况前会等本锁释放。"""
+        manual = ManualClient(
+            self.cfg.host, self.cfg.manual_port, session, lambda: self._current(session),
+            reader=reader, tls=self._tls, vehicle_id=self.cfg.vehicle_id, boot_id=self._boot,
+            target="live" if self.cfg.manual == "execute" else "dry")
+        manual.start()
+        # 从不清空旧引用，否则下一帧艇况会把退出误认为首次连接。
+        self._manual = manual
+        self._attempt += 1
+        self._retry_at = monotonic() + 1.
+
+    def reconnect_pad(self, session: str, attempt: int) -> int:
+        """只替换已退出的回显线程。页面不能选择艇、地址、输入来源或执行模式。"""
+        if self.cfg.power_button or self.cfg.manual not in ("pad", "sim") or self._tls is not None:
+            raise ValueError("当前模式不支持网页重连")
+        with self._lock:
+            if not self._fresh_locked(session):
+                raise ValueError("艇况已变化或中断，请等艇况恢复后再连接")
+            if self._manual is None or self._attempt != attempt:
+                raise ValueError("连接状态已更新，请查看当前回显")
+            if self._manual.shutdown_pending:
+                raise ValueError("上一轮连接还未退出")
+            reader = None
+            if self.cfg.manual == "pad":
+                # 本机仅读已有的 XInput 快照。沿用这个 reader，防止检查后短按 X 被漏掉。
+                reader = PadReader(self._preview, self.cfg.index)
+                reason = pad_wait_reason(reader(), reconnect=True)
+                if reason:
+                    raise ValueError(reason)
+            if not self._fresh_locked(session):
+                raise ValueError("艇况超过 150 ms 未更新，请等艇况恢复")
+            self._start_manual_locked(session, reader)
+            LOGGER.info("操作员重新连接 AUV2 %s 回显，第 %d 次。", self.cfg.manual, self._attempt)
+            return self._attempt
+
+    def _settle_locked(self):
+        """保存执行通道的独立结论，随后恢复的普通回显没有权力清除它。"""
+        power = self._power
+        if not power or power.shutdown_pending:
+            return
+        state = power.snapshot()
+        echo = state.get("echo") or {}
+        if not power.take_sent:
+            # 连接失败没有提供新的锁态证据，不能清除上一轮尚未确认的告警。
+            if self._outcome != "unconfirmed":
+                self._outcome = "not_connected"
+        elif (power.exit_locked and echo.get("stop_confirmed")
+              and echo.get("lock_state") == "disarmed"):
+            self._outcome = "locked"
+        else:
+            self._outcome = "unconfirmed"
+        self._last_reason = state.get("end_reason")
+        self._manual = self._power = None
+        self._retry_at = 0.
+        LOGGER.info("本轮动力连接结束 %s，%s", self._outcome, self._last_reason)
+
+    def _power_blocker_locked(self, session, reader):
+        if not self.cfg.power_button or self._power is not None:
+            return "当前不可接入动力"
+        if not self._power_tls:
+            return "请配置本机操作证书后重启后台"
+        if not self._fresh_locked(session) or not self._manual or self._manual.session != session:
+            return "等待本艇遥测更新"
+        return pad_wait_reason(reader(), reconnect=True)
+
+    def connect_power(self, session: str, attempt: int) -> ManualClient:
+        """网页只能确认当前一轮回显。手柄槽位、接收 IP 和执行模式都取固定的本机配置。"""
+        with self._lock:
+            self._settle_locked()
+            if self._attempt != attempt or attempt < 1:
+                raise ValueError("回显会话已变化，请重新确认")
+            reader = PadReader(self._preview, self.cfg.index, operator=True)
+            reason = self._power_blocker_locked(session, reader)
+            if reason:
+                raise ValueError(reason)
+            power = ManualClient(
+                self.cfg.host, POWER_PORT, session, lambda: self._current(session),
+                reader=reader, tls=self._power_tls, vehicle_id=self.cfg.vehicle_id,
+                boot_id=self._boot, target="live", replace_preview=self._manual)
+            self._manual.request_stop()
+            power.start()
+            self._power = self._manual = power
+            self._attempt += 1
+            LOGGER.info("操作员确认本轮动力连接 %s", power.control_session)
+            return power
+
+    def exit_power(self, owner=None):
+        # 即使艇况已经超时，也不能阻止操作员主动退出。旧网页关闭不能停止新会话。
+        with self._lock:
+            if self._power is not None and (owner is None or self._power is owner):
+                self._power.request_stop("operator_exit")
+
+    def _power_snapshot_locked(self, session):
+        phase, reason = "preview", None
+        echo = {}
+        if self._power:
+            state = self._power.snapshot()
+            echo = state["echo"] or {}
+            phase = "stopping" if state["stop_requested"] else "connected" if echo else "connecting"
+            reason = echo.get("output_reason")
+        else:
+            reader = PadReader(self._preview, self.cfg.index, operator=True)
+            reason = self._power_blocker_locked(session, reader)
+        return dict(phase=phase, reason=reason, attempt=self._attempt,
+                    can_start=phase == "preview" and reason is None,
+                    outcome=self._outcome, last_reason=self._last_reason,
+                    lock_state=echo.get("lock_state", "unknown"), held_ms=echo.get("held_ms", 0))
 
     def decorate(self, snapshot):
         """只向对应 REST/WS 快照附加同会话回显，防止旧线程把数据串给新连接。"""
         identity = snapshot.get("vehicle")
-        manual = self._manual
+        with self._lock:
+            self._settle_locked()
+            if self.cfg.power_button:
+                snapshot["auv_power"] = self._power_snapshot_locked(
+                    identity.get("session_id") if identity else None)
+            manual, attempt = self._manual, self._attempt
+            mode = "execute" if self._power else self.cfg.manual
+            can_connect = bool(not self.cfg.power_button and self.cfg.manual in ("pad", "sim") and self._tls is None
+                               and manual and not manual.shutdown_pending and identity
+                               and self._fresh_locked(identity["session_id"]))
         if not manual:
             snapshot["auv_manual"] = self.cfg.idle_manual_status()
             snapshot["auv_echo"] = None
             return
         state, waiting = manual.state_snapshot()
-        state.update(mode=self.cfg.manual, pad_index=self.cfg.index)
+        state.update(mode=mode, pad_index=self.cfg.index,
+                     attempt=attempt, can_connect=can_connect)
         echo = state.pop("echo")
         stop_confirmed = bool(echo and echo["stop_confirmed"])
         if not identity or identity["session_id"] != manual.session:
@@ -194,6 +353,8 @@ class Auv2Link:
             snapshot["auv_echo"] = None
             snapshot["auv_manual"] = {
                 **self.cfg.idle_manual_status(), "restart_required": True,
+                "mode": mode, "transport": state["transport"],
+                "attempt": attempt, "can_connect": can_connect,
                 "stop_confirmed": stop_confirmed,
                 "end_reason": state["end_reason"] or "telemetry_disconnected",
             }
@@ -236,11 +397,12 @@ class Auv2Link:
                 error = str(exc) or type(exc).__name__
             finally:
                 with self._lock:
-                    self._session = None
+                    self._session = self._boot = None
+                    manual = self._manual
                 # 先撤掉旧会话，停止回执即使晚到也不能赋给下一次连接。
                 self._store.set_link(LinkStatus.DISCONNECTED, peer=peer, last_error=error)
-                if self._manual:
-                    self._manual.stop()
+                if manual:
+                    manual.stop()
             if self._stop.wait(0.5):
                 break
         self._store.set_link(LinkStatus.STOPPED)
@@ -273,14 +435,16 @@ class Auv2Link:
                 if not self._store.publish_auv2(identity, frame["samples"]):
                     raise ValueError("艇况会话已失效")
                 with self._lock:
-                    self._latest, self._session = now, session
-                if self.cfg.manual != "off" and self._manual is None and not self._stop.is_set():
-                    reader = None if self.cfg.manual == "sim" else PadReader(self._preview, self.cfg.index)
-                    manual = ManualClient(
-                        self.cfg.host, self.cfg.manual_port, session, lambda: self._current(session),
-                        reader=reader, tls=self._tls, vehicle_id=self.cfg.vehicle_id, boot_id=boot,
-                        target="live" if self.cfg.manual == "execute" else "dry")
-                    manual.start()
-                    self._manual = manual
+                    if self._power and self._session and now - self._latest >= .150:
+                        self._power.request_stop("telemetry_stale")
+                    self._settle_locked()
+                    self._latest, self._session, self._boot = now, session, boot
+                    if (self.cfg.power_button and not self._power and self._manual
+                            and not self._manual.shutdown_pending and now >= self._retry_at):
+                        self._manual = None
+                    if self.cfg.manual != "off" and self._manual is None and not self._stop.is_set():
+                        reader = None if self.cfg.manual == "sim" else PadReader(
+                            self._preview, self.cfg.index, direct=self.cfg.power_button)
+                        self._start_manual_locked(session, reader)
             if len(buf) > MAX_FRAME:
                 raise ValueError("艇况行过长")
