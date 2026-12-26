@@ -212,6 +212,7 @@ def create_app(
                 return
             await ws.accept()
             owner = None
+            incoming = None
             try:
                 text = await asyncio.wait_for(ws.receive_text(), timeout=2.)
                 body = json.loads(text) if len(text) <= 240 else None
@@ -220,22 +221,29 @@ def create_app(
                 session, attempt = body["session_id"], body["attempt"]
                 if not isinstance(session, str) or not session or type(attempt) is not int or attempt < 1:
                     raise ValueError("艇况或回显编号无效")
-                # 只启动线程，不在事件循环里做 TLS、磁盘或网络等待。
-                owner = link_manager.connect_power(session, attempt)
+                # 网页收到 accepted 才会发送 keep。在读文件期间关闭或退出，
+                # 要取消这次确认，不能等读完再开一个无人持有的动力会话。
+                incoming = asyncio.create_task(ws.receive_text())
+                owner = await link_manager.connect_power(session, attempt, cancelled=incoming.done)
                 await ws.send_json({"accepted": True})
                 while owner.shutdown_pending:
                     # 关闭页面或丢失网页连接也退出。此心跳只维持页面，不替代艇端 150 ms 检查。
-                    event = await asyncio.wait_for(ws.receive_text(), timeout=2.)
+                    event = await asyncio.wait_for(incoming, timeout=2.)
                     if event != "keep":
                         break
+                    incoming = asyncio.create_task(ws.receive_text())
             except (WebSocketDisconnect, asyncio.TimeoutError, KeyError, RuntimeError):
                 return
             except (ValueError, RecursionError) as exc:
                 reason = str(exc) if type(exc) is ValueError else "动力连接请求格式错误"
-                await ws.send_json({"error": reason})
+                if incoming is None or not incoming.done():
+                    await ws.send_json({"error": reason})
             finally:
                 if owner is not None:
                     link_manager.exit_power(owner)
+                if incoming is not None:
+                    incoming.cancel()
+                    await asyncio.gather(incoming, return_exceptions=True)
                 try:
                     await ws.close()
                 except (WebSocketDisconnect, RuntimeError):

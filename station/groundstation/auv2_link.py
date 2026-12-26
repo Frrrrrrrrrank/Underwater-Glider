@@ -1,6 +1,8 @@
 """Jetson 主动推送艇况。URGC 只接收这一条流，操纵走另一条会话。"""
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 from ipaddress import IPv4Address
 import json
@@ -175,18 +177,13 @@ class Auv2Link:
         self._latest = 0.0
         self._thread = Thread(target=self._run, daemon=True, name="auv2-telemetry")
         self._tls = None
-        self._power_tls = None
+        self._preparing: PadReader | None = None
         self._power = None
         self._outcome = None
         self._last_reason = None
         self._retry_at = 0.
         if cfg.manual in ("dry", "execute"):
             self._tls = operator_context()
-        elif cfg.power_button:
-            try:
-                self._power_tls = operator_context(cfg.vehicle_id)
-            except (KeyError, OSError, ValueError):
-                LOGGER.warning("本机 AUV2 证书未就绪，保留艇况和回显。")
 
     def start(self):
         self._thread.start()
@@ -273,38 +270,65 @@ class Auv2Link:
         LOGGER.info("本轮动力连接结束 %s，%s", self._outcome, self._last_reason)
 
     def _power_blocker_locked(self, session, reader):
+        # 这个函数也用于高频页面快照。这里只看内存，不读盘或缓存上次的证书结果。
         if not self.cfg.power_button or self._power is not None:
             return "当前不可接入动力"
-        if not self._power_tls:
-            return "请配置本机操作证书后重启后台"
         if not self._fresh_locked(session) or not self._manual or self._manual.session != session:
             return "等待本艇遥测更新"
         return pad_wait_reason(reader(), reconnect=True)
 
-    def connect_power(self, session: str, attempt: int) -> ManualClient:
-        """网页只能确认当前一轮回显。手柄槽位、接收 IP 和执行模式都取固定的本机配置。"""
+    def _check_power_locked(self, session: str, attempt: int, reader: PadReader) -> None:
+        self._settle_locked()
+        if self._attempt != attempt or attempt < 1:
+            raise ValueError("回显会话已变化，请重新确认")
+        reason = self._power_blocker_locked(session, reader)
+        if reason:
+            raise ValueError(reason)
+
+    async def connect_power(self, session: str, attempt: int, *,
+                            cancelled: Callable[[], bool] | None = None) -> ManualClient:
+        """每次人工确认都重读本机文件。只有本轮检查通过，才结束原来的普通回显。"""
+        reader = PadReader(self._preview, self.cfg.index, operator=True)
         with self._lock:
-            self._settle_locked()
-            if self._attempt != attempt or attempt < 1:
-                raise ValueError("回显会话已变化，请重新确认")
-            reader = PadReader(self._preview, self.cfg.index, operator=True)
-            reason = self._power_blocker_locked(session, reader)
-            if reason:
-                raise ValueError(reason)
-            power = ManualClient(
-                self.cfg.host, POWER_PORT, session, lambda: self._current(session),
-                reader=reader, tls=self._power_tls, vehicle_id=self.cfg.vehicle_id,
-                boot_id=self._boot, target="live", replace_preview=self._manual)
-            self._manual.request_stop()
-            power.start()
-            self._power = self._manual = power
-            self._attempt += 1
-            LOGGER.info("操作员确认本轮动力连接 %s", power.control_session)
-            return power
+            self._check_power_locked(session, attempt, reader)
+            if self._preparing is not None:
+                raise ValueError("正在检查本轮动力连接")
+            self._preparing = reader
+        try:
+            # 只把文件读取交给工作线程。磁盘慢时艇况、回显和退出都应继续响应。
+            # 加载失败不复用上次的身份，网页也不接收路径、私钥或底层异常。
+            try:
+                tls = await asyncio.to_thread(operator_context, self.cfg.vehicle_id)
+            except (FileNotFoundError, KeyError):
+                raise ValueError("本机缺少操作证书或私钥，补齐后再点「连接动力」") from None
+            except (OSError, ValueError):
+                raise ValueError("本机操作证书或私钥读取失败，请检查文件后重试") from None
+
+            with self._lock:
+                if self._preparing is not reader or (cancelled and cancelled()):
+                    raise ValueError("已取消本次动力连接")
+                # 复用同一个 reader 才能识别读文件期间短按 X 或拔插手柄的事件。
+                self._check_power_locked(session, attempt, reader)
+                power = ManualClient(
+                    self.cfg.host, POWER_PORT, session, lambda: self._current(session),
+                    reader=reader, tls=tls, vehicle_id=self.cfg.vehicle_id,
+                    boot_id=self._boot, target="live", replace_preview=self._manual)
+                self._manual.request_stop()
+                power.start()
+                self._power = self._manual = power
+                self._attempt += 1
+                LOGGER.info("操作员确认本轮动力连接 %s", power.control_session)
+                return power
+        finally:
+            with self._lock:
+                if self._preparing is reader:
+                    self._preparing = None
 
     def exit_power(self, owner=None):
         # 即使艇况已经超时，也不能阻止操作员主动退出。旧网页关闭不能停止新会话。
         with self._lock:
+            if owner is None:
+                self._preparing = None
             if self._power is not None and (owner is None or self._power is owner):
                 self._power.request_stop("operator_exit")
 

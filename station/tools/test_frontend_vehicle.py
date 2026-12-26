@@ -1301,6 +1301,26 @@ async function push(patch = {}) {
     last_reason:'flight_disarmed'},auv_echo:null});
   assert.match(station.auvManual.value.statusLabel,/自行上锁/);
 
+  // 本机读文件失败时，原回显和按键仍可用。只能由下一次点击重试，
+  // 不等新的回显编号，也不需重建页面或重启后台。
+  await push({auv_manual:liveManual,auv_power:power,auv_echo:preview,gamepad:padSnapshot(0)});
+  const missing = '本机缺少操作证书或私钥，补齐后再点「连接动力」';
+  await station.padConnection.value.connect();
+  driver.listeners.open();
+  const failed=driver;
+  driver.listeners.message({data:JSON.stringify({error:missing})});
+  assert.equal(station.padConnection.value.label,'连接动力');
+  assert.equal(station.padConnection.value.error,missing);
+  assert.equal(station.padConnection.value.disabled,false);
+  await push({auv_manual:liveManual,auv_power:power,auv_echo:preview,gamepad:padSnapshot(0)});
+  assert.equal(driver,failed);
+  await station.padConnection.value.connect();
+  assert.notEqual(driver,failed);
+  assert.equal(station.padConnection.value.error,null);
+  driver.listeners.open();
+  assert.deepEqual(JSON.parse(commands.at(-1)),{session_id:fixture.identity.session_id,attempt:4});
+  await station.padConnection.value.connect();
+
   // 计时器停摆时，迟到的数据也不能把断流已满 1 秒的旧操纵重新激活。
   for (const reason of ['late','clock','attempt','session','invalid']) {
     await push({auv_manual:liveManual,auv_power:power,auv_echo:preview,gamepad:padSnapshot(0)});
