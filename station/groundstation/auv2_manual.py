@@ -7,7 +7,6 @@ import logging
 from math import isfinite
 import re
 import socket
-import ssl
 import threading
 from time import monotonic, perf_counter_ns
 from typing import Callable
@@ -73,7 +72,7 @@ class PadReader:
             if events[2] != old[2] and sample.left_bumper:
                 return Command("lost")
             return Command("hold" if sample.left_bumper else "idle", scaled)
-        # 只有已认证的执行通道传肩键。回显能够直接显示六轴输入，永远不能解锁。
+        # 只有动力连接传肩键。回显能够直接显示六轴输入，永远不能解锁。
         action = "steer"
         if self.operator and (sample.left_bumper or sample.right_bumper):
             both = sample.left_bumper and sample.right_bumper
@@ -147,27 +146,28 @@ def sequence_of(line: str, previous: int, version: int) -> str:
 def parse_echo(line: str, seq: str, sent: Command, version: int) -> dict:
     """只配对，绝不从轴值反推回显。停止确认仅表示艇端撤销了命令。"""
     fields = line.split(" ")
-    if version not in (1, 3) or len(fields) != (17 if version == 3 else 11) or (
+    if version not in (1, 3) or len(fields) != (18 if version == 3 else 11) or (
             fields[:2] != ["ECHO/" + str(version), seq]):
         raise ValueError("回显和发送序号不一致")
     state = fields[2]
     execution = {}
     if version == 3:
-        # 仅在双向证书连接上解析执行状态。首 8 路始终是请求，附加字段单列实际门控
+        # 仅在动力连接上解析执行状态。首 8 路始终是请求，附加字段单列实际门控
         # 和最近一次交给 ROS 的输入序号与类型。不能用它们推断 PWM 或桨的转速。
-        permission, reason, last, kind, lock_state, held = fields[11:]
+        permission, reason, last, kind, lock_state, held, limit = fields[11:]
         if (permission not in ("blocked", "enabled") or not re.fullmatch(r"[a-z_]{1,48}", reason)
                 or not re.fullmatch(r"0|[1-9][0-9]{0,19}", last) or int(last) >= int(seq)
                 or kind not in ("none", "zero", "drive") or (kind == "none") != (last == "0")
                 or lock_state not in ("armed", "disarmed", "unknown")
                 or not re.fullmatch(r"0|[1-9][0-9]{0,3}", held) or int(held) > 2000
+                or not re.fullmatch(r"[1-9][0-9]?|100", limit)
                 or (int(held) and (reason != "holding" or sent.action != "both"))
                 or (permission == "enabled" and (state != "active" or lock_state != "armed"
                                                  or sent.action != "steer" or reason != "active"))):
             raise ValueError("执行门控或已发布序号不合法")
         execution = {"output_enabled": permission == "enabled", "output_reason": reason,
                      "published_sequence": last, "published_kind": kind,
-                     "lock_state": lock_state, "held_ms": int(held)}
+                     "lock_state": lock_state, "held_ms": int(held), "limit_percent": int(limit)}
     allowed = {"hold": ("neutral", "active"), "idle": ("neutral", "ready"),
                "steer": ("ready", "active", "neutral"), "shoulder": ("neutral",),
                "both": ("neutral",), "disarm": ("neutral",),
@@ -190,24 +190,23 @@ def parse_echo(line: str, seq: str, sent: Command, version: int) -> dict:
 class ManualClient:
     """由已确认的艇况会话拥有。断开或换艇后结束，不自动重新取得操纵。"""
     def __init__(self, host: str, port: int, session: str, current: Callable[[], bool],
-                 *, reader: PadReader | None = None, tls: ssl.SSLContext | None = None,
-                 vehicle_id: str = "", boot_id: str = "", simulation=demo_input, target="dry",
-                 replace_preview: ManualClient | None = None):
-        if target not in ("dry", "live") or (target == "live" and not tls):
-            raise ValueError("真实执行必须走显式选择的专用连接")
-        self._target = target
-        if tls is not None and (not isinstance(reader, PadReader) or not vehicle_id or not boot_id
-                                or tls.verify_mode != ssl.CERT_REQUIRED or not tls.check_hostname):
-            raise ValueError("执行连接必须校验艇端身份并使用手柄")
-        if replace_preview is not None and (target != "live" or replace_preview._tls is not None):
+                 *, reader: PadReader | None = None, vehicle_id: str = "", boot_id: str = "",
+                 simulation=demo_input, target="preview", replace_preview: ManualClient | None = None):
+        # preview 只接回显端口。dry 和 live 接动力端口，由本机手柄操纵并核对艇号与启动标识。
+        if target not in ("preview", "dry", "live"):
+            raise ValueError("连接用途必须是 preview/dry/live")
+        self._target, self._operator = target, target != "preview"
+        if self._operator and (not isinstance(reader, PadReader) or not vehicle_id or not boot_id):
+            raise ValueError("动力连接需要本机手柄、艇号和本次启动标识")
+        if replace_preview is not None and (target != "live" or replace_preview._operator):
             raise ValueError("只能从回显切入实艇执行")
         self._previous = replace_preview
         self._from_button = replace_preview is not None
         self.take_sent = False
         self.exit_locked = False
         self._host, self._port, self._current = host, port, current
-        self._reader, self._tls, self._sim = reader, tls, simulation
-        if tls is not None:
+        self._reader, self._sim = reader, simulation
+        if self._operator:
             reader.direct = reader.operator = True
         self._vehicle_id, self._boot_id = vehicle_id, boot_id
         self.session, self.control_session = session, uuid4().hex
@@ -219,11 +218,19 @@ class ManualClient:
         self._error = None
         self._end_reason = None
         self._stop_cause = None
-        self._waiting = "等待手柄上线、双杆回中并松开肩键和扳机" if tls is not None else "正在连接艇端回显"
+        self._waiting = "等待手柄上线、双杆回中并松开肩键和扳机" if self._operator else "正在连接艇端回显"
         self._count = 0
+        self._limit_request = 0
 
     def start(self):
         self._thread.start()
+
+    def set_limit(self, percent: int):
+        """操作者在网页新设的限幅，单位 %。只随下一帧发一次，是否生效看艇端回执里的当前值。"""
+        if type(percent) is not int or not 1 <= percent <= 100:
+            raise ValueError("限幅必须是 1 到 100 的整数")
+        with self._lock:
+            self._limit_request = percent
 
     def request_stop(self, cause=None):
         if cause is not None:
@@ -253,7 +260,7 @@ class ManualClient:
                                               if self._last and self._last["terminal"] else self._error)
             return ({"echo": frame, "error": waiting or self._error, "count": self._count,
                      "end_reason": end_reason,
-                     "transport": self._target if self._tls else "preview",
+                     "transport": self._target,
                      "running": alive and waiting is None and end_reason is None,
                      "stop_requested": self._stop.is_set()},
                     waiting is not None)
@@ -262,7 +269,7 @@ class ManualClient:
         return self.state_snapshot()[0]
 
     def _wait_pad_ready(self) -> bool:
-        """dry/execute 建立 TLS 会话前，等待指定手柄新鲜、松开使能且四轴回中。"""
+        """dry/live 接管前，等待指定手柄新鲜、松开使能且四轴回中。"""
         while True:
             if self._stop.is_set() or not self._current():
                 with self._lock:
@@ -303,14 +310,14 @@ class ManualClient:
     def _run(self):
         try:
             address = (self._host, self._port)
-            if self._tls is not None:
+            if self._operator:
                 if self._previous is not None:
                     # 等待在本线程内完成。艇况接收与网页退出请求不能被 join 阻塞。
                     self._previous.stop()
                     if self._previous.shutdown_pending:
                         raise RuntimeError("旧回显还未退出，本次动力连接已取消")
                     self._previous = None
-                # dry / execute 始终只试一次。不得在握手、接管或断线后重试。
+                # dry / live 始终只试一次。不得在握手、接管或断线后重试。
                 if not self._wait_pad_ready():
                     return
                 connection = socket.create_connection(address, timeout=0.5)
@@ -350,23 +357,20 @@ class ManualClient:
                 with self._lock:
                     self._waiting = None
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                if self._tls:
-                    with self._tls.wrap_socket(sock, server_hostname=self._vehicle_id) as secure:
-                        # 证书与艇号对应。握手再绑定这次艇况启动标识和新操纵会话。
-                        lines = LineReader(secure)
-                        hello = lines.read(monotonic() + 0.5, 256)
-                        if hello != f"BOAT/3 {self._vehicle_id} {self._boot_id} {self._target}" or lines.buffer:
-                            raise ValueError("执行端艇号、启动标识或空跑/实桨模式不符")
-                        if self._from_button and not self._wait_pad_ready():
-                            return
-                        if not self._current() or self._stop.is_set():
-                            raise ValueError("操纵握手时艇况会话已失效")
-                        # 发送异常也可能已有部分字节送达。此后若没有停止回执，按未确认处理。
-                        self.take_sent = True
-                        secure.sendall(f"TAKE/3 {self.control_session}\n".encode("ascii"))
-                        self._exchange(secure, 3, lines)
-                else:
-                    self._exchange(sock, 1, LineReader(sock))
+                lines = LineReader(sock)
+                if self._operator:
+                    # 先核对艇号、这次开机的启动标识和空跑/实桨模式，再发本次操纵会话号接管。
+                    hello = lines.read(monotonic() + 0.5, 256)
+                    if hello != f"BOAT/3 {self._vehicle_id} {self._boot_id} {self._target}" or lines.buffer:
+                        raise ValueError("执行端艇号、启动标识或空跑/实桨模式不符")
+                    if self._from_button and not self._wait_pad_ready():
+                        return
+                    if not self._current() or self._stop.is_set():
+                        raise ValueError("操纵握手时艇况会话已失效")
+                    # 发送异常也可能已有部分字节送达。此后若没有停止回执，按未确认处理。
+                    self.take_sent = True
+                    sock.sendall(f"TAKE/3 {self.control_session}\n".encode("ascii"))
+                self._exchange(sock, 3 if self._operator else 1, lines)
         except Exception as exc:
             with self._lock:
                 self._waiting = None
@@ -396,6 +400,11 @@ class ManualClient:
             values = request.axes
             if version == 3 or request.action == "steer":
                 values += request.triggers
+            if version == 3:
+                # 末项是限幅请求，0 表示这帧不改。艇端只在已解锁时采用，没采用的不补发。
+                with self._lock:
+                    values += (self._limit_request,)
+                    self._limit_request = 0
             axes = " ".join(map(str, values))
             # 整帧只有一次应答，X 的 disarm 不结束 TCP。
             payload = f"AUV2/{version} {seq} {source} {request.action} {axes}\n".encode("ascii")

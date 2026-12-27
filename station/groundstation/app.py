@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import json
+import re
 import uuid
 from urllib.parse import urlsplit
 from contextlib import asynccontextmanager
@@ -202,7 +203,7 @@ def create_app(
     if power_button:
         @app.websocket("/api/v1/auv2/power")
         async def power_session(ws: WebSocket):
-            # 浏览器只能确认这一次连接和退出。逐桨量、肩键、X 均从后台 XInput 采样，
+            # 浏览器只能确认这一次连接、设定限幅和退出。逐桨量、肩键、X 均从后台 XInput 采样，
             # 不允许网页传轴值、发解锁请求、修改目标主机，或自动恢复驾驶。
             local = {"127.0.0.1", "::1", "localhost"}
             scheme = "https" if ws.url.scheme == "wss" else "http"
@@ -212,7 +213,6 @@ def create_app(
                 return
             await ws.accept()
             owner = None
-            incoming = None
             try:
                 text = await asyncio.wait_for(ws.receive_text(), timeout=2.)
                 body = json.loads(text) if len(text) <= 240 else None
@@ -221,29 +221,25 @@ def create_app(
                 session, attempt = body["session_id"], body["attempt"]
                 if not isinstance(session, str) or not session or type(attempt) is not int or attempt < 1:
                     raise ValueError("艇况或回显编号无效")
-                # 网页收到 accepted 才会发送 keep。在读文件期间关闭或退出，
-                # 要取消这次确认，不能等读完再开一个无人持有的动力会话。
-                incoming = asyncio.create_task(ws.receive_text())
-                owner = await link_manager.connect_power(session, attempt, cancelled=incoming.done)
+                # 只启动线程，不在事件循环里等网络。
+                owner = link_manager.connect_power(session, attempt)
                 await ws.send_json({"accepted": True})
                 while owner.shutdown_pending:
                     # 关闭页面或丢失网页连接也退出。此心跳只维持页面，不替代艇端 150 ms 检查。
-                    event = await asyncio.wait_for(incoming, timeout=2.)
-                    if event != "keep":
+                    event = await asyncio.wait_for(ws.receive_text(), timeout=2.)
+                    limit = re.fullmatch(r"limit ([1-9][0-9]?|100)", event)
+                    if limit:
+                        owner.set_limit(int(limit[1]))
+                    elif event != "keep":
                         break
-                    incoming = asyncio.create_task(ws.receive_text())
             except (WebSocketDisconnect, asyncio.TimeoutError, KeyError, RuntimeError):
                 return
             except (ValueError, RecursionError) as exc:
                 reason = str(exc) if type(exc) is ValueError else "动力连接请求格式错误"
-                if incoming is None or not incoming.done():
-                    await ws.send_json({"error": reason})
+                await ws.send_json({"error": reason})
             finally:
                 if owner is not None:
                     link_manager.exit_power(owner)
-                if incoming is not None:
-                    incoming.cancel()
-                    await asyncio.gather(incoming, return_exceptions=True)
                 try:
                     await ws.close()
                 except (WebSocketDisconnect, RuntimeError):

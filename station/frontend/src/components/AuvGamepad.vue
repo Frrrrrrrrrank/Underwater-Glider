@@ -3,6 +3,7 @@ import { computed } from 'vue'
 import { axisNames, describeInput, formatAxis, type AuvEcho, type AuvManualSummary } from '../domain/vehicle'
 import AuvThrusters from './AuvThrusters.vue'
 import AuvConnectButton from './AuvConnectButton.vue'
+import AuvLimit from './AuvLimit.vue'
 import type { PadConnection } from '../composables/useStationState'
 import type { GamepadPreview } from '../types'
 
@@ -53,6 +54,7 @@ const sticks = computed(() => [[75, 70], [216, 126]].map(([x, y], i) => {
   <section class="gamepad-view auv-gamepad" data-testid="auv-gamepad" :data-status="echo.status">
     <div class="gamepad-toolbar">
       <strong>输入来源　{{ source }}</strong>
+      <AuvLimit v-if="padConnection?.limit" :limit="padConnection.limit" />
       <div class="gamepad-actions">
         <AuvConnectButton v-if="padConnection" :action="padConnection" />
         <button class="details-link" @click="emit('diagnose')">查看遥测 ↗</button>
@@ -162,7 +164,7 @@ const sticks = computed(() => [[75, 70], [216, 126]].map(([x, y], i) => {
       </section>
       <details class="panel reference">
         <summary>映射参数</summary>
-        <p>双摇杆各轴死区 10%。RT 上升，LT 下潜，升沉按行程差线性混控。水平桨与垂直桨分别限幅。亮层只表示本帧混控请求，实际转速与推力需另测。</p>
+        <p>双摇杆各轴死区 10%。RT 上升，LT 下潜，升沉按行程差线性混控。水平桨与垂直桨的混控量各自不超过 100%，乘以限幅后才是电机指令。亮层只表示本帧混控请求，实际转速与推力需另测。</p>
       </details>
       <details class="panel reference">
         <summary>按键映射</summary>
@@ -179,6 +181,7 @@ const sticks = computed(() => [[75, 70], [216, 126]].map(([x, y], i) => {
 .auv-gamepad { font-variant-numeric:tabular-nums; }
 .gamepad-toolbar strong,.panel-heading h2 { font-size:14px; }
 .gamepad-toolbar { min-height:42px; }
+.gamepad-toolbar .auv-limit { margin-left:auto; }
 .gamepad-actions { display:grid; justify-items:end; gap:5px; }
 .gamepad-actions .details-link { margin:0; }
 .gamepad-state-strip,.panel-meta { font-size:12px; }

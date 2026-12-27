@@ -1086,6 +1086,19 @@ assert.equal(conflict.canActuate, true);
 assert.doesNotMatch(conflict.modeDetail, /无推进器输出/);
 """)
 
+    def test_power_limit_value_and_when_it_can_change(self):
+        self.run_frontend(r"""
+const base={phase:'connected',attempt:5,can_start:false,reason:'active',last_reason:null,outcome:null,lock_state:'armed',held_ms:0};
+// 没连动力时没有数值，不影响其余动力状态。超出范围的数不能拿来显示。
+for (const limit_percent of [undefined,null,1,30,100]) assert.ok(api.readPower({...base,limit_percent}));
+for (const limit_percent of [0,101,30.5,'30',NaN]) assert.equal(api.readPower({...base,limit_percent}),null);
+// 只有本次连接已解锁并接管才可改。由别处解锁、等待回执和正在上锁都不算。
+for (const reason of ['release_and_center','armed_ready','active']) assert.equal(api.powerUnlocked({...base,reason}),true);
+for (const patch of [{reason:'need_disarmed'},{reason:'arming'},{reason:'disarming'},{reason:'disarm_rejected'},{reason:null},
+    {reason:'release_and_center',lock_state:'disarmed'},{lock_state:'unknown'},{phase:'stopping'},{phase:'preview'}])
+  assert.equal(api.powerUnlocked({...base,...patch}),false,JSON.stringify(patch));
+""")
+
     def test_use_station_state_auv2_telemetry_aging_and_manual_reactivity(self):
         """驱动真实 useStationState：核对深度/水压 250ms 撤值、跨艇隔离与 auv_manual/手柄联动。"""
         script = "const fixture=" + json.dumps(self.fixture, allow_nan=False) + ";\n" + r"""
@@ -1230,7 +1243,7 @@ async function push(patch = {}) {
 
   // 新入口只能确认当前一次接管。拒绝和退出都不得自动恢复动力。
   const power = { phase:'preview',attempt:4,can_start:true,reason:null,outcome:null,last_reason:null,
-    lock_state:'unknown',held_ms:0 };
+    lock_state:'unknown',held_ms:0,limit_percent:null };
   const liveManual = {...fresh,attempt:4,running:true,error:null};
   const preview = {...fixture.echo,source:'pad',state:'active',action:'steer',sequence:'12',sent_sequence:'12',
     axes:[0,0,0,0],triggers:[0,500],thrusters:[0,0,0,0,500,500,500,500],age_ms:0};
@@ -1238,6 +1251,8 @@ async function push(patch = {}) {
   assert.equal(station.auvEcho.value.status,'valid');
   assert.equal(station.padConnection.value.label,'连接动力');
   assert.equal(station.padConnection.value.disabled,false);
+  const limit=()=>station.padConnection.value.limit;
+  assert.deepEqual([limit().percent,limit().hint],[null,'解锁后可改']);
   let driver=null, prompts=0;
   const commands=[];
   window.confirm=()=>++prompts>1;
@@ -1257,12 +1272,17 @@ async function push(patch = {}) {
   assert.deepEqual(JSON.parse(commands[0]),{session_id:fixture.identity.session_id,attempt:4});
   driver.listeners.message({data:'{"accepted":true}'});
   const session = {...fixture.identity,control_session_id:'power-session'};
-  const armed = {...power,phase:'connected',attempt:5,can_start:false,lock_state:'armed',reason:'active'};
+  const armed = {...power,phase:'connected',attempt:5,can_start:false,lock_state:'armed',reason:'active',limit_percent:30};
   const output = {...liveManual,mode:'execute',transport:'live',attempt:5};
   await push({vehicle:session,auv_power:armed,auv_manual:output,auv_echo:{...preview,lock_state:'armed',
     control_session_id:'power-session',output_enabled:true,output_reason:'active',held_ms:0}});
   assert.match(station.auvManual.value.statusLabel,/已解锁/);
   assert.equal(station.padConnection.value.label,'退出动力');
+  // 解锁后本页可改。发出的只是请求，显示值等艇端回报后才变。
+  assert.deepEqual([limit().percent,limit().hint],[30,null]);
+  for (const n of [45,0,101,4.5,NaN]) limit().set(n);
+  assert.deepEqual(commands.splice(1),['limit 45']);
+  assert.equal(limit().percent,30);
   const driving={vehicle:session,auv_power:armed,auv_manual:output,gamepad:padSnapshot(0)};
   const start=time;
   for (let i=1;i<=3100;++i){
@@ -1288,9 +1308,16 @@ async function push(patch = {}) {
     lock_state:'disarmed',output_enabled:false,output_reason:'disarmed',held_ms:0}});
   assert.match(station.auvManual.value.statusLabel,/已上锁/);
   assert.equal(station.padConnection.value.label,'退出动力');
+  assert.deepEqual([limit().percent,limit().hint],[30,'解锁后可改']);
+  limit().set(50);
   await station.padConnection.value.connect();
   assert.equal(prompts,2);
   assert.deepEqual(commands.slice(afterBackground),['keep','exit']);
+  // 动力由另一个页面连接时，这里只显示数值。
+  await push({vehicle:session,auv_power:{...armed,limit_percent:60},auv_manual:output});
+  assert.deepEqual([limit().percent,limit().hint],[60,'请在连接动力的页面修改']);
+  limit().set(50);
+  assert.equal(commands.length,afterBackground+2);
   await push({auv_manual:{...liveManual,attempt:6},auv_power:{...power,attempt:6,outcome:'unconfirmed'},
     auv_echo:{...preview,sequence:'15',sent_sequence:'15',triggers:[0,1001]}});
   assert.equal(station.auvEcho.value.frame,null);
@@ -1301,16 +1328,16 @@ async function push(patch = {}) {
     last_reason:'flight_disarmed'},auv_echo:null});
   assert.match(station.auvManual.value.statusLabel,/自行上锁/);
 
-  // 本机读文件失败时，原回显和按键仍可用。只能由下一次点击重试，
+  // 后台拒绝这一次连接时，原回显和按键仍可用。只能由下一次点击重试，
   // 不等新的回显编号，也不需重建页面或重启后台。
   await push({auv_manual:liveManual,auv_power:power,auv_echo:preview,gamepad:padSnapshot(0)});
-  const missing = '本机缺少操作证书或私钥，补齐后再点「连接动力」';
+  const refused = '等待本艇遥测更新';
   await station.padConnection.value.connect();
   driver.listeners.open();
   const failed=driver;
-  driver.listeners.message({data:JSON.stringify({error:missing})});
+  driver.listeners.message({data:JSON.stringify({error:refused})});
   assert.equal(station.padConnection.value.label,'连接动力');
-  assert.equal(station.padConnection.value.error,missing);
+  assert.equal(station.padConnection.value.error,refused);
   assert.equal(station.padConnection.value.disabled,false);
   await push({auv_manual:liveManual,auv_power:power,auv_echo:preview,gamepad:padSnapshot(0)});
   assert.equal(driver,failed);

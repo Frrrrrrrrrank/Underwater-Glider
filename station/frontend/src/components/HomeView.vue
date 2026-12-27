@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import type { DeviceLinkStatus, GamepadPreview, TelemetrySample } from '../types'
 import AuvThrusters from './AuvThrusters.vue'
 import AuvConnectButton from './AuvConnectButton.vue'
+import AuvLimit from './AuvLimit.vue'
 import type { PadConnection } from '../composables/useStationState'
 import {
   describeInput,
@@ -212,6 +213,7 @@ const metrics = [
                 </div>
                 <span v-else>{{ auvManual?.statusLabel ?? auvEcho.label }}</span>
                 <AuvConnectButton v-if="padConnection" :action="padConnection" />
+                <AuvLimit v-if="padConnection?.limit" :limit="padConnection.limit" />
               </div>
               <AuvThrusters compact :values="auvEcho.frame?.thrusters ?? null" />
               <div v-if="intent" class="auv-intent">
@@ -416,13 +418,17 @@ const metrics = [
 .auv-caption { align-items:center; color:var(--label); font-size:12px; border-bottom:1px solid var(--line); padding-bottom:10px; margin-bottom:10px; }
 .auv-sequence { display:flex; flex:1; flex-wrap:wrap; gap:3px 10px; align-items:baseline; }
 .auv-caption .mono { font-size:14px; overflow-wrap:anywhere; }
+.auv-caption .auv-limit { width:100%; }
 .auv-intent { margin-top:auto; border-top:1px solid var(--line); display:grid; gap:7px; justify-items:start; padding-top:9px; color:var(--muted); font-size:12px; }
 .auv-intent div { width:100%; color:var(--label); }
 .auv-intent strong { color:var(--text); font-weight:550; font-size:14px; }
 .auv-intent .details-link { margin-top:0; }
 .auv-mapping .auv-thrusters { margin-bottom:10px; }
+@media(max-height:780px) {
+  .auv-mapping :deep(.model-svg) { max-height:22vh; }
+}
 @media(max-height:740px) {
-  .auv-mapping :deep(.model-svg) { max-height:24vh; }
+  .auv-mapping :deep(.model-svg) { max-height:19vh; }
   .auv-intent { gap:4px; padding-top:6px; }
 }
 .status-links { display:flex; align-items:center; justify-content:space-between; padding:10px 16px; border-top:1px solid var(--line); flex-shrink:0; }

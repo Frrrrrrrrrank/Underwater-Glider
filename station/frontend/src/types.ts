@@ -94,6 +94,7 @@ export interface AuvPower {
   outcome: 'locked' | 'not_connected' | 'unconfirmed' | null
   lock_state: 'armed' | 'disarmed' | 'unknown'
   held_ms: number
+  limit_percent?: number | null  // 艇端回报的当前限幅。没连动力时为空
 }
 
 export type AuvManualMode = 'off' | 'sim' | 'pad' | 'dry' | 'execute'

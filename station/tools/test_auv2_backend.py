@@ -6,12 +6,8 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
-import shutil
 import socket
-import ssl
-import subprocess
 import sys
-import tempfile
 import threading
 from time import monotonic, sleep
 import unittest
@@ -135,7 +131,7 @@ class Integration(unittest.TestCase):
         # 同艇况会话下，若操纵以非 stopped 终态（如 v3 lost）退出，也必须撤掉旧控制会话且标记未确认。
         lost_manual = ManualClient("127.0.0.1", 17882, "same", lambda: True)
         lost_echo = parse_echo(
-            "ECHO/3 2 lost 0 0 0 0 0 0 0 0 blocked pad_lost 1 zero disarmed 0",
+            "ECHO/3 2 lost 0 0 0 0 0 0 0 0 blocked pad_lost 1 zero disarmed 0 30",
             "2", Command("lost"), 3,
         )
         lost_echo.update(source="pad", session_id="same", control_session_id=lost_manual.control_session)
@@ -686,14 +682,19 @@ class PadAndWire(unittest.TestCase):
 
     def test_operator_feedback_is_separate_from_intent(self):
         drive = Command("steer", (0, 1000, 0, 0))
-        line = "ECHO/3 3 active 1000 1000 1000 1000 0 0 0 0 blocked prestream 2 zero disarmed 0"
+        line = "ECHO/3 3 active 1000 1000 1000 1000 0 0 0 0 blocked prestream 2 zero disarmed 0 30"
         parsed = parse_echo(line, "3", drive, 3)
+        self.assertEqual(parsed["limit_percent"], 30)
+        # 缺少限幅的是旧版艇端。超出 1–100 或写法不规范的数值不能拿来显示。
+        for tail in ("", " 0", " 101", " 030", " -5", " 4.5", " 30 1"):
+            with self.subTest(tail=tail), self.assertRaises(ValueError):
+                parse_echo(line.removesuffix(" 30") + tail, "3", drive, 3)
         self.assertFalse(parsed["output_enabled"])
         self.assertEqual(parsed["published_kind"], "zero")
         self.assertEqual(parsed["published_sequence"], "2")
         self.assertFalse(parsed["terminal"])
         # 即使笔记本仍在请求非零量，艇端也可以自行撤销。上一次发布和本次响应分开。
-        stopped = "ECHO/3 4 stopped 0 0 0 0 0 0 0 0 blocked status_timeout 3 drive disarmed 0"
+        stopped = "ECHO/3 4 stopped 0 0 0 0 0 0 0 0 blocked status_timeout 3 drive disarmed 0 30"
         parsed = parse_echo(stopped, "4", drive, 3)
         self.assertTrue(parsed["terminal"])
         self.assertEqual(parsed["output_reason"], "status_timeout")
@@ -817,38 +818,6 @@ class PadAndWire(unittest.TestCase):
             self.assertEqual(snap["count"], 1)
             self.assertIsNone(snap["echo"])
             self.assertEqual(snap["error"], "回显状态或通道格式错误")
-
-
-def _find_openssl() -> str:
-    candidates = [
-        shutil.which("openssl"),
-        r"C:\Program Files\Git\mingw64\bin\openssl.exe",
-        r"C:\Program Files\Git\usr\bin\openssl.exe",
-    ]
-    for candidate in candidates:
-        if candidate and Path(candidate).is_file():
-            return candidate
-    raise RuntimeError("未找到可用的 openssl 可执行文件")
-
-
-def _make_tls_credentials(folder: Path) -> None:
-    """一次性回环测试 CA 与双端证书，测试结束随临时目录回收。"""
-    exe = _find_openssl()
-
-    def ssl_tool(*args: str) -> None:
-        subprocess.run([exe, *args], cwd=folder, check=True,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
-
-    ssl_tool("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
-             "-nodes", "-days", "1", "-subj", "/CN=Test", "-keyout", "ca.key", "-out", "ca.pem")
-    for name, kind in (("auv2-lab", "serverAuth"), ("operator-lab", "clientAuth")):
-        ssl_tool("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
-                 "-subj", "/CN=" + name, "-keyout", name + ".key", "-out", name + ".csr")
-        (folder / "ext").write_text(
-            f"subjectAltName=DNS:{name}\nextendedKeyUsage={kind}\n", encoding="ascii"
-        )
-        ssl_tool("x509", "-req", "-days", "1", "-in", name + ".csr", "-CA", "ca.pem",
-                 "-CAkey", "ca.key", "-CAcreateserial", "-extfile", "ext", "-out", name + ".pem")
 
 
 class _MutablePreview:
@@ -1033,31 +1002,6 @@ class PreviewReconnect(unittest.TestCase):
 
 
 class DryExecutePreconnect(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls._temp = tempfile.TemporaryDirectory()
-        cls.certs = Path(cls._temp.name)
-        _make_tls_credentials(cls.certs)
-
-    @classmethod
-    def tearDownClass(cls):
-        cls._temp.cleanup()
-
-    def _tls_env(self) -> dict[str, str]:
-        return {
-            "URGC_AUV2_CA": str(self.certs / "ca.pem"),
-            "URGC_AUV2_CERT": str(self.certs / "operator-lab.pem"),
-            "URGC_AUV2_KEY": str(self.certs / "operator-lab.key"),
-        }
-
-    def _server_tls(self) -> ssl.SSLContext:
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-        ctx.verify_mode = ssl.CERT_REQUIRED
-        ctx.load_verify_locations(cafile=str(self.certs / "ca.pem"))
-        ctx.load_cert_chain(str(self.certs / "auv2-lab.pem"), str(self.certs / "auv2-lab.key"))
-        return ctx
-
     def _start_harness(self, *, manual: str, origin: str, preview: _MutablePreview,
                        manual_handler, preview_port=None):
         stop_srv = threading.Event()
@@ -1074,7 +1018,6 @@ class DryExecutePreconnect(unittest.TestCase):
         manual_srv.bind(("127.0.0.1", 0))
         manual_srv.listen(4)
         manual_srv.settimeout(0.05)
-        server_tls = self._server_tls()
 
         def serve_telem():
             try:
@@ -1109,13 +1052,12 @@ class DryExecutePreconnect(unittest.TestCase):
             try:
                 while not stop_srv.is_set():
                     try:
-                        raw_conn, _ = manual_srv.accept()
+                        conn, _ = manual_srv.accept()
                     except TimeoutError:
                         continue
                     counts["manual"] += 1
-                    with raw_conn:
-                        with server_tls.wrap_socket(raw_conn, server_side=True) as tls_conn:
-                            manual_handler(tls_conn, counts["manual"])
+                    with conn:
+                        manual_handler(conn, counts["manual"])
             except Exception as exc:
                 errors.append(exc)
 
@@ -1133,23 +1075,22 @@ class DryExecutePreconnect(unittest.TestCase):
             override = patch("groundstation.auv2_link.POWER_PORT", manual_srv.getsockname()[1])
             override.start()
             self.addCleanup(override.stop)
-        with patch.dict(os.environ, self._tls_env(), clear=False):
-            if preview_port is None:
-                link = Auv2Link(store, cfg, preview)
-            else:
-                # 在相同的艇况、回显和执行三条 TCP 上走网页真实入口。TestClient 不开启
-                # 桌面进程或 XInput。手柄为可控的本机快照，只有端口和证书是测试值。
-                from fastapi.testclient import TestClient
-                from groundstation.app import create_app
-                env = {"URGC_VEHICLE": "auv2", "URGC_CONTROL_ENABLED": "0",
-                       "URGC_AUV2_ID": cfg.vehicle_id, "URGC_AUV2_HOST": cfg.host,
-                       "URGC_AUV2_ORIGIN": cfg.origin, "URGC_AUV2_PORT": str(cfg.port),
-                       "URGC_AUV2_PAD": str(cfg.index), "URGC_AUV2_MANUAL": manual,
-                       "URGC_AUV2_MANUAL_PORT": str(preview_port), "URGC_AUV2_POWER_BUTTON": "1"}
-                with patch.dict(os.environ, env):
-                    app = create_app(store, device_link_enabled=True, gamepad_preview=preview)
-                link = app.state.device_link
-                self.page = TestClient(app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 3777))
+        if preview_port is None:
+            link = Auv2Link(store, cfg, preview)
+        else:
+            # 在相同的艇况、回显和执行三条 TCP 上走网页真实入口。TestClient 不开启
+            # 桌面进程或 XInput。手柄为可控的本机快照，只有端口是测试值。
+            from fastapi.testclient import TestClient
+            from groundstation.app import create_app
+            env = {"URGC_VEHICLE": "auv2", "URGC_CONTROL_ENABLED": "0",
+                   "URGC_AUV2_ID": cfg.vehicle_id, "URGC_AUV2_HOST": cfg.host,
+                   "URGC_AUV2_ORIGIN": cfg.origin, "URGC_AUV2_PORT": str(cfg.port),
+                   "URGC_AUV2_PAD": str(cfg.index), "URGC_AUV2_MANUAL": manual,
+                   "URGC_AUV2_MANUAL_PORT": str(preview_port), "URGC_AUV2_POWER_BUTTON": "1"}
+            with patch.dict(os.environ, env):
+                app = create_app(store, device_link_enabled=True, gamepad_preview=preview)
+            link = app.state.device_link
+            self.page = TestClient(app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 3777))
 
         def read_decorated():
             snap = store.read()[1]
@@ -1168,12 +1109,8 @@ class DryExecutePreconnect(unittest.TestCase):
         return link, read_decorated, counts, errors, drop_telem_1, cleanup
 
     def test_live_client_rejects_wrong_hello_before_sending_take(self):
-        # 证书正确仍要核对艇号、当前开机编号、live/dry 及协议版本。
+        # 接管前核对艇号、当前开机编号、live/dry 及协议版本。
         # 这四类错误都必须在发送 TAKE 以前结束，不能有任何操纵帧。
-        server_context = self._server_tls()
-        client_context = ssl.create_default_context(cafile=str(self.certs / "ca.pem"))
-        client_context.load_cert_chain(str(self.certs / "operator-lab.pem"),
-                                       str(self.certs / "operator-lab.key"))
         neutral = _MutablePreview(GamepadSnapshot(0, connected=True))
         for hello in ("BOAT/3 auv2-lab boot-1 dry", "BOAT/3 auv2-lab old-boot live",
                       "BOAT/3 other-boat boot-1 live", "BOAT/2 auv2-lab boot-1 live"):
@@ -1182,15 +1119,14 @@ class DryExecutePreconnect(unittest.TestCase):
                 server.listen(1)
                 server.settimeout(2.)
                 client = ManualClient("127.0.0.1", server.getsockname()[1], "session", lambda: True,
-                                      reader=PadReader(neutral, operator=True), tls=client_context,
+                                      reader=PadReader(neutral, operator=True),
                                       vehicle_id="auv2-lab", boot_id="boot-1", target="live")
                 client.start()
                 try:
                     with server.accept()[0] as peer:
                         peer.settimeout(2.)
-                        with server_context.wrap_socket(peer, server_side=True) as tls:
-                            tls.sendall((hello + "\n").encode("ascii"))
-                            self.assertEqual(tls.recv(128), b"")
+                        peer.sendall((hello + "\n").encode("ascii"))
+                        self.assertEqual(peer.recv(128), b"")
                     self.assertTrue(_wait_until(lambda: not client.shutdown_pending))
                     self.assertFalse(client.take_sent)
                     self.assertIn("不符", client.snapshot()["error"])
@@ -1198,20 +1134,8 @@ class DryExecutePreconnect(unittest.TestCase):
                     client.stop()
 
     def test_explicit_power_x_retake_and_unconfirmed_disconnect(self):
-        # 笔记本后台的三条真实回环 TCP。艇况与操作端模拟，执行端要求双向证书。
-        # 为区分“没有停止确认”和“已上锁”，第二次接管后由模拟端直接断开。
-        # 使用独立的 Windows 默认目录。后台启动时为空，两次接管之间移走私钥，
-        # 每次都在原进程补齐文件后重试，不能使用测试机的证书或上次的缓存。
-        local = tempfile.TemporaryDirectory()
-        self.addCleanup(local.cleanup)
-        env = patch.dict(os.environ, {"LOCALAPPDATA": local.name})
-        env.start()
-        self.addCleanup(env.stop)
-        for key in self._tls_env():
-            os.environ.pop(key, None)
-        folder = Path(local.name) / "URGC" / "certs" / "auv2-lab"
-        folder.mkdir(parents=True)
-        key_file = folder / "operator-lab.key"
+        # 笔记本后台的三条真实回环 TCP，艇况与执行端由模拟端应答。本机没有任何登记或配对文件，
+        # 点一次就应接通。为区分“没有停止确认”和“已上锁”，第二次接管后由模拟端直接断开。
         srv = socket.socket()
         self.addCleanup(srv.close)
         srv.bind(("127.0.0.1", 0))
@@ -1219,19 +1143,21 @@ class DryExecutePreconnect(unittest.TestCase):
         srv.settimeout(2.)
         inputs, sessions = [], []
 
-        def operator(tls, number):
-            tls.sendall(b"BOAT/3 auv2-lab boot-1 live\n")
-            sessions.append(_read_line(tls))
+        def operator(conn, number):
+            conn.sendall(b"BOAT/3 auv2-lab boot-1 live\n")
+            sessions.append(_read_line(conn))
             if number == 2:
                 return
+            limit = 30
             for n in range(1, 151):
-                tls.sendall(f"POLL/3 {n}\n".encode())
-                request = _read_line(tls)
+                conn.sendall(f"POLL/3 {n}\n".encode())
+                request = _read_line(conn)
                 inputs.append(request)
                 action = request.split()[3]
+                limit = int(request.split()[-1]) or limit
                 state = {"steer": "ready", "disarm": "neutral", "stop": "stopped"}[action]
                 reason = "operator_stop" if action == "stop" else "disarmed"
-                tls.sendall(f"ECHO/3 {n} {state} 0 0 0 0 0 0 0 0 blocked {reason} 0 none disarmed 0\n".encode())
+                conn.sendall(f"ECHO/3 {n} {state} 0 0 0 0 0 0 0 0 blocked {reason} 0 none disarmed 0 {limit}\n".encode())
                 if action == "stop":
                     return
                 sleep(.015)
@@ -1250,20 +1176,6 @@ class DryExecutePreconnect(unittest.TestCase):
             return self.page.websocket_connect(
                 "ws://127.0.0.1:8000/api/v1/auv2/power", headers={"origin": "http://127.0.0.1:8000"})
 
-        def rejected(attempt, expected, count):
-            old_preview = link._manual
-            with click() as failed:
-                failed.send_json({"session_id": session, "attempt": attempt})
-                detail = failed.receive_json()["error"]
-                self.assertIn(expected, detail)
-                self.assertNotIn("重启", detail)
-                self.assertNotIn(local.name, detail)
-            self.assertIs(link._manual, old_preview)
-            self.assertIsNone(link._power)
-            self.assertEqual(read()["auv_power"]["attempt"], attempt)
-            self.assertTrue(read()["auv_power"]["can_start"])
-            self.assertEqual(counts["manual"], count)
-
         link.start()
         with srv.accept()[0] as ordinary:
             ordinary.sendall(b"POLL/1 1\n")
@@ -1273,34 +1185,35 @@ class DryExecutePreconnect(unittest.TestCase):
             session = snap["vehicle"]["session_id"]
             attempt = snap["auv_power"]["attempt"]
             self.assertTrue(snap["auv_power"]["can_start"])
+            self.assertIsNone(snap["auv_power"]["limit_percent"])
             self.assertEqual(counts["manual"], 0)
             for bad in (dict(right_bumper=True), dict(left_trigger=.1, right_trigger=.1)):
                 preview.set_state(replace(neutral, **bad))
                 with self.assertRaises(ValueError):
-                    asyncio.run(link.connect_power(session, attempt))
+                    link.connect_power(session, attempt)
             preview.set_state(neutral)
             with self.assertRaises(ValueError):
-                asyncio.run(link.connect_power("other", attempt))
-            rejected(attempt, "缺少操作证书", 0)
-            # 读证书失败期间，原回显仍能连续应答。坏文件不会关掉回显或发起 TCP 连接。
-            ordinary.sendall(b"POLL/1 2\n")
-            self.assertIn("pad steer", _read_line(ordinary))
-            ordinary.sendall(b"ECHO/1 2 ready 0 0 0 0 0 0 0 0\n")
-            for name in ("ca.pem", "operator-lab.pem"):
-                shutil.copyfile(self.certs / name, folder / name)
-            key_file.write_text("invalid key", encoding="ascii")
-            rejected(attempt, "读取失败", 0)
-            shutil.copyfile(self.certs / key_file.name, key_file)
+                link.connect_power("other", attempt)
             ws = connections.enter_context(click())
             ws.send_json({"session_id": session, "attempt": attempt})
             self.assertTrue(ws.receive_json()["accepted"])
             owner = link._power
-            ordinary.sendall(b"POLL/1 3\n")
+            ordinary.sendall(b"POLL/1 2\n")
             self.assertIn("pad stop", _read_line(ordinary))
-            ordinary.sendall(b"ECHO/1 3 stopped 0 0 0 0 0 0 0 0\n")
+            ordinary.sendall(b"ECHO/1 2 stopped 0 0 0 0 0 0 0 0\n")
         self.assertTrue(_wait_until(lambda: read()["auv_power"]["phase"] == "connected"))
+        # 网页设一次只随一帧发出。能不能改由艇端判断，这里核对数值原样送到、再从回执读回。
+        self.assertEqual(read()["auv_power"]["limit_percent"], 30)
+        ws.send_text("limit 45")
+        self.assertTrue(_wait_until(lambda: read()["auv_power"]["limit_percent"] == 45))
+        sent = len(inputs)
+        self.assertTrue(_wait_until(lambda: len(inputs) > sent + 3))
+        self.assertEqual([int(s.split()[-1]) for s in inputs if s.split()[-1] != "0"], [45])
+        for bad in (0, 101, True, "45", 4.5):
+            with self.assertRaises(ValueError):
+                owner.set_limit(bad)
         with self.assertRaises(ValueError):
-            asyncio.run(link.connect_power(session, attempt))
+            link.connect_power(session, attempt)
         preview.set_state(replace(neutral, button_x=True, exit_seq=1))
         self.assertTrue(_wait_until(lambda: (read()["auv_echo"] or {}).get("action") == "disarm"))
         preview.set_state(replace(neutral, exit_seq=1))
@@ -1316,10 +1229,7 @@ class DryExecutePreconnect(unittest.TestCase):
         second = read()["auv_power"]["attempt"]
         self.assertGreater(second, attempt)
         with srv.accept()[0] as ordinary:
-            key_file.rename(folder / "removed.key")
-            rejected(second, "缺少操作证书", 1)
-            (folder / "removed.key").rename(key_file)
-            asyncio.run(link.connect_power(session, second))
+            link.connect_power(session, second)
             ordinary.sendall(b"POLL/1 1\n")
             self.assertIn("pad stop", _read_line(ordinary))
             ordinary.sendall(b"ECHO/1 1 stopped 0 0 0 0 0 0 0 0\n")
@@ -1330,76 +1240,39 @@ class DryExecutePreconnect(unittest.TestCase):
         self.assertTrue(_wait_until(lambda: read()["auv_manual"]["mode"] == "pad"))
         self.assertEqual(counts["manual"], 2)
 
-    def test_power_check_can_be_cancelled_while_reading(self):
-        # 用固定时钟和合成手柄，在开始读文件与读完之间插入一次真实操作。
-        # 即使文件有效，也不得在退出、换艇、拔手柄或短按 X 后停止回显、启动接管。
+    def test_power_click_checks_current_session_and_pad(self):
+        # 点击当时艇况已换、手柄拔出、按着 X 或扳机没松，都留在原回显，不发起动力连接。
         from unittest.mock import Mock
-        from groundstation.auv2_link import operator_context
-
-        with patch.dict(os.environ, self._tls_env()):
-            loaded = operator_context()
         pad = GamepadSnapshot(0, connected=True)
         preview = _MutablePreview(pad)
         cfg = Settings("127.0.0.1", "auv2-lab", manual="pad", power_button=True)
         link = Auv2Link(StateStore(), cfg, preview)
         original = link._manual = Mock(session="current")
-        link._attempt = 1
-        link._latest = 10.
-        event_loop_thread = threading.get_ident()
-
-        async def check(action, message):
-            link._session = "current"
-            preview.set_state(pad)
-            started = threading.Event()
-            finish = threading.Event()
-
-            def load(vehicle):
-                self.assertEqual(vehicle, cfg.vehicle_id)
-                self.assertNotEqual(threading.get_ident(), event_loop_thread)
-                started.set()
-                self.assertTrue(finish.wait(2.))
-                return loaded
-
-            with patch("groundstation.auv2_link.operator_context", side_effect=load) as read:
-                # 高频的状态刷新不应读取文件。
-                link._power_snapshot_locked("current")
-                read.assert_not_called()
-                task = asyncio.create_task(link.connect_power(
-                    "current", 1, cancelled=lambda: action == "close"))
-                try:
-                    self.assertTrue(await asyncio.to_thread(started.wait, 1.))
-                    self.assertTrue(link._current("current"))
-                    with self.assertRaisesRegex(ValueError, "正在检查"):
-                        await link.connect_power("current", 1)
-                    read.assert_called_once()
-                    if action == "exit":
-                        link.exit_power()
-                    elif action == "session":
-                        link._session = "new"
-                    elif action == "loss":
-                        preview.set_state(replace(pad, loss_seq=1))
-                    elif action == "x":
-                        preview.set_state(replace(pad, exit_seq=1))
-                finally:
-                    finish.set()
-                with self.assertRaisesRegex(ValueError, message):
-                    await task
+        link._attempt, link._session, link._latest = 1, "current", 10.
+        with (patch("groundstation.auv2_link.monotonic", return_value=10.),
+              patch("groundstation.auv2_link.ManualClient") as power):
+            for state, session, message in ((pad, "old", "遥测"),
+                                            (replace(pad, connected=False), "current", "手柄连接"),
+                                            (replace(pad, button_x=True), "current", "松开 X"),
+                                            (replace(pad, left_trigger=.1), "current", "扳机")):
+                preview.set_state(state)
+                with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                    link.connect_power(session, 1)
+            power.assert_not_called()
             original.request_stop.assert_not_called()
-            self.assertIsNone(link._power)
-            self.assertIsNone(link._preparing)
             self.assertEqual(link._attempt, 1)
-
-        with patch("groundstation.auv2_link.monotonic", return_value=10.):
-            for action, message in (("exit", "取消"), ("close", "取消"), ("session", "遥测"),
-                                    ("loss", "手柄"), ("x", "松开 X")):
-                with self.subTest(action=action):
-                    asyncio.run(check(action, message))
+            # 条件满足后仍用这一轮编号，再点一次直接连艇端动力端口。
+            preview.set_state(pad)
+            self.assertIs(link.connect_power("current", 1), power.return_value)
+            self.assertEqual(power.call_args.args[:3], ("127.0.0.1", 17883, "current"))
+            self.assertEqual(power.call_args.kwargs["target"], "live")
+            original.request_stop.assert_called_once_with()
 
     def test_power_ws_checks_origin_ownership_and_exit(self):
         from fastapi.testclient import TestClient
         from starlette.websockets import WebSocketDisconnect
         from groundstation.app import create_app
-        from unittest.mock import Mock
+        from unittest.mock import Mock, call
         path = "/api/v1/auv2/power"
         env = {"URGC_VEHICLE": "auv2", "URGC_AUV2_ID": "auv2-lab", "URGC_AUV2_HOST": "127.0.0.1",
                "URGC_AUV2_MANUAL": "pad", "URGC_AUV2_POWER_BUTTON": "1"}
@@ -1410,7 +1283,7 @@ class DryExecutePreconnect(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "网页确认"):
                 create_app()
         link = app.state.device_link
-        link._attempt = 1  # 没有新鲜艇况时，先拒绝无效会话，不能读取本机文件。
+        link._attempt = 1
         self.assertNotIn("/api/v1/auv2/gamepad/connect", [r.path for r in app.routes])
         origin = "http://127.0.0.1:8000"
         client = TestClient(app, base_url=origin, client=("127.0.0.1", 3777))
@@ -1420,43 +1293,10 @@ class DryExecutePreconnect(unittest.TestCase):
         with self.assertRaises(WebSocketDisconnect):
             with client.websocket_connect(websocket, headers={"origin": "https://example.com"}):
                 self.fail("错误来源")
-        with (patch("groundstation.auv2_link.operator_context") as load,
-              client.websocket_connect(websocket, headers=headers) as ws):
+        # 还没有新鲜艇况，页面应收到具体原因。
+        with client.websocket_connect(websocket, headers=headers) as ws:
             ws.send_json(body)
             self.assertIn("遥测", ws.receive_json()["error"])
-            load.assert_not_called()
-
-        # 走真正的网页接口。在文件读取完成前发来退出或关页，不能先停回显再补救。
-        link._session = "one"
-        link._latest = 10.
-        original = link._manual = Mock(session="one")
-        for event in ("exit", None):
-            reading = threading.Event()
-            finish = threading.Event()
-
-            def slow_load(_vehicle):
-                reading.set()
-                self.assertTrue(finish.wait(2.))
-                return ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-
-            with (self.subTest(event=event),
-                  patch("groundstation.auv2_link.monotonic", return_value=10.),
-                  patch("groundstation.auv2_link.operator_context", side_effect=slow_load),
-                  patch("groundstation.auv2_link.ManualClient") as power,
-                  client.websocket_connect(websocket, headers=headers) as ws):
-                ws.send_json(body)
-                try:
-                    self.assertTrue(reading.wait(1.))
-                    if event is None:
-                        ws.close()
-                    else:
-                        ws.send_text(event)
-                finally:
-                    finish.set()
-                self.assertEqual(ws.receive()["type"], "websocket.close")
-                power.assert_not_called()
-                original.request_stop.assert_not_called()
-                self.assertIsNone(link._preparing)
 
         owner = Mock(shutdown_pending=True)
         with patch.object(link, "connect_power", return_value=owner) as begin, patch.object(link, "exit_power") as end:
@@ -1465,7 +1305,16 @@ class DryExecutePreconnect(unittest.TestCase):
                     ws.send_json(body | extra)
                     self.assertIn("error", ws.receive_json())
             begin.assert_not_called()
-            for event in ("exit", "arm", None):
+            # 设定限幅不影响连接。格式不对的消息与其他未知消息一样，结束本次动力。
+            with client.websocket_connect(websocket, headers=headers) as ws:
+                ws.send_json(body)
+                self.assertTrue(ws.receive_json()["accepted"])
+                for event in ("limit 45", "keep", "limit 100", "exit"):
+                    ws.send_text(event)
+                with self.assertRaises(WebSocketDisconnect):
+                    ws.receive_text()
+            self.assertEqual(owner.set_limit.call_args_list, [call(45), call(100)])
+            for event in ("exit", "arm", "limit", "limit 0", "limit 101", "limit 4.5", "limit 45 80", None):
                 end.reset_mock()
                 with client.websocket_connect(websocket, headers=headers) as ws:
                     ws.send_json(body)
@@ -1476,6 +1325,7 @@ class DryExecutePreconnect(unittest.TestCase):
                     with self.assertRaises(WebSocketDisconnect):
                         ws.receive_text()
                 end.assert_called_once_with(owner)
+            self.assertEqual(owner.set_limit.call_count, 2)
             self.assertEqual(client.post(path + "/exit").status_code, 403)
             self.assertEqual(client.post(path + "/exit", headers=headers).status_code, 202)
             end.assert_called_with()
@@ -1490,11 +1340,11 @@ class DryExecutePreconnect(unittest.TestCase):
             received_take.append(_read_line(conn))
             conn.sendall(b"POLL/3 1\n")
             received_cmds.append(_read_line(conn))
-            conn.sendall(b"ECHO/3 1 ready 0 0 0 0 0 0 0 0 blocked prestream 0 none disarmed 0\n")
+            conn.sendall(b"ECHO/3 1 ready 0 0 0 0 0 0 0 0 blocked prestream 0 none disarmed 0 30\n")
             if pad_drop_ready.wait(2.0):
                 conn.sendall(b"POLL/3 2\n")
                 received_cmds.append(_read_line(conn))
-                conn.sendall(b"ECHO/3 2 lost 0 0 0 0 0 0 0 0 blocked pad_lost 0 none disarmed 0\n")
+                conn.sendall(b"ECHO/3 2 lost 0 0 0 0 0 0 0 0 blocked pad_lost 0 none disarmed 0 30\n")
 
         preview = _MutablePreview(GamepadSnapshot(0, connected=False, loss_seq=1))
         link, read_decorated, counts, errors, drop_telem_1, cleanup = self._start_harness(
@@ -1502,7 +1352,7 @@ class DryExecutePreconnect(unittest.TestCase):
         )
         try:
             link.start()
-            # 1) 手柄晚 0.4 秒上线：等待期间不建 TLS 连接，不影响艇况新鲜度。
+            # 1) 手柄晚 0.4 秒上线：等待期间不建动力连接，不影响艇况新鲜度。
             self.assertTrue(_wait_until(
                 lambda: (read_decorated().get("auv_manual") or {}).get("error") is not None))
             waiting = read_decorated()
@@ -1541,7 +1391,7 @@ class DryExecutePreconnect(unittest.TestCase):
             self.assertEqual(counts["manual"], 0)
             self.assertFalse(read_decorated()["auv_manual"]["restart_required"])
 
-            # 3) 松开 LB 但右摇杆偏离死区：仍不建立 TLS 连接。
+            # 3) 松开 LB 但右摇杆偏离死区：仍不建立动力连接。
             preview.set_state(GamepadSnapshot(
                 0, connected=True, left_bumper=False, right_y=0.25, loss_seq=1, release_seq=1,
             ))
@@ -1562,7 +1412,7 @@ class DryExecutePreconnect(unittest.TestCase):
             first_session = active["vehicle"]["session_id"]
             self.assertEqual(counts["manual"], 1)
             self.assertEqual(received_take, [f"TAKE/3 {active['vehicle']['control_session_id']}"])
-            self.assertEqual(received_cmds, ["AUV2/3 1 pad steer 50 -80 100 -100 0 0"])
+            self.assertEqual(received_cmds, ["AUV2/3 1 pad steer 50 -80 100 -100 0 0 0"])
             self.assertTrue(active["auv_manual"]["running"])
             self.assertFalse(active["auv_manual"]["restart_required"])
             self.assertIsNone(active["auv_manual"]["error"])
@@ -1575,7 +1425,7 @@ class DryExecutePreconnect(unittest.TestCase):
             self.assertTrue(_wait_until(
                 lambda: read_decorated().get("auv_manual", {}).get("restart_required") is True))
             ended = read_decorated()
-            self.assertEqual(received_cmds[1], "AUV2/3 2 pad lost 0 0 0 0 0 0")
+            self.assertEqual(received_cmds[1], "AUV2/3 2 pad lost 0 0 0 0 0 0 0")
             self.assertFalse(ended["auv_manual"]["running"])
             self.assertTrue(ended["auv_manual"]["restart_required"])
             self.assertFalse(ended["auv_manual"]["stop_confirmed"])
@@ -1709,7 +1559,7 @@ class DryExecutePreconnect(unittest.TestCase):
                 _read_line(conn)
                 conn.sendall(b"POLL/3 1\n")
                 _read_line(conn)
-                conn.sendall(b"ECHO/3 1 ready 0 0 0 0 0 0 0 0 blocked prestream 0 none disarmed 0\n")
+                conn.sendall(b"ECHO/3 1 ready 0 0 0 0 0 0 0 0 blocked prestream 0 none disarmed 0 30\n")
                 drop_control.wait(2.0)
 
         preview = _MutablePreview(GamepadSnapshot(0, connected=True))

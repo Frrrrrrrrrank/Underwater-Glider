@@ -623,6 +623,12 @@ export function describeInput(echo: AuvEcho) {
   return { label: labels.join(' · '), detail: details.join('，'), note: lt || rt ? '扳机行程按比例混控' : active.length === 1 ? '艇端死区 10%' : '各通道读数以艇端回显为准' }
 }
 
+export const validLimit = (n: unknown): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 1 && n <= 100
+
+/** 本次连接已解锁并接管。由别处解锁、等待回执或正在上锁都不算，艇端也不会采用此时的限幅。 */
+export const powerUnlocked = (p: AuvPower) => p.phase === 'connected' && p.lock_state === 'armed'
+  && ['release_and_center', 'armed_ready', 'active'].includes(p.reason ?? '')
+
 export function readPower(value: unknown): AuvPower | null {
   if (!isRecord(value) || !['preview', 'connecting', 'connected', 'stopping'].includes(String(value.phase))
       || !['armed', 'disarmed', 'unknown'].includes(String(value.lock_state))
@@ -630,6 +636,7 @@ export function readPower(value: unknown): AuvPower | null {
       || typeof value.can_start !== 'boolean' || (value.can_start && value.phase !== 'preview')
       || typeof value.attempt !== 'number' || !Number.isSafeInteger(value.attempt) || value.attempt < 0
       || typeof value.held_ms !== 'number' || !Number.isInteger(value.held_ms) || value.held_ms < 0 || value.held_ms > 2000
+      || !(value.limit_percent == null || validLimit(value.limit_percent))
       || ![value.reason, value.last_reason].every(v => v === null || typeof v === 'string')) return null
   return value as unknown as AuvPower
 }
@@ -651,7 +658,7 @@ export function powerHint(p: AuvPower, echo: AuvEcho): string {
       return fault[p.last_reason || ''] || '上锁未确认，请检查飞控'
     }
     if (p.reason) return p.reason
-    if (p.outcome === 'not_connected') return '动力未连接，请检查执行服务和证书'
+    if (p.outcome === 'not_connected') return '动力未连接，请检查 Jetson 动力服务'
     return p.outcome === 'locked' ? '已上锁，动力已断开' : '输入自动回显'
   }
   if (p.phase === 'stopping') return '正在上锁并退出'

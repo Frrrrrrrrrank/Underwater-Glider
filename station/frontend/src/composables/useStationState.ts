@@ -12,6 +12,8 @@ import {
   readAuvPressure,
   readPower,
   powerHint,
+  powerUnlocked,
+  validLimit,
   validSequence,
   type AuvEcho,
   type AuvReceipt,
@@ -61,6 +63,12 @@ export interface PadConnection {
   slot?: number | null
   error: string | null
   connect: () => Promise<void>
+  limit?: PowerLimit
+}
+export interface PowerLimit {
+  percent: number | null  // 艇端回报的当前值
+  hint: string | null     // 不能改的原因。为空时可改
+  set: (percent: number) => void
 }
 
 // 只在 App 创建一次；所有面板接收同一份状态，不各自打开 WebSocket。
@@ -322,6 +330,17 @@ export function useStationState() {
       exiting.value = false
     })
   }
+  // 限幅由艇端保管，默认值也在艇端。这里只转发本页操作者设定的数，页面显示的始终是艇端回报值。
+  const powerLimit = computed<PowerLimit>(() => {
+    const p = power.value
+    const elsewhere = !powerSocket.value && !!p && p.phase !== 'preview'
+    const unlocked = !!p && powerUnlocked(p) && !exiting.value && coreLive.value
+    return { percent: p?.limit_percent ?? null, set: setLimit,
+      hint: elsewhere ? '请在连接动力的页面修改' : unlocked ? null : '解锁后可改' }
+  })
+  function setLimit(percent: number): void {
+    if (powerLimit.value.hint === null && validLimit(percent)) powerSocket.value?.send('limit ' + percent)
+  }
   // 两处入口共享一条请求。收到 202 只表示线程已启动，连接状态始终由新一轮艇端回显决定。
   const connectPending = ref(false)
   const connectError = ref<string | null>(null)
@@ -347,7 +366,7 @@ export function useStationState() {
         && now.value - acceptedAt.value < AUV_TELEMETRY_TIMEOUT_MS
       return { label: leaving ? '退出中…' : active ? '退出动力' : '连接动力',
         power: true, slot: snapshot.value?.auv_manual?.pad_index, pending: leaving,
-        disabled: leaving || (!active && !eligible), connect: togglePower,
+        disabled: leaving || (!active && !eligible), connect: togglePower, limit: powerLimit.value,
         error: powerError.value ?? (!active && p && (p.reason || p.outcome)
           ? powerHint(p, auvEcho.value) : null) }
     }
