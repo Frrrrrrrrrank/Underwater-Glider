@@ -61,10 +61,14 @@ def create_app(
     )
     if device_link_enabled is None:
         device_link_enabled = _environment_flag("URGC_DEVICE_LINK_ENABLED", True)
+    station_dir = Path(__file__).resolve().parents[1]
+    log_dir = Path(os.getenv("URGC_LOG_DIR", str(station_dir / "logs" / "sessions")))
+    recorder = (SessionRecorder(log_dir) if device_link_enabled and link_manager is None
+                and _environment_flag("URGC_RECORDING_ENABLED", True) else None)
     if auv:
         if link_manager is not None or control_enabled or _environment_flag("URGC_CONTROL_ENABLED", False):
             raise ValueError("AUV2 和滑翔机控制入口不得同时启用")
-        link_manager = Auv2Link(station_store, auv, input_preview) if device_link_enabled else None
+        link_manager = Auv2Link(station_store, auv, input_preview, recorder=recorder) if device_link_enabled else None
         control_enabled = False
     elif link_manager is None and device_link_enabled:
         link_manager = EthernetRealtimeLink(
@@ -72,11 +76,7 @@ def create_app(
             host=os.getenv("URGC_DEVICE_HOST", "192.168.57.100"),
             port=int(os.getenv("URGC_DEVICE_PORT", "8800")),
             raw_capture_enabled=_environment_flag("URGC_RAW_CAPTURE_ENABLED", False),
-            recorder=(
-                SessionRecorder(Path(os.getenv(
-                    "URGC_LOG_DIR", str(Path(__file__).resolve().parents[1] / "logs" / "sessions")
-                ))) if _environment_flag("URGC_RECORDING_ENABLED", True) else None
-            ),
+            recorder=recorder,
         )
 
     if control_enabled is None:
@@ -92,9 +92,8 @@ def create_app(
                             int(os.getenv("URGC_DEVICE_PORT", "8800"))))
         launch_profile = {"vehicle": "glider", "manual": "control" if manual_control.enabled else "off",
                           "host": host, "port": port}
-    station_dir = Path(__file__).resolve().parents[1]
     catalog = session_catalog or SessionCatalog({
-        "web": Path(os.getenv("URGC_LOG_DIR", str(station_dir / "logs" / "sessions"))),
+        "web": log_dir,
         "cli": station_dir / "logs" / "control" / "experiments",
     }, active=getattr(link_manager, "recording_snapshot", None))
 

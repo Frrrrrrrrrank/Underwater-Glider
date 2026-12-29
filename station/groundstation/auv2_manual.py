@@ -46,10 +46,13 @@ class PadReader:
             raise ValueError("需要固定的 XInput 槽位 0..3")
         self.preview, self.index, self.clock = preview, index, clock
         self._events = None
+        self.last_sample = None
         self.direct, self.operator = direct or operator, operator
 
     def __call__(self) -> Command:
         sample, running = self.preview.control_sample(self.index)
+        # 保留本次询问实际读到的不可变快照。写日志时不再读手柄，避免错记下一拍按键。
+        self.last_sample = sample
         events = (sample.exit_seq, sample.loss_seq, sample.release_seq, sample.arm_break_seq)
         old = self._events or events
         self._events = events
@@ -191,7 +194,8 @@ class ManualClient:
     """由已确认的艇况会话拥有。断开或换艇后结束，不自动重新取得操纵。"""
     def __init__(self, host: str, port: int, session: str, current: Callable[[], bool],
                  *, reader: PadReader | None = None, vehicle_id: str = "", boot_id: str = "",
-                 simulation=demo_input, target="preview", replace_preview: ManualClient | None = None):
+                 simulation=demo_input, target="preview", replace_preview: ManualClient | None = None,
+                 recorder=None):
         # preview 只接回显端口。dry 和 live 接动力端口，由本机手柄操纵并核对艇号与启动标识。
         if target not in ("preview", "dry", "live"):
             raise ValueError("连接用途必须是 preview/dry/live")
@@ -206,6 +210,7 @@ class ManualClient:
         self.exit_locked = False
         self._host, self._port, self._current = host, port, current
         self._reader, self._sim = reader, simulation
+        self._recorder = recorder
         if self._operator:
             reader.direct = reader.operator = True
         self._vehicle_id, self._boot_id = vehicle_id, boot_id
@@ -247,6 +252,12 @@ class ManualClient:
     def shutdown_pending(self):
         return self._thread.is_alive()
 
+    def _terminal_reason(self):
+        """艇端主动结束时，动力通道给出原因，回显通道只提供最终状态。"""
+        if self._last and self._last["terminal"]:
+            return self._last.get("output_reason", self._last["state"])
+        return None
+
     def state_snapshot(self) -> tuple[dict, bool]:
         with self._lock:
             frame = deepcopy(self._last)
@@ -256,8 +267,8 @@ class ManualClient:
                     frame = None
             alive = self._thread.is_alive()
             waiting = self._waiting if alive else None
-            end_reason = self._end_reason or (self._stop_cause if not alive else None) or (self._last.get("output_reason", self._last["state"])
-                                              if self._last and self._last["terminal"] else self._error)
+            end_reason = (self._end_reason or (self._stop_cause if not alive else None)
+                          or self._terminal_reason() or self._error)
             return ({"echo": frame, "error": waiting or self._error, "count": self._count,
                      "end_reason": end_reason,
                      "transport": self._target,
@@ -306,6 +317,12 @@ class ManualClient:
                 with self._lock:
                     self._waiting = None
                 return False
+
+    def _record(self, kind: str, **values):
+        if self._recorder:
+            self._recorder.record_auv2(
+                self.session, kind, control_session_id=self.control_session,
+                source="pad" if self._reader else "sim", transport=self._target, **values)
 
     def _run(self):
         try:
@@ -370,12 +387,17 @@ class ManualClient:
                     # 发送异常也可能已有部分字节送达。此后若没有停止回执，按未确认处理。
                     self.take_sent = True
                     sock.sendall(f"TAKE/3 {self.control_session}\n".encode("ascii"))
+                self._record("manual.connected")
                 self._exchange(sock, 3 if self._operator else 1, lines)
         except Exception as exc:
             with self._lock:
                 self._waiting = None
                 self._error = str(exc) or type(exc).__name__
             LOGGER.warning("AUV2 操纵已结束，停止待确认。%s", self._error)
+        finally:
+            self._record("manual.ended", error=self._error,
+                         reason=self._end_reason or self._stop_cause or self._terminal_reason(),
+                         stop_confirmed=bool(self._last and self._last["stop_confirmed"]))
 
     def _exchange(self, sock, version, lines):
         source = "pad" if self._reader else "sim"
@@ -415,6 +437,10 @@ class ManualClient:
             # Windows 某些版本的 monotonic 分辨率低，短回环用高分辨率间隔计时。
             sent_ns = perf_counter_ns()
             sock.sendall(payload)
+            # 发送成功就记一行。即使之后超时，也能按操纵会话和序号找到未获回应的指令。
+            self._record("control", seq=seq, request=request,
+                         limit_request_percent=values[-1] if version == 3 else None,
+                         sample=self._reader.last_sample if isinstance(self._reader, PadReader) else None)
             deadline = sent + LIMIT_S
             echo = parse_echo(lines.read(deadline, 192 if version == 3 else 128),
                               seq, request, version)
@@ -428,6 +454,7 @@ class ManualClient:
             received = monotonic()
             echo.update(source=source, session_id=self.session, control_session_id=self.control_session,
                         response_ms=round((perf_counter_ns() - sent_ns) / 1e6, 3))
+            self._record("thrusters", seq=seq, echo=echo)
             with self._lock:
                 self._last, self._received = echo, received
                 self._count += 1

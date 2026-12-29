@@ -34,7 +34,7 @@ PB3 释放点 0% 测到 PB5 释放点 100%，再回到 50%。只有两轴都成�
 
 - Glider 仍由原设备端口接收，连接成功由 `_handle_connection` 发送分级订阅。网页等到本次会话收到原解析器接受的专属主题才显示 Glider。首条遥测一直没到时先查连接和订阅，界面不使用「接管」补发，因为准备接管还会尝试发送中立控制包。
 - AUV2 后台由 `app.py`、`auv2_link.py` 和 `auv2_manual.py` 组成，主动连接指定的 Jetson。H7 订阅和 `/api/v1/ws/control` 均关闭。独立的动力入口只允许本机网页确认或退出，网页不能发送轴值或飞控命令。
-- 状态查询沿用 `GET /api/v1/health`、`GET /api/v1/state`、`GET /api/v1/input/gamepad` 和 `WS /api/v1/ws/state`，`GET /api/v1/recording` 在 AUV2 模式下返回未启用。
+- 状态查询沿用 `GET /api/v1/health`、`GET /api/v1/state`、`GET /api/v1/input/gamepad` 和 `WS /api/v1/ws/state`。两种艇型都可用 `GET /api/v1/recording` 查看笔记本上的记录目录、行数和写入错误。
 - AUV2 快照的 `vehicle` 含 `model`、`vehicle_id`、`boot_id`、`origin`、设备会话 `session_id`、十进制字符串 `sequence` 及可空的操纵连接 `control_session_id`。只读艇况校验 `auv_estimator`、`auv_attitude`、`auv_pressure`、`auv_depth` 四组样本，姿态取 `telemetry.auv_attitude`。`auv_echo` 同时提供双杆四轴、两扳机和同序号的八路回显，用十进制字符串保留完整 64 位序号，`auv_manual` 说明本次操纵连接状态。详见[可选字段](../frontend/src/types.ts)及[前端失效处理](../frontend/README.md#双艇只读显示)。
 - `websocket_state` 按上一份快照安排下一次取数。仅当设备在线、AUV2 声明与非空设备会话一致且没有同会话的旧艇来源，才按单调时钟每 50 ms 取最新快照，错过整拍从当前时刻重排，不积压或补发旧帧。Glider、未知身份、冲突及断线沿用 100 ms。此周期只影响状态推送，控制循环、租约、设备协议和日志频率保持原样。
 
@@ -565,6 +565,27 @@ frontend/dist 存在时会由核心托管；开发阶段可单独运行 Vite。�
 socket 必须只有一个所有者，多 worker 会产生多个互相竞争的核心实例。
 
 ## 会话记录
+
+### AUV2
+
+双击 `URGC-AUV2.cmd` 后，后台收到第一帧通过校验的艇况就自动写入笔记本的
+`station/logs/sessions/AUV2_<UTC时间>_<会话号>/`。无需打开记录页或连接动力。
+艇况断线后重连会新建目录。同一艇况连接内切换回显、连接或退出动力，文件继续写在原目录。
+在「会话记录」查看当前目录和行数，在「历史会话」下载文件。实验结束后在管理窗口点「退出核心」收尾。
+
+| 文件 | 内容 |
+| --- | --- |
+| `telemetry.csv` | 每帧艇况一行。含姿态、深度、垂向速度、外压、上锁状态和估计器诊断。无效测量留空，保留原因、设备号和错误计数。 |
+| `control.csv` | 每次成功写入操纵连接的动作、双杆四轴（−1000 至 1000）、扳机（0 至 1000）、按键和限幅请求。动力连接的限幅请求为 0 表示本帧不调整。 |
+| `thrusters.csv` | 每条有效回执中的 T1–T8 混控请求、状态和响应时间。动力连接还记录输出许可、上锁状态、上次发布的序号与类型。八路数值为相对量，不能用来推算实测转速或 PWM。 |
+| `events.jsonl` | 艇况会话起止、操纵连接与结束原因、停止确认、上锁和输出许可变化。 |
+| `raw.log` | 笔记本收包 UTC 时间、制表符、通过校验的艇况原始 JSON 行。 |
+
+操纵指令和回执用 `control_session_id` 与 `seq` 对应。若发出后断线，指令仍在，缺失的回执不补零。
+艇况序号独立，各组的 `sample_us` 是艇端采样时刻。笔记本 `*_at` 是 UTC 时间，`*_ns` 是本机单调时钟。
+本功能只记录地面站收到和发出的数据，不录制原始 IMU、声呐或视频。写盘在线程中异步完成，队列溢出或写入失败会报告错误。
+
+### Glider
 
 默认自动记录到 station/logs/sessions 下的独立会话目录。每次设备 TCP 连接建立新目录：
 

@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+import csv
 from dataclasses import replace
 import json
 import os
 from pathlib import Path
 import socket
 import sys
+import tempfile
 import threading
 from time import monotonic, sleep
 import unittest
@@ -1082,7 +1084,10 @@ class DryExecutePreconnect(unittest.TestCase):
             # 桌面进程或 XInput。手柄为可控的本机快照，只有端口是测试值。
             from fastapi.testclient import TestClient
             from groundstation.app import create_app
+            logs = tempfile.TemporaryDirectory()
+            self.addCleanup(logs.cleanup)
             env = {"URGC_VEHICLE": "auv2", "URGC_CONTROL_ENABLED": "0",
+                   "URGC_LOG_DIR": logs.name, "URGC_RECORDING_ENABLED": "1",
                    "URGC_AUV2_ID": cfg.vehicle_id, "URGC_AUV2_HOST": cfg.host,
                    "URGC_AUV2_ORIGIN": cfg.origin, "URGC_AUV2_PORT": str(cfg.port),
                    "URGC_AUV2_PAD": str(cfg.index), "URGC_AUV2_MANUAL": manual,
@@ -1239,6 +1244,31 @@ class DryExecutePreconnect(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertTrue(_wait_until(lambda: read()["auv_manual"]["mode"] == "pad"))
         self.assertEqual(counts["manual"], 2)
+
+        # 笔记本只有一次艇况连接。两次动力接管、普通回显复用同一目录，但控制序号分开。
+        link.stop()
+        files = link.recording_snapshot()["files"]
+        with open(files["control"], encoding="utf-8", newline="") as stream:
+            commands = list(csv.DictReader(stream))
+        with open(files["thrusters"], encoding="utf-8", newline="") as stream:
+            echoes = list(csv.DictReader(stream))
+        live = [row for row in commands if row["transport"] == "live"]
+        self.assertEqual({row["session_id"] for row in commands + echoes}, {session})
+        # 第二次在 TAKE 后、第一次 POLL 前就断了。事件保留本次连接，不能杜撰一条控制指令。
+        self.assertEqual({row["control_session_id"] for row in live}, {sessions[0].split()[1]})
+        events = [json.loads(line) for line in Path(files["events"]).read_text(encoding="utf-8").splitlines()]
+        ended = [event for event in events if event["type"] == "manual.ended" and event["transport"] == "live"]
+        self.assertTrue(any(e["type"] == "manual.ended" and e["transport"] == "preview"
+                            and e["reason"] == "stopped" for e in events))
+        self.assertEqual([event["control_session_id"] for event in ended], [s.split()[1] for s in sessions])
+        self.assertTrue(ended[0]["stop_confirmed"])
+        self.assertTrue(ended[1]["error"])
+        self.assertFalse(ended[1]["stop_confirmed"])
+        self.assertTrue(any(row["button_x"] == "True" and row["action"] == "disarm" for row in live))
+        self.assertEqual(sum(row["limit_request_percent"] == "45" for row in live), 1)
+        self.assertTrue(any(row["limit_percent"] == "45" and row["lock_state"] == "disarmed"
+                            and row["output_enabled"] == "False" for row in echoes))
+        self.assertTrue(any(row["transport"] == "preview" and row["output_enabled"] == "" for row in echoes))
 
     def test_power_click_checks_current_session_and_pad(self):
         # 点击当时艇况已换、手柄拔出、按着 X 或扳机没松，都留在原回显，不发起动力连接。

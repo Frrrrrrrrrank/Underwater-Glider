@@ -10,12 +10,12 @@ import os
 import re
 import socket
 from threading import Event, Lock, Thread
-from time import monotonic
+from time import monotonic, monotonic_ns
 from uuid import uuid4
 
 from .auv2_manual import ManualClient, PadReader, U64_MAX, pad_wait_reason
-from .models import LinkStatus
-from .session_recorder import disabled_recording_snapshot
+from .models import LinkStatus, utc_now_iso
+from .session_recorder import SessionRecorder, disabled_recording_snapshot
 
 LOGGER = logging.getLogger(__name__)
 TOPICS = {"auv_estimator": 250, "auv_attitude": 250, "auv_pressure": 250, "auv_depth": 250}
@@ -147,8 +147,9 @@ def parse_frame(raw: bytes, cfg: Settings) -> dict:
 
 class Auv2Link:
     """艇况和双击入口的只读回显可恢复。执行连接始终逐次人工确认。"""
-    def __init__(self, store, cfg: Settings, preview):
+    def __init__(self, store, cfg: Settings, preview, *, recorder: SessionRecorder | None = None):
         self._store, self.cfg, self._preview = store, cfg, preview
+        self._recorder = recorder
         self._stop = Event()
         self._lock = Lock()
         self._manual = None
@@ -175,11 +176,11 @@ class Auv2Link:
 
     @property
     def shutdown_pending(self):
-        return self._thread.is_alive() or bool(self._manual and self._manual.shutdown_pending)
+        return (self._thread.is_alive() or bool(self._manual and self._manual.shutdown_pending)
+                or bool(self._recorder and self._recorder.shutdown_pending))
 
-    @staticmethod
-    def recording_snapshot():
-        return disabled_recording_snapshot()
+    def recording_snapshot(self):
+        return self._recorder.snapshot() if self._recorder else disabled_recording_snapshot()
 
     def _current(self, session):
         with self._lock:
@@ -193,7 +194,7 @@ class Auv2Link:
         """首次连接与手动重连走同一构造路径。新线程首次检查艇况前会等本锁释放。"""
         manual = ManualClient(
             self.cfg.host, self.cfg.manual_port, session, lambda: self._current(session),
-            reader=reader, vehicle_id=self.cfg.vehicle_id, boot_id=self._boot,
+            reader=reader, vehicle_id=self.cfg.vehicle_id, boot_id=self._boot, recorder=self._recorder,
             target={"execute": "live", "dry": "dry"}.get(self.cfg.manual, "preview"))
         manual.start()
         # 从不清空旧引用，否则下一帧艇况会把退出误认为首次连接。
@@ -265,7 +266,7 @@ class Auv2Link:
                 raise ValueError(reason)
             power = ManualClient(
                 self.cfg.host, POWER_PORT, session, lambda: self._current(session),
-                reader=reader, vehicle_id=self.cfg.vehicle_id, boot_id=self._boot,
+                reader=reader, vehicle_id=self.cfg.vehicle_id, boot_id=self._boot, recorder=self._recorder,
                 target="live", replace_preview=self._manual)
             self._manual.request_stop()
             power.start()
@@ -359,6 +360,13 @@ class Auv2Link:
         snapshot["auv_manual"] = state
 
     def _run(self):
+        try:
+            self._serve()
+        finally:
+            if self._recorder:
+                self._recorder.stop()
+
+    def _serve(self):
         peer = f"{self.cfg.host}:{self.cfg.port}"
         self._store.set_link(LinkStatus.WAITING, peer=peer)
         while not self._stop.is_set():
@@ -370,12 +378,16 @@ class Auv2Link:
                 error = str(exc) or type(exc).__name__
             finally:
                 with self._lock:
+                    session = self._session
                     self._session = self._boot = None
                     manual = self._manual
                 # 先撤掉旧会话，停止回执即使晚到也不能赋给下一次连接。
                 self._store.set_link(LinkStatus.DISCONNECTED, peer=peer, last_error=error)
                 if manual:
                     manual.stop()
+                # 先让操纵线程交回最后的停止回执，再结束同一艇况目录。未收到首帧不建空目录。
+                if self._recorder and session is not None:
+                    self._recorder.end_session("station_stopped" if self._stop.is_set() else error)
             if self._stop.wait(0.5):
                 break
         self._store.set_link(LinkStatus.STOPPED)
@@ -392,6 +404,8 @@ class Auv2Link:
             packet = sock.recv(MAX_FRAME)
             if not packet:
                 raise ConnectionError("艇况连接断开")
+            # 以包含换行符的这一批字节到达为准，拆帧、校验和建档耗时不计入接收时刻。
+            stamp = (utc_now_iso(), monotonic_ns()) if self._recorder else None
             buf.extend(packet)
             while b"\n" in buf:
                 line, _, buf = buf.partition(b"\n")
@@ -399,7 +413,8 @@ class Auv2Link:
                 now = monotonic()
                 if now >= deadline or frame["seq"] <= seq or (boot and frame["boot_id"] != boot):
                     raise ValueError("艇况超时、序号倒退或艇端重启")
-                if boot is None:
+                first = boot is None
+                if first:
                     self._store.set_link(LinkStatus.CONNECTED, session_id=session, peer=peer)
                 boot, seq = frame["boot_id"], frame["seq"]
                 deadline = now + 0.250
@@ -407,6 +422,11 @@ class Auv2Link:
                             "origin": self.cfg.origin, "session_id": session, "sequence": str(seq)}
                 if not self._store.publish_auv2(identity, frame["samples"]):
                     raise ValueError("艇况会话已失效")
+                # 按艇端序号记录一次。网页刷新不触发记录，各传感器是否有新样本看各自的 sample_us。
+                if self._recorder:
+                    if first:
+                        self._recorder.begin_session(session, peer, vehicle=identity)
+                    self._recorder.record_auv2(session, "telemetry", stamp=stamp, raw=line, frame=frame)
                 with self._lock:
                     if self._power and self._session and now - self._latest >= .150:
                         self._power.request_stop("telemetry_stale")

@@ -11,7 +11,7 @@ from typing import Callable, Dict, Optional
 
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,159}\Z")
-_DIRECTORY = re.compile(r"[0-9]{8}_[0-9]{6}[A-Za-z0-9_-]*\Z")
+_DIRECTORY = re.compile(r"(?:AUV2_)?[0-9]{8}_[0-9]{6}[A-Za-z0-9_-]*\Z")
 _EXTENSIONS = {".csv", ".json", ".jsonl", ".log"}
 _READ_LIMIT = 64 * 1024
 
