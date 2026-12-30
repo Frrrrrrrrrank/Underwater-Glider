@@ -176,7 +176,7 @@ export function readAuvPressure(identity: VehicleIdentity | null, sample: Teleme
   let deviceId: number | null = null
   if ('device_id' in sample.data) {
     const id = sample.data.device_id
-    if (typeof id !== 'number' || !Number.isInteger(id) || id <= 0 || id === sample.data.air_device_id) return null
+    if (typeof id !== 'number' || !Number.isInteger(id) || id <= 0) return null
     deviceId = id
   }
   const pressurePa = finiteField(sample, 'pressure_pa')
@@ -658,7 +658,7 @@ export function powerHint(p: AuvPower, echo: AuvEcho): string {
       return fault[p.last_reason || ''] || '上锁未确认，请检查飞控'
     }
     if (p.reason) return p.reason
-    if (p.outcome === 'not_connected') return '动力未连接，请检查 Jetson 动力服务'
+    if (p.outcome === 'not_connected') return '动力未连接，请检查 Jetson 上的 gateway'
     return p.outcome === 'locked' ? '已上锁，动力已断开' : '输入自动回显'
   }
   if (p.phase === 'stopping') return '正在上锁并退出'

@@ -43,6 +43,7 @@ const props = defineProps<{
   slotInControl: boolean
   connectedGamepads: number[]
   mode: 'video' | 'map'
+  camera: string | null
   track: Track
   navigation: NavigationSummary
   activePage: boolean
@@ -129,7 +130,9 @@ const metrics = [
     <div class="home-stage" :class="{ 'right-pinned': right.pinned, 'right-open': right.visible, 'map-mode': mode === 'map' }">
       <section class="situation-view" aria-label="机器人态势仪表">
         <RelativeTrack v-if="mode === 'map' && activePage" :track="track" />
-        <div class="instrument-layout">
+        <!-- 撤下画面时只清 src。直接删掉元素，浏览器还会继续取流。 -->
+        <img v-show="camera" :src="camera ?? undefined" class="camera" alt="相机画面" data-testid="camera" />
+        <div class="instrument-layout" :class="{ 'over-camera': camera }">
           <div class="attitude" data-testid="home-attitude" :data-valid="poseValid">
 
             <div class="attitude-drawing">
@@ -347,6 +350,8 @@ const metrics = [
 .right-pinned { --pinned:var(--side); }
 .situation-view { background:var(--instrument-bg); position:absolute; inset:0 var(--pinned) 0 0; overflow:hidden; min-width:0; }
 .instrument-layout { position:absolute; inset:0; pointer-events:none; color:var(--text); font-variant-numeric:tabular-nums; }
+.camera { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; background:#000; }
+.over-camera { --text:#fff; --muted:#fff; --subdued:#ccc; --hud-tick:#fff; --hud-frame:#ddd; --reticle:#dfc7ff; filter:drop-shadow(0 0 2px #000); }
 .attitude { position:absolute; top:50%; left:50%; width:min(70%,88vh,790px); transform:translate(-50%,-50%); }
 .attitude-drawing { position:relative; }
 .attitude svg { display:block; width:100%; overflow:visible; }

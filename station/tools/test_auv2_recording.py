@@ -69,8 +69,7 @@ class Auv2Recording(unittest.TestCase):
                 second["seq"] = 2
                 second["samples"]["auv_estimator"]["data"].update(status_fresh=True, disarmed=False)
                 second["samples"]["auv_pressure"].update(sample_us=110000, valid=False, reason="stale")
-                second["samples"]["auv_pressure"]["data"].update(
-                    air_device_id=4028193, temperature_c=25.0, error_count=7)
+                second["samples"]["auv_pressure"]["data"].update(temperature_c=25.0, error_count=7)
                 lines = [json.dumps(obj) for obj in (first, second)]
                 conn.sendall(("\n".join(lines) + "\n").encode())
                 self.assertTrue(_wait_until(lambda: current()["rows"].get("telemetry") == 2))
@@ -96,8 +95,7 @@ class Auv2Recording(unittest.TestCase):
             self.assertEqual((a["depth_m"], a["yaw_deg"], b["pressure_pa"]), ("0", "", ""))
             self.assertEqual((b["pressure_sample_us"], b["depth_sample_us"]), ("110000", "100000"))
             self.assertEqual((b["pressure_valid"], b["pressure_reason"]), ("False", "stale"))
-            self.assertEqual((b["device_id"], b["air_device_id"], b["error_count"], b["temperature_c"]),
-                             ("5142033", "4028193", "7", ""))
+            self.assertEqual((b["device_id"], b["error_count"], b["temperature_c"]), ("5142033", "7", ""))
             log = events(directory / "events.jsonl")
             locks = [e for e in log if e["type"] == "lock.changed"]
             self.assertEqual([e["disarmed"] for e in locks], [True, False])

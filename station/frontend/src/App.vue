@@ -93,7 +93,7 @@ const auvDiagnosticTopics = computed(() => {
   const estSample = samples.value.auv_estimator
   const diag = describeAuvTopic(vehicle.value, estSample).state === 'valid' ? estSample.data : null
   const estReset = diag?.reset_count
-  // 诊断流新鲜只说明收到了报告。上电对齐、短缺口降级和整次重置分别展示。
+  // 诊断流新鲜只说明收到了报告。丢帧、断流和重置分别展示。
   const estText = typeof estReset === 'number' && Number.isSafeInteger(estReset)
     ? '累计重置 ' + estReset + ' 次' : '收到诊断'
   const rows = [
@@ -107,8 +107,7 @@ const auvDiagnosticTopics = computed(() => {
     const breaks = diag.imu_interruptions
     if (typeof gaps === 'number' && Number.isSafeInteger(gaps) && gaps >= 0
         && typeof breaks === 'number' && Number.isSafeInteger(breaks) && breaks >= 0) {
-      rows.push({ name: 'IMU 积分', value: '单帧近似 ' + gaps + ' 次 · 中断 ' + breaks + ' 次'
-        + (diag.imu_degraded === true ? ' · 暂时降级' : ''), warn: diag.imu_degraded === true })
+      rows.push({ name: 'IMU 积分', value: '丢帧 ' + gaps + ' 次 · 断流 ' + breaks + ' 次', warn: false })
     }
     if (typeof diag.pressure_check === 'string' && diag.pressure_check.trim()) {
       rows.push({ name: '压力检查', value: diag.pressure_check, warn: diag.pressure_check !== 'ok' })
@@ -179,6 +178,26 @@ const controllingSlot = computed(() => {
 })
 const left = useDock(true)
 const mode = ref<'video' | 'map'>('video')
+// 相机画面由浏览器直接向 Jetson 的 uStreamer 取，不经过地面站后台。只在看视频时取流。
+const cameraBase = computed(() => {
+  const host = snapshot.value?.device_link.peer?.split(':')[0]
+  return auv.value && host && page.value === 'home' && mode.value === 'video' ? 'http://' + host + ':8811' : null
+})
+const camera = ref<string | null>(null)
+// 每秒问一次相机是否在线。拔线或相机掉线就撤下画面，避免把最后一帧当成实时，恢复后自动重连。
+watch(cameraBase, (base, _, onCleanup) => {
+  camera.value = null
+  if (!base) return
+  const check = async () => {
+    const online = await fetch(base + '/state', { signal: AbortSignal.timeout(900) })
+      .then(async reply => (await reply.json()).result.source.online).catch(() => false)
+    // 等回应时可能已经切走，不再写回。
+    if (base === cameraBase.value) camera.value = online ? base + '/stream' : null
+  }
+  void check()
+  const timer = window.setInterval(check, 1000)
+  onCleanup(() => window.clearInterval(timer))
+}, { immediate: true })
 const navigation = computed(() => navigationSummary(telemetry.value))
 const track = shallowRef(emptyTrack())
 watch([deviceSession, () => navigation.value.position], ([session, position]) => {
@@ -498,7 +517,7 @@ function timeLabel(value: string | null | undefined) {
           <h2>{{ pages.find(item => item.key === page)?.label }}</h2>
           <strong v-if="powerWarning" role="alert" class="tone-warn">{{ powerWarning }}</strong>
           <ViewModeSwitch v-if="page === 'home'" :mode="mode" @select="setViewMode" />
-          <span v-if="page === 'home' && mode === 'video'" class="time-label">无视频信号</span>
+          <span v-if="page === 'home' && mode === 'video' && !camera" class="time-label">无视频信号</span>
           <span v-if="page !== 'home' && glider" class="time-label">更新 {{ timeLabel(lastEventAt) }}</span>
           <div v-if="auv && auvEcho.frame && !powerWarning" class="auv-summary" aria-label="地面站本帧已发">
             <span class="mono">已发 #{{ auvEcho.frame.sent_sequence }}</span>
@@ -513,7 +532,7 @@ function timeLabel(value: string | null | undefined) {
                   :last-auv="lastAuv" :telemetry="telemetry" :core-live="coreLive" :device-status="deviceStatus"
                   :gamepad="gamepad" :gamepad-issue="gamepadIssue" :gamepad-slot="controllingSlot ?? selectedGamepadSlot"
                   :slot-in-control="controllingSlot !== null" :connected-gamepads="connectedGamepads"
-                  :mode="mode" :navigation="navigation" :track="track" :active-page="page === 'home'"
+                  :mode="mode" :camera="camera" :navigation="navigation" :track="track" :active-page="page === 'home'"
                   :can-start="canStart" :can-cancel="canCancel" :calibrating="calibrating" :calibration-hint="calibrationHint"
                   :awaiting-result="awaitingStart"
                   :confirming="!!confirmation" @ask-calibration="askCalibration" @cancel-calibration="sendCalibration('cancel')"

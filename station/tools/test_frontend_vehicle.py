@@ -896,7 +896,6 @@ for (const patch of [
   { data: { device_id: 5142033, pressure_pa: -100, surface_pa: 101300, valid: true } },
   { data: { device_id: 5142033, pressure_pa: 4.1e6, surface_pa: 101300, valid: true } },
   { data: { device_id: 0, pressure_pa: 102281, surface_pa: 101300, valid: true } },
-  { data: { device_id: 4028193, air_device_id: 4028193, pressure_pa: 101294, valid: true } },
   { data: { device_id: 5142033, pressure_pa: 102281, medium: 'air', valid: true } },
   { data: { device_id: 5142033, pressure_pa: 102281, is_water: false, valid: true } },
   { data: { device_id: 5142033, pressure_pa: 102281, valid: false, reason: 'air_baro' } },

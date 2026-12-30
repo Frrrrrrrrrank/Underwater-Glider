@@ -53,13 +53,11 @@ CSV_FORMATS = {
 # 每个 TCP 艇况帧一行。同一帧的四组采样时刻可不同，不能用主机接收时刻代替。
 _AUV2_GROUPS = {
     "estimator": ("status_fresh", "disarmed", "reset_count", "depth_reset_count",
-                  "imu_degraded", "imu_interruptions", "last_imu_fault", "last_imu_fault_us",
-                  "clock_resets", "stale_imu_packets", "imu_short_gaps", "tilt_motion_skips",
-                  "tilt_degraded", "tilt_weak_updates", "imu_check", "pressure_check",
-                  "absolute_heading_valid", "xy_valid"),
+                  "imu_interruptions", "last_imu_fault", "last_imu_fault_us", "imu_short_gaps",
+                  "imu_check", "pressure_check", "absolute_heading_valid", "xy_valid"),
     "attitude": ("roll_deg", "pitch_deg", "yaw_deg"),
     "depth": ("depth_m", "vertical_speed_m_s"),
-    "pressure": ("device_id", "pressure_pa", "surface_pa", "air_device_id", "temperature_c", "error_count"),
+    "pressure": ("device_id", "pressure_pa", "surface_pa", "temperature_c", "error_count"),
 }
 _SAMPLE_FIELDS = ("sample_us", "age_ms", "valid", "reason")
 _MEASUREMENTS = {"disarmed", "roll_deg", "pitch_deg", "yaw_deg", "depth_m",
