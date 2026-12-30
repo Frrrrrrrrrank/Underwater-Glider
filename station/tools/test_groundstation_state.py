@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""URGC 状态模型与只读 API 路由回归测试。"""
+"""SXGC 状态模型与只读 API 路由回归测试。"""
 
 import sys
 import unittest
@@ -28,7 +28,7 @@ class StateStoreTests(unittest.TestCase):
         generation, snapshot = store.read()
 
         self.assertEqual(generation, 0)
-        self.assertEqual(snapshot["backend"]["name"], "UnderwaterRobotGroundControl")
+        self.assertEqual(snapshot["backend"]["name"], "SamXGroundControl")
         self.assertEqual(snapshot["device_link"]["status"], "stopped")
         self.assertFalse(snapshot["state"]["overall_fresh"])
         self.assertEqual(snapshot["state"]["command_capability"], "disabled")

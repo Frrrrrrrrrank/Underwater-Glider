@@ -1,4 +1,4 @@
-"""URGC 对外状态模型。
+"""SXGC 对外状态模型。
 
 这里刻意不依赖 FastAPI/Pydantic，使通信线程、命令行界面和 Web 服务以后都能
 共享同一份状态定义，而不会把业务核心绑死在某一种前端框架上。
@@ -36,10 +36,10 @@ class LinkStatus(str, Enum):
 
 @dataclass(frozen=True)
 class BackendInfo:
-    """常驻 URGC 核心自身的信息。"""
+    """常驻 SXGC 核心自身的信息。"""
 
     started_at: str = field(default_factory=utc_now_iso)
-    name: str = "UnderwaterRobotGroundControl"
+    name: str = "SamXGroundControl"
     version: str = "0.1.0"
     mode: str = "read_only_telemetry"
 

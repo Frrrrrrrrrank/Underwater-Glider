@@ -1,4 +1,4 @@
-"""URGC 的 AUV2 操纵端。艇端只接收本机采样，网页只能申请或撤销动力会话。"""
+"""SXGC 的 AUV2 操纵端。艇端只接收本机采样，网页只能申请或撤销动力会话。"""
 from __future__ import annotations
 
 from copy import deepcopy

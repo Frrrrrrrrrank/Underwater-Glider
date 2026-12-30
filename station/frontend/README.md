@@ -1,19 +1,19 @@
-# UnderwaterRobotGroundControl Frontend
+# SamXGroundControl Frontend
 
-简称：URGC。
+简称：SXGC。
 
-日常使用可双击 `station/URGC.cmd`，由启动管理窗启动核心并自动打开网页；退出核心也在管理窗操作。
+日常使用可双击 `station/SXGC.cmd`，由启动管理窗启动核心并自动打开网页；退出核心也在管理窗操作。
 已有 `dist` 时不需要运行 Vite。启动配置、依赖和日志位置见 `../groundstation/README.md` 的“启动”。
 
 这是 Vue 3 + TypeScript + Vite 的地面站前端，支持监测、历史记录和手动遥控。
-观察用 `URGC.cmd`，显式启用遥控用 `URGC-Control.cmd`；切换前退出已有核心。
+观察用 `SXGC.cmd`，显式启用遥控用 `SXGC-Control.cmd`；切换前退出已有核心。
 Glider 控制模式可显式请求双轴校准。PID 和参数写入仍未开放。页头、浏览器标签和安装到桌面的图标统一使用无文字版
 `public/Redbird.png`；`public/Redbird-source.png` 保留用户提供的原始竖版素材。
 
 ## 双艇只读显示
 
 两种艇共用一个工作台，一次显示一艘。日月图标右侧只指示识别结果，不能点选或取得控制权。
-Glider 继续用原有设备链路。AUV2 请从 [URGC-AUV2.cmd](../URGC-AUV2.cmd) 启动，手柄插入运行后台的 Windows 笔记本。见[实网连接与回显](../groundstation/README.md#Windows-笔记本-AUV2-后台启动)。
+Glider 继续用原有设备链路。AUV2 请从 [SXGC-AUV2.cmd](../SXGC-AUV2.cmd) 启动，手柄插入运行后台的 Windows 笔记本。见[实网连接与回显](../groundstation/README.md#Windows-笔记本-AUV2-后台启动)。
 要复核两种界面，可在构建后运行[工作台的双艇用例](../groundstation/README.md#本地验证)。
 
 1. `App.vue` 复用 `useStationState` 维护的单条状态连接。`domain/vehicle.ts` 的 `identifyVehicle`
@@ -28,7 +28,7 @@ Glider 继续用原有设备链路。AUV2 请从 [URGC-AUV2.cmd](../URGC-AUV2.cm
 4. `AuvGamepad.vue` 显示同一序号的已发杆量和回显。右杆前推 55% 的单轴样例中，T5、T6 各 −50%，T7、T8 各 +50%，
    表示机头下压。运行监控和遥测诊断也取同一帧。会话记录保留原入口，未增加 AUV2 记录格式。
 5. 主页深度和下向速度读取 `auv_depth` 中的 `depth_m`、`vertical_speed_m_s`。外部水压读取 `auv_pressure.pressure_pa`，由 Pa 除以 1000 转为 kPa。各组按设备会话、来源、有效位、质量和时效独立判断，达到 250 ms 撤值。零米有效。参考大气压和机内空气压力均不能填入外部水压栏。
-6. `describeAuvManual` 将后台模式、Windows 本机手柄槽号、等待原因和已确认回显分开展示。AUV2 的槽号与 `URGC_AUV2_PAD` 同为 0 至 3。连接前的提示来自后台，不代表已收到八路数据。切换模式需要先退出原后台。
+6. `describeAuvManual` 将后台模式、Windows 本机手柄槽号、等待原因和已确认回显分开展示。AUV2 的槽号与 `SXGC_AUV2_PAD` 同为 0 至 3。连接前的提示来自后台，不代表已收到八路数据。切换模式需要先退出原后台。
 7. 双击入口的手柄图取本机新鲜 XInput 样本，已发值和八路混控只读配对回执。主页和手柄页共用同一条动力请求。网页负责确认连接、设定限幅、维持页面和退出，不发送解锁或杆量。`AuvLimit.vue` 显示艇端回报的限幅，只有发起连接的页面在解锁后能改。双肩计时及锁态来自艇端，失去确认时保留警告。[按键和断线处理](../groundstation/README.md#连接动力解锁和退出)
 
 | 看到的情况 | 八路与提示 |

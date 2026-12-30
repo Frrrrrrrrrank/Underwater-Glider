@@ -1,4 +1,4 @@
-"""CLI 与 URGC 共用的手动接管逻辑；本模块不访问 socket 或采样设备。"""
+"""CLI 与 SXGC 共用的手动接管逻辑；本模块不访问 socket 或采样设备。"""
 
 from dataclasses import dataclass
 import math

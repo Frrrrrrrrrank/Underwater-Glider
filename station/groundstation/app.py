@@ -1,4 +1,4 @@
-"""URGC FastAPI 状态、历史记录与显式启用的手动控制入口。"""
+"""SXGC FastAPI 状态、历史记录与显式启用的手动控制入口。"""
 
 from __future__ import annotations
 
@@ -49,38 +49,38 @@ def create_app(
 ) -> FastAPI:
     """创建可注入 StateStore 的应用，便于后续测试与核心集成。"""
 
-    vehicle_mode = os.getenv("URGC_VEHICLE", "glider").lower()
+    vehicle_mode = os.getenv("SXGC_VEHICLE", "glider").lower()
     if vehicle_mode not in ("glider", "auv2"):
-        raise ValueError("URGC_VEHICLE 仅支持 glider 或 auv2")
+        raise ValueError("SXGC_VEHICLE 仅支持 glider 或 auv2")
     auv = Auv2Settings.from_env() if vehicle_mode == "auv2" else None
     station_store = store or (StateStore(required_topics=("auv_estimator", "auv_attitude"))
                               if auv else StateStore())
     input_preview = gamepad_preview if gamepad_preview is not None else GamepadPreview(
-        enabled=_environment_flag("URGC_GAMEPAD_ENABLED", True)
+        enabled=_environment_flag("SXGC_GAMEPAD_ENABLED", True)
         and (not auv or auv.manual in ("pad", "dry", "execute"))
     )
     if device_link_enabled is None:
-        device_link_enabled = _environment_flag("URGC_DEVICE_LINK_ENABLED", True)
+        device_link_enabled = _environment_flag("SXGC_DEVICE_LINK_ENABLED", True)
     station_dir = Path(__file__).resolve().parents[1]
-    log_dir = Path(os.getenv("URGC_LOG_DIR", str(station_dir / "logs" / "sessions")))
+    log_dir = Path(os.getenv("SXGC_LOG_DIR", str(station_dir / "logs" / "sessions")))
     recorder = (SessionRecorder(log_dir) if device_link_enabled and link_manager is None
-                and _environment_flag("URGC_RECORDING_ENABLED", True) else None)
+                and _environment_flag("SXGC_RECORDING_ENABLED", True) else None)
     if auv:
-        if link_manager is not None or control_enabled or _environment_flag("URGC_CONTROL_ENABLED", False):
+        if link_manager is not None or control_enabled or _environment_flag("SXGC_CONTROL_ENABLED", False):
             raise ValueError("AUV2 和滑翔机控制入口不得同时启用")
         link_manager = Auv2Link(station_store, auv, input_preview, recorder=recorder) if device_link_enabled else None
         control_enabled = False
     elif link_manager is None and device_link_enabled:
         link_manager = EthernetRealtimeLink(
             station_store,
-            host=os.getenv("URGC_DEVICE_HOST", "192.168.57.100"),
-            port=int(os.getenv("URGC_DEVICE_PORT", "8800")),
-            raw_capture_enabled=_environment_flag("URGC_RAW_CAPTURE_ENABLED", False),
+            host=os.getenv("SXGC_DEVICE_HOST", "192.168.57.100"),
+            port=int(os.getenv("SXGC_DEVICE_PORT", "8800")),
+            raw_capture_enabled=_environment_flag("SXGC_RAW_CAPTURE_ENABLED", False),
             recorder=recorder,
         )
 
     if control_enabled is None:
-        control_enabled = _environment_flag("URGC_CONTROL_ENABLED", False)
+        control_enabled = _environment_flag("SXGC_CONTROL_ENABLED", False)
     manual_control = ManualControlService(station_store, None if auv else link_manager, input_preview,
                                           enabled=control_enabled)
     # 在创建后台时保存配置。稍后再打开另一个 CMD 不会让已运行的核心切艇或切模式。
@@ -88,8 +88,8 @@ def create_app(
         launch_profile = auv.launch_profile()
     else:
         host, port = (link_manager.configured_endpoint if isinstance(link_manager, EthernetRealtimeLink)
-                      else (os.getenv("URGC_DEVICE_HOST", "192.168.57.100"),
-                            int(os.getenv("URGC_DEVICE_PORT", "8800"))))
+                      else (os.getenv("SXGC_DEVICE_HOST", "192.168.57.100"),
+                            int(os.getenv("SXGC_DEVICE_PORT", "8800"))))
         launch_profile = {"vehicle": "glider", "manual": "control" if manual_control.enabled else "off",
                           "host": host, "port": port}
     catalog = session_catalog or SessionCatalog({
@@ -174,9 +174,9 @@ def create_app(
                 remember_error("手柄收尾错误读取失败：{}".format(str(exc) or type(exc).__name__))
 
     app = FastAPI(
-        title="UnderwaterRobotGroundControl",
+        title="SamXGroundControl",
         version="0.1.0",
-        description="URGC 遥测与手动控制核心；常驻服务拥有唯一设备连接。",
+        description="SXGC 遥测与手动控制核心；常驻服务拥有唯一设备连接。",
         lifespan=lifespan,
     )
     app.state.station_store = station_store
@@ -251,7 +251,7 @@ def create_app(
             if (request.client is None or request.client.host not in local
                     or request.url.hostname not in local
                     or request.headers.get("origin") != f"{request.url.scheme}://{request.url.netloc}"):
-                raise HTTPException(403, "仅允许从本机 URGC 页面退出")
+                raise HTTPException(403, "仅允许从本机 SXGC 页面退出")
             link_manager.exit_power()
             return {"requested": True}
 
@@ -263,7 +263,7 @@ def create_app(
             if (request.client is None or request.client.host not in loopback
                     or request.url.hostname not in loopback
                     or request.headers.get("origin") != f"{request.url.scheme}://{request.url.netloc}"):
-                raise HTTPException(403, "仅允许从本机 URGC 页面连接")
+                raise HTTPException(403, "仅允许从本机 SXGC 页面连接")
             session, attempt = body.get("session_id"), body.get("attempt")
             if (set(body) != {"session_id", "attempt"} or not isinstance(session, str)
                     or not session or type(attempt) is not int or attempt < 1):
@@ -284,7 +284,7 @@ def create_app(
             "status": "ok",
             "schema_version": SCHEMA_VERSION,
             "generated_at": utc_now_iso(),
-            "service": "UnderwaterRobotGroundControl",
+            "service": "SamXGroundControl",
             "mode": "manual_control" if manual_control.enabled else snapshot["backend"]["mode"],
             "generation": generation,
             "device_link_status": snapshot["device_link"]["status"],
@@ -449,8 +449,8 @@ def create_app(
         @app.get("/", include_in_schema=False)
         async def root() -> dict:
             return {
-                "service": "UnderwaterRobotGroundControl",
-                "short_name": "URGC",
+                "service": "SamXGroundControl",
+                "short_name": "SXGC",
                 "mode": "read_only_telemetry",
                 "frontend": "not_built",
                 "state_url": "/api/v1/state",

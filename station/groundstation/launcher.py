@@ -1,4 +1,4 @@
-"""URGC 本机启动管理：复用既有核心，或托管一个可正常退出的核心。"""
+"""SXGC 本机启动管理：复用既有核心，或托管一个可正常退出的核心。"""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from typing import Any, Callable, Optional
 STATION_DIR = Path(__file__).resolve().parents[1]
 HOST = "127.0.0.1"
 PORT = 8000
-SERVICE_NAME = "UnderwaterRobotGroundControl"
+SERVICE_NAME = "SamXGroundControl"
 HEALTH_SCHEMA_VERSION = 1
 LOGGER = logging.getLogger(__name__)
 
@@ -34,18 +34,18 @@ def _requested_flag(name: str, default: bool) -> bool:
 
 def requested_profile() -> dict:
     """按这次启动的环境解析目标，不导入 app 或创建网络、手柄线程。"""
-    vehicle = os.getenv("URGC_VEHICLE", "glider").lower()
-    control = _requested_flag("URGC_CONTROL_ENABLED", False)
+    vehicle = os.getenv("SXGC_VEHICLE", "glider").lower()
+    control = _requested_flag("SXGC_CONTROL_ENABLED", False)
     if vehicle == "auv2":
         if control:
             raise ValueError("AUV2 和滑翔机控制入口不得同时启用")
         from .auv2_link import Settings
         return Settings.from_env().launch_profile()
     if vehicle != "glider":
-        raise ValueError("URGC_VEHICLE 仅支持 glider 或 auv2")
+        raise ValueError("SXGC_VEHICLE 仅支持 glider 或 auv2")
     return {"vehicle": vehicle, "manual": "control" if control else "off",
-            "host": os.getenv("URGC_DEVICE_HOST", "192.168.57.100"),
-            "port": int(os.getenv("URGC_DEVICE_PORT", "8800"))}
+            "host": os.getenv("SXGC_DEVICE_HOST", "192.168.57.100"),
+            "port": int(os.getenv("SXGC_DEVICE_PORT", "8800"))}
 
 
 def _match_running_core(data: dict) -> str:
@@ -57,21 +57,21 @@ def _match_running_core(data: dict) -> str:
     if any(type(profile.get(key)) is not type(value) or profile[key] != value
            for key, value in expected.items()):
         return "mismatch"
-    if data.get("device_link_enabled") is not _requested_flag("URGC_DEVICE_LINK_ENABLED", True):
+    if data.get("device_link_enabled") is not _requested_flag("SXGC_DEVICE_LINK_ENABLED", True):
         return "mismatch"
     needs_pad = (expected["vehicle"] == "glider" or expected["manual"] in ("pad", "dry", "execute"))
-    if data.get("gamepad_enabled") is not (needs_pad and _requested_flag("URGC_GAMEPAD_ENABLED", True)):
+    if data.get("gamepad_enabled") is not (needs_pad and _requested_flag("SXGC_GAMEPAD_ENABLED", True)):
         return "mismatch"
     if expected["vehicle"] == "auv2":
         if data.get("power_active"):
             return "power_active"
         if data.get("manual_restart_required") is not False:
             return "ended"
-    return "urgc"
+    return "sxgc"
 
 
 def probe_health(port: int, timeout_s: float = 0.4, *, match_launch: bool = False) -> str:
-    """仅直连本机，不跟随代理/重定向；区分 URGC、其他服务与尚未应答。"""
+    """仅直连本机，不跟随代理/重定向；区分 SXGC、其他服务与尚未应答。"""
     connection = http.client.HTTPConnection(HOST, port, timeout=timeout_s)
     try:
         connection.request("GET", "/api/v1/health", headers={"Connection": "close"})
@@ -87,7 +87,7 @@ def probe_health(port: int, timeout_s: float = 0.4, *, match_launch: bool = Fals
                 and type(data.get("schema_version")) is int
                 and data["schema_version"] == HEALTH_SCHEMA_VERSION
                 and data.get("status") == "ok"):
-            return _match_running_core(data) if match_launch else "urgc"
+            return _match_running_core(data) if match_launch else "sxgc"
         return "other"
     except (OSError, http.client.HTTPException):
         return "unreachable"
@@ -119,7 +119,7 @@ def make_server(port: int) -> Any:
         app, host=HOST, port=port, workers=1,
         # Windows 上同时关网页和核心时，当前 Uvicorn 的自动实现可能重复发关闭帧，
         # 抛出 InvalidState 并打断 lifespan 收尾。AUV2 双击入口使用已验证的 websockets 实现。
-        ws="websockets" if os.getenv("URGC_VEHICLE", "glider").lower() == "auv2" else "auto",
+        ws="websockets" if os.getenv("SXGC_VEHICLE", "glider").lower() == "auv2" else "auto",
         log_config=None, log_level="info", access_log=False,
         lifespan="on", timeout_graceful_shutdown=5,
     ))
@@ -183,11 +183,11 @@ class CoreController:
         self._set_status("error", message)
 
     def start(self) -> None:
-        # 一个管理窗只负责一次启动；再次打开 URGC.cmd 会创建新的管理窗。
+        # 一个管理窗只负责一次启动；再次打开 SXGC.cmd 会创建新的管理窗。
         if self._worker is not None:
             return
         self._set_status("starting", "正在启动核心…")
-        self._worker = threading.Thread(target=self._run, name="urgc-core", daemon=False)
+        self._worker = threading.Thread(target=self._run, name="sxgc-core", daemon=False)
         self._worker.start()
 
     def request_stop(self) -> None:
@@ -210,13 +210,13 @@ class CoreController:
         deadline = time.monotonic() + self._reuse_timeout_s
         while not self._stop_requested.is_set():
             result = self._reuse_probe(self.port)
-            if result == "urgc":
+            if result == "sxgc":
                 self._set_status("existing", "核心已在运行，正在打开网页。")
                 return True
             if result in ("legacy", "mismatch", "ended", "power_active"):
                 reason = {
-                    "legacy": "已运行的旧版 URGC 无法核对艇型。",
-                    "mismatch": "已运行的 URGC 与本次艇型、地址或手柄模式不一致。",
+                    "legacy": "已运行的旧版 SXGC 无法核对艇型。",
+                    "mismatch": "已运行的 SXGC 与本次艇型、地址或手柄模式不一致。",
                     "ended": "本次操纵已结束，原后台只能继续看艇况。",
                     "power_active": "已有 AUV2 动力会话。请先在原页面退出动力并核对停止回执。",
                 }[result]
@@ -229,7 +229,7 @@ class CoreController:
         if self._stop_requested.is_set():
             self._set_status("stopped", "已取消启动")
         else:
-            self._fail("端口 {} 已被占用，且未确认是 URGC。请检查原有程序。".format(self.port))
+            self._fail("端口 {} 已被占用，且未确认是 SXGC。请检查原有程序。".format(self.port))
         return False
 
     def _watch_startup(self) -> None:
@@ -242,7 +242,7 @@ class CoreController:
                 if self._stop_requested.is_set():
                     server.should_exit = True
                     return
-                if self._health_probe(self.port) == "urgc":
+                if self._health_probe(self.port) == "sxgc":
                     if self._stop_requested.is_set():
                         server.should_exit = True
                     else:
@@ -286,7 +286,7 @@ class CoreController:
                 return
             self._server = self._server_factory(self.port)
             watcher = threading.Thread(target=self._watch_startup,
-                                       name="urgc-startup-watch", daemon=True)
+                                       name="sxgc-startup-watch", daemon=True)
             watcher.start()
             LOGGER.info("启动本机核心 %s", self.url)
             self._server.run(sockets=[listener])
@@ -313,7 +313,7 @@ def configure_logging(station_dir: Path) -> Path:
     """每次启动单独留日志，pythonw 下的异常也有可查看位置。"""
     directory = station_dir / "logs" / "launcher"
     directory.mkdir(parents=True, exist_ok=True)
-    filename = "urgc_{}_{}.log".format(datetime.now().strftime("%Y%m%d_%H%M%S_%f"), os.getpid())
+    filename = "sxgc_{}_{}.log".format(datetime.now().strftime("%Y%m%d_%H%M%S_%f"), os.getpid())
     path = directory / filename
     stream = path.open("x", encoding="utf-8", buffering=1)
     if sys.stdout is None:
@@ -329,7 +329,7 @@ def show_fatal_error(message: str) -> None:
     """Tk 本身不可用时，Windows 仍能显示启动失败原因。"""
     if os.name == "nt":
         import ctypes
-        ctypes.windll.user32.MessageBoxW(None, message, "URGC 启动失败", 0x10)
+        ctypes.windll.user32.MessageBoxW(None, message, "SXGC 启动失败", 0x10)
     elif sys.stderr is not None:
         print(message, file=sys.stderr)
 
@@ -356,7 +356,7 @@ class _LauncherWindow:
         import tkinter as tk
 
         self.root = tk.Tk()
-        self.root.title("URGC")
+        self.root.title("SXGC")
         self.root.geometry("500x300")
         self.root.minsize(460, 280)
         self.root.configure(bg="#080808")
@@ -368,7 +368,7 @@ class _LauncherWindow:
                 self.root.iconphoto(True, self.icon)
             except tk.TclError:
                 LOGGER.warning("无法加载 Redbird 窗口图标", exc_info=True)
-        tk.Label(self.root, text="URGC", font=("Microsoft YaHei", 20, "bold"),
+        tk.Label(self.root, text="SXGC", font=("Microsoft YaHei", 20, "bold"),
                  bg="#352044", fg="white", anchor="w", padx=18, pady=10).pack(fill="x")
         self.status_text = tk.StringVar(master=self.root, value="正在启动核心…")
         tk.Label(self.root, textvariable=self.status_text, bg="#080808", fg="#eeeeee",
@@ -485,7 +485,7 @@ class _LauncherWindow:
 
 def run_window(controller: CoreController, log_path: Path) -> None:
     if threading.current_thread() is not threading.main_thread():
-        raise RuntimeError("URGC 管理窗口必须在主线程运行")
+        raise RuntimeError("SXGC 管理窗口必须在主线程运行")
     window = _LauncherWindow(controller, log_path)
     try:
         window.run()
@@ -504,7 +504,7 @@ def main() -> int:
         return 0
     except Exception as exc:
         LOGGER.exception("启动管理窗口失败")
-        message = "无法启动 URGC：{}".format(exc)
+        message = "无法启动 SXGC：{}".format(exc)
         if log_path is not None:
             message += "\n日志：{}".format(log_path)
         show_fatal_error(message)

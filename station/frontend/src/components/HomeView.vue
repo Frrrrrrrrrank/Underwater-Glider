@@ -137,9 +137,9 @@ const metrics = [
 
             <div class="attitude-drawing">
               <svg viewBox="0 0 600 320" role="img" aria-label="横滚俯仰仪表">
-                <defs><clipPath id="urgc-home-attitude-clip"><rect x="35" y="20" width="530" height="280" /></clipPath></defs>
+                <defs><clipPath id="sxgc-home-attitude-clip"><rect x="35" y="20" width="530" height="280" /></clipPath></defs>
                 <g class="instrument-frame"><path d="M70 60V32H102 M498 32H530V60 M70 260V288H102 M498 288H530V260" /><path d="M300 22V33 M300 288V299" /></g>
-                <g v-if="poseValid" clip-path="url(#urgc-home-attitude-clip)">
+                <g v-if="poseValid" clip-path="url(#sxgc-home-attitude-clip)">
                   <g :transform="horizonTransform" class="pitch-ladder">
                     <g v-for="angle in attitudeTicks" :key="angle" :transform="'translate(0 ' + -angle * 4 + ')'">
                       <path :d="angle === 0 ? 'M70 160H264 M336 160H530' : 'M218 160H274 M326 160H382'" :class="{ horizon: angle === 0 }" :stroke-dasharray="angle < 0 ? '5 5' : undefined" />

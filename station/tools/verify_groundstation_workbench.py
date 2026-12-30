@@ -70,7 +70,7 @@ def history_fixture(root):
 @contextmanager
 def temporary_browser_profile():
     """浏览器子进程可能稍晚释放文件；只清理本次创建的临时配置目录。"""
-    profile = tempfile.TemporaryDirectory(prefix="urgc-browser-")
+    profile = tempfile.TemporaryDirectory(prefix="sxgc-browser-")
     try:
         yield profile.name
     finally:
@@ -774,13 +774,13 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
                                                   'width': width, 'height': height})
                         if action == 'calibration' and width == 1366:
                             if not await cdp.evaluate(r"""document.querySelector('[data-testid=start-calibration]')?.disabled &&
-                                    /只读[\s\S]*退出后台[\s\S]*URGC-Control[.]cmd/.test(document.querySelector('[data-testid=calibration-hint]').innerText)"""):
+                                    /只读[\s\S]*退出后台[\s\S]*SXGC-Control[.]cmd/.test(document.querySelector('[data-testid=calibration-hint]').innerText)"""):
                                 raise AssertionError('只读模式没有正确提示先退出原后台')
                             screenshot = await cdp.call('Page.captureScreenshot', format='png')
                             (output / 'home-homing-test-fixture.png').write_bytes(base64.b64decode(screenshot['data']))
                             await cdp.evaluate("document.querySelector('[data-home-tab=manual]').click()")
                             await asyncio.sleep(.2)
-                            if not await cdp.evaluate(r"""/退出后台[\s\S]*URGC-Control[.]cmd/.test(document.querySelector('.manual-details').innerText)
+                            if not await cdp.evaluate(r"""/退出后台[\s\S]*SXGC-Control[.]cmd/.test(document.querySelector('.manual-details').innerText)
                                     && document.querySelector('[data-testid=control-acquire]')?.disabled"""):
                                 raise AssertionError('遥控提示漏掉先退出只读后台，或错误开放了接管')
                             await cdp.evaluate("document.querySelector('.close-remote').click()")
@@ -1040,7 +1040,7 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
         if not await cdp.evaluate("""(() => {
             const hint=document.querySelector('[data-testid=calibration-hint]')?.innerText || '';
             return hint.includes('只读模式无法取消') && hint.includes('断网不会停止')
-              && hint.includes('退出后台') && hint.indexOf('URGC-Control.cmd') > hint.indexOf('退出后台')
+              && hint.includes('退出后台') && hint.indexOf('SXGC-Control.cmd') > hint.indexOf('退出后台')
               && !document.querySelector('[data-testid=cancel-anywhere],[data-testid=cancel-calibration]')
               && document.querySelector('[data-testid=calibration-live]')?.innerText.includes('校准中');
         })()"""):
@@ -1301,7 +1301,7 @@ async def inspect_page(cdp_url, url, output, server, fixture_mode, store):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--edge", default=r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
-    parser.add_argument("--output", type=Path, default=STATION_DIR.parent / ".buildtmp" / "urgc-workbench-check")
+    parser.add_argument("--output", type=Path, default=STATION_DIR.parent / ".buildtmp" / "sxgc-workbench-check")
     parser.add_argument('--vehicle-only', action='store_true', help='只验证双艇识别、回显与切换')
     args = parser.parse_args()
     if not Path(args.edge).is_file():
@@ -1415,7 +1415,7 @@ def main():
     publisher.start()
     port = free_port()
     preview = GamepadPreview(service_factory=lambda config: LocalFixtureGamepad(config, fixture_mode))
-    history_directory = tempfile.TemporaryDirectory(prefix="urgc-history-fixture-")
+    history_directory = tempfile.TemporaryDirectory(prefix="sxgc-history-fixture-")
     app = create_app(store, link_manager=LocalFixtureLink(), device_link_enabled=False, gamepad_preview=preview,
                      session_catalog=history_fixture(history_directory.name), control_enabled=False)
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error", timeout_graceful_shutdown=1))

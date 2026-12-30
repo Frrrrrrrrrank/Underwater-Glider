@@ -401,7 +401,7 @@ export function useStationState() {
       if (response.status !== 202) {
         const result: unknown = await response.json().catch(() => null)
         throw new Error(isRecord(result) && typeof result.detail === 'string'
-          ? result.detail : '重连请求失败，请检查 URGC 后台')
+          ? result.detail : '重连请求失败，请检查 SXGC 后台')
       }
       // 保持等待，下一次快照更换 attempt 时解除。浏览器不会自行重发这个请求。
     } catch (error) {

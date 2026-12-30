@@ -21,7 +21,7 @@ import ManualControlPanel from './components/ManualControlPanel.vue'
 
 // 主题只影响本页的显示。切换时保留工作台和接管会话，不重新挂载任何视图。
 type Theme = 'dark' | 'daylight'
-const themeKey = 'urgc.theme'
+const themeKey = 'sxgc.theme'
 function readTheme(): Theme {
   try {
     return localStorage.getItem(themeKey) === 'daylight' ? 'daylight' : 'dark'
@@ -246,11 +246,11 @@ const calibrationHint = computed(() => {
   if (submitting.value) return calibrationText.value
   if (calibration.value?.phase === 'running' && calibration.value.fresh && coreLive.value && telemetry.value.ugwrm?.fresh) {
     if (!control.value?.enabled)
-      return '只读模式无法取消，断网不会停止校准\n先退出后台，再用 URGC-Control.cmd 启动\n重连后若仍在校准，点「取消校准」'
+      return '只读模式无法取消，断网不会停止校准\n先退出后台，再用 SXGC-Control.cmd 启动\n重连后若仍在校准，点「取消校准」'
     return '断网或关闭网页不会停止校准'
   }
   if (calibrationText.value) return calibrationText.value
-  if (!control.value?.enabled) return '只读模式\n先退出后台，再用 URGC-Control.cmd 启动'
+  if (!control.value?.enabled) return '只读模式\n先退出后台，再用 SXGC-Control.cmd 启动'
   if (!calibrationOnline.value) return '当前后台不支持双轴校准'
   if (manual.connecting.value || manual.owned.value) return '退出接管后可校准'
   if (control.value.occupied) return '其他窗口正在接管'
@@ -428,7 +428,7 @@ function timeLabel(value: string | null | undefined) {
     <header class="topbar">
       <div class="brand">
         <img src="/Redbird.png?v=2" alt="Redbird" />
-        <div title="UnderwaterRobotGroundControl"><h1>URGC</h1><span>UnderwaterRobotGroundControl</span></div>
+        <div title="SamXGroundControl"><h1>SXGC</h1><span>SamXGroundControl</span></div>
         <button type="button" class="theme-toggle" data-testid="theme-toggle" @click="toggleTheme"
                 :aria-label="theme === 'dark' ? '切换为日光浅灰' : '切换为紫黑'"
                 :title="theme === 'dark' ? '切换为日光浅灰' : '切换为紫黑'">

@@ -209,7 +209,7 @@ class WormTelemetryTests(unittest.TestCase):
             self.assertEqual(rows[1][31:], [''] * 11)
             self.assertEqual(rows[2][35], '50.0')
 
-    def test_urgc_receives_fragmented_v3_without_new_topic_or_subscription(self):
+    def test_sxgc_receives_fragmented_v3_without_new_topic_or_subscription(self):
         store = StateStore()
         link = EthernetRealtimeLink(store, host='127.0.0.1', port=0)
         client = None

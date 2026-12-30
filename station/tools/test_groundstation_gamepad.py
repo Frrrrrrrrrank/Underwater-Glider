@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""URGC 手柄预览的生命周期、质量、映射与只读接口回归。"""
+"""SXGC 手柄预览的生命周期、质量、映射与只读接口回归。"""
 
 import asyncio
 import json
@@ -324,7 +324,7 @@ class GamepadApiTests(unittest.TestCase):
                 self.stopped = True
 
         link = LinkSpy()
-        with patch.dict("os.environ", {"URGC_GAMEPAD_ENABLED": "0"}):
+        with patch.dict("os.environ", {"SXGC_GAMEPAD_ENABLED": "0"}):
             app = self.create_app(link_manager=link)
 
         async def exercise():

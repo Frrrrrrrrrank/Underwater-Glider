@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""真实浏览器操作 URGC 控制页面；发送端只记录内存包，不连接机器人。"""
+"""真实浏览器操作 SXGC 控制页面；发送端只记录内存包，不连接机器人。"""
 
 import argparse
 import asyncio
@@ -748,7 +748,7 @@ async def verify(cdp_url, url, output, service, link, gamepad_values, server, se
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--edge", default=r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
-    parser.add_argument("--output", type=Path, default=STATION_DIR.parent / ".buildtmp" / "urgc-control-check")
+    parser.add_argument("--output", type=Path, default=STATION_DIR.parent / ".buildtmp" / "sxgc-control-check")
     args = parser.parse_args()
     if not Path(args.edge).is_file():
         parser.error("未找到 Edge")

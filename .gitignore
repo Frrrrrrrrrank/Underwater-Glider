@@ -21,7 +21,7 @@ __pycache__/
 *.py[cod]
 /station/.venv/
 
-# URGC frontend generated dependencies and build output
+# SXGC frontend generated dependencies and build output
 /station/frontend/node_modules/
 /station/frontend/dist/
 

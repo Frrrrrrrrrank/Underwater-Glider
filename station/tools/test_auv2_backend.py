@@ -1,4 +1,4 @@
-"""不连接硬件。验证 URGC 后台使用的会话、接收时钟、XInput 和 TCP 配对规则。"""
+"""不连接硬件。验证 SXGC 后台使用的会话、接收时钟、XInput 和 TCP 配对规则。"""
 from __future__ import annotations
 
 import asyncio
@@ -150,9 +150,9 @@ class Integration(unittest.TestCase):
 
     def test_auv2_environment_isolates_h7(self):
         from groundstation.app import create_app
-        env = {"URGC_VEHICLE": "auv2", "URGC_AUV2_ID": "auv2-lab",
-               "URGC_AUV2_HOST": "127.0.0.1", "URGC_AUV2_ORIGIN": "sim",
-               "URGC_AUV2_MANUAL": "sim"}
+        env = {"SXGC_VEHICLE": "auv2", "SXGC_AUV2_ID": "auv2-lab",
+               "SXGC_AUV2_HOST": "127.0.0.1", "SXGC_AUV2_ORIGIN": "sim",
+               "SXGC_AUV2_MANUAL": "sim"}
         with patch.dict(os.environ, env, clear=True):
             app = create_app()
             self.assertIsInstance(app.state.device_link, Auv2Link)
@@ -167,10 +167,10 @@ class Integration(unittest.TestCase):
         from groundstation.app import create_app
         for mode in ("off", "sim", "pad"):
             for link in ("0", "1"):
-                env = {"URGC_VEHICLE": "auv2", "URGC_AUV2_ID": "auv2-lab",
-                       "URGC_AUV2_HOST": "127.0.0.1", "URGC_AUV2_MANUAL": mode,
-                       "URGC_DEVICE_LINK_ENABLED": link, "URGC_AUV2_PAD": "2",
-                       "URGC_GAMEPAD_ENABLED": "1"}
+                env = {"SXGC_VEHICLE": "auv2", "SXGC_AUV2_ID": "auv2-lab",
+                       "SXGC_AUV2_HOST": "127.0.0.1", "SXGC_AUV2_MANUAL": mode,
+                       "SXGC_DEVICE_LINK_ENABLED": link, "SXGC_AUV2_PAD": "2",
+                       "SXGC_GAMEPAD_ENABLED": "1"}
                 with self.subTest(mode=mode, link=link), patch.dict(os.environ, env, clear=True):
                     app = create_app()
                     routes = {route.path: route for route in app.routes}
@@ -963,9 +963,9 @@ class PreviewReconnect(unittest.TestCase):
         from fastapi import Request, HTTPException
         from groundstation.app import create_app
         path = "/api/v1/auv2/gamepad/connect"
-        env = {"URGC_VEHICLE": "auv2", "URGC_AUV2_ID": "auv2-lab", "URGC_AUV2_HOST": "127.0.0.1"}
+        env = {"SXGC_VEHICLE": "auv2", "SXGC_AUV2_ID": "auv2-lab", "SXGC_AUV2_HOST": "127.0.0.1"}
         for vehicle, mode in (("glider", "off"), ("auv2", "off"), ("auv2", "pad"), ("auv2", "sim")):
-            with patch.dict(os.environ, {**env, "URGC_VEHICLE": vehicle, "URGC_AUV2_MANUAL": mode}, clear=True):
+            with patch.dict(os.environ, {**env, "SXGC_VEHICLE": vehicle, "SXGC_AUV2_MANUAL": mode}, clear=True):
                 app = create_app()
             routes = {r.path: r for r in app.routes}
             if mode == "off":
@@ -1086,12 +1086,12 @@ class DryExecutePreconnect(unittest.TestCase):
             from groundstation.app import create_app
             logs = tempfile.TemporaryDirectory()
             self.addCleanup(logs.cleanup)
-            env = {"URGC_VEHICLE": "auv2", "URGC_CONTROL_ENABLED": "0",
-                   "URGC_LOG_DIR": logs.name, "URGC_RECORDING_ENABLED": "1",
-                   "URGC_AUV2_ID": cfg.vehicle_id, "URGC_AUV2_HOST": cfg.host,
-                   "URGC_AUV2_ORIGIN": cfg.origin, "URGC_AUV2_PORT": str(cfg.port),
-                   "URGC_AUV2_PAD": str(cfg.index), "URGC_AUV2_MANUAL": manual,
-                   "URGC_AUV2_MANUAL_PORT": str(preview_port), "URGC_AUV2_POWER_BUTTON": "1"}
+            env = {"SXGC_VEHICLE": "auv2", "SXGC_CONTROL_ENABLED": "0",
+                   "SXGC_LOG_DIR": logs.name, "SXGC_RECORDING_ENABLED": "1",
+                   "SXGC_AUV2_ID": cfg.vehicle_id, "SXGC_AUV2_HOST": cfg.host,
+                   "SXGC_AUV2_ORIGIN": cfg.origin, "SXGC_AUV2_PORT": str(cfg.port),
+                   "SXGC_AUV2_PAD": str(cfg.index), "SXGC_AUV2_MANUAL": manual,
+                   "SXGC_AUV2_MANUAL_PORT": str(preview_port), "SXGC_AUV2_POWER_BUTTON": "1"}
             with patch.dict(os.environ, env):
                 app = create_app(store, device_link_enabled=True, gamepad_preview=preview)
             link = app.state.device_link
@@ -1304,12 +1304,12 @@ class DryExecutePreconnect(unittest.TestCase):
         from groundstation.app import create_app
         from unittest.mock import Mock, call
         path = "/api/v1/auv2/power"
-        env = {"URGC_VEHICLE": "auv2", "URGC_AUV2_ID": "auv2-lab", "URGC_AUV2_HOST": "127.0.0.1",
-               "URGC_AUV2_MANUAL": "pad", "URGC_AUV2_POWER_BUTTON": "1"}
+        env = {"SXGC_VEHICLE": "auv2", "SXGC_AUV2_ID": "auv2-lab", "SXGC_AUV2_HOST": "127.0.0.1",
+               "SXGC_AUV2_MANUAL": "pad", "SXGC_AUV2_POWER_BUTTON": "1"}
         with patch.dict(os.environ, env, clear=True):
             app = create_app(gamepad_preview=_MutablePreview(GamepadSnapshot(0, connected=True)))
         # 不触发生命周期，既不启动 XInput，也不连接硬件。
-        with patch.dict(os.environ, {**env, "URGC_AUV2_MANUAL": "execute"}, clear=True):
+        with patch.dict(os.environ, {**env, "SXGC_AUV2_MANUAL": "execute"}, clear=True):
             with self.assertRaisesRegex(ValueError, "网页确认"):
                 create_app()
         link = app.state.device_link

@@ -138,7 +138,7 @@ watch(active, value => { if (!value) finish() })
             <label>推进上限<select v-model.number="maximum"><option :value="20">20%</option><option :value="50">50%</option><option :value="100">100%</option></select></label>
             <button data-testid="control-acquire" :disabled="!canAcquire" @click="acquire">接管</button>
           </div>
-          <p v-if="!state?.enabled">启用遥控前先退出后台，再用 URGC-Control.cmd 启动</p>
+          <p v-if="!state?.enabled">启用遥控前先退出后台，再用 SXGC-Control.cmd 启动</p>
           <p v-else-if="!coreLive || !deviceSession">等待设备连接</p>
           <p v-else-if="calibrating">双轴校准结束后可接管</p>
           <p v-else-if="source === 'gamepad' && !gamepadConnected && !current">{{ !connectedGamepads.length ? '手柄未连接' : connectedGamepads.includes(slot) ? '等待手柄输入' : '未选择控制手柄' }}</p>

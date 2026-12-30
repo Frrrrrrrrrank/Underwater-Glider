@@ -391,7 +391,7 @@ export function describeAuvManual(
   const slots = gamepad?.slots ?? []
   const connectedIndices = slots.filter(slot => slot.connected).map(slot => slot.index)
   const targetSlot = padIndex !== null ? slots.find(slot => slot.index === padIndex) ?? null : null
-  // AUV2 与 Windows 入口的 URGC_AUV2_PAD 共用 XInput 原始槽号 0..3。
+  // AUV2 与 Windows 入口的 SXGC_AUV2_PAD 共用 XInput 原始槽号 0..3。
   const connectedText = connectedIndices.join('、')
 
   let sourceLabel = '来源待定'
@@ -495,7 +495,7 @@ export function describeAuvManual(
       topbarLabel: '操纵已关闭', topbarWarn: false,
       statusLabel: 'AUV2 操纵已关闭（off）',
       statusDetail: (connectedIndices.length > 0 ? '已检测到手柄 ' + connectedText + '。' : '')
-        + '仅接收艇况。请退出核心，双击 URGC-AUV2.cmd 开启手柄回显',
+        + '仅接收艇况。请退出核心，双击 SXGC-AUV2.cmd 开启手柄回显',
       statusWarn: false, sourceLabel, localPadLabel, manual,
     }
   }
@@ -540,7 +540,7 @@ export function describeAuvManual(
         phase: 'gamepad_wrong_slot', modeLabel, modeDetail, canActuate,
         topbarLabel: '手柄槽位错误', topbarWarn: true,
         statusLabel: '手柄槽位不匹配（配置槽位 ' + padIndex + '）',
-        statusDetail: '手柄在槽位 ' + connectedText + '。请将 URGC_AUV2_PAD 设为对应槽号并重启后台',
+        statusDetail: '手柄在槽位 ' + connectedText + '。请将 SXGC_AUV2_PAD 设为对应槽号并重启后台',
         statusWarn: true, sourceLabel, localPadLabel, manual,
       }
     }
@@ -549,7 +549,7 @@ export function describeAuvManual(
         phase: 'gamepad_missing', modeLabel, modeDetail, canActuate,
         topbarLabel: canActuate ? '未识别手柄 · ' + modeLabel : '未识别手柄', topbarWarn: true,
         statusLabel: padIndex !== null ? '未识别到手柄（槽位 ' + padIndex + '）' : '未识别到本机手柄',
-        statusDetail: '请确认 XInput 手柄已接入运行 URGC 的电脑' + (manual.error ? '；后台提示：' + manual.error : ''),
+        statusDetail: '请确认 XInput 手柄已接入运行 SXGC 的电脑' + (manual.error ? '；后台提示：' + manual.error : ''),
         statusWarn: true, sourceLabel, localPadLabel, manual,
       }
     }

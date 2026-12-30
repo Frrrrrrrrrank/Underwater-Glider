@@ -1,4 +1,4 @@
-"""Jetson 主动推送艇况。URGC 只接收这一条流，操纵走另一条会话。"""
+"""Jetson 主动推送艇况。SXGC 只接收这一条流，操纵走另一条会话。"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -54,17 +54,17 @@ class Settings:
 
     @classmethod
     def from_env(cls):
-        manual = os.getenv("URGC_AUV2_MANUAL", "off")
+        manual = os.getenv("SXGC_AUV2_MANUAL", "off")
         # 旧终端遗留的环境变量不能绕过本轮网页确认。只允许网页把 pad 切到 live。
         if manual == "execute":
-            raise ValueError("不能直接启动动力连接，请用 URGC-AUV2.cmd 在网页确认")
-        return cls(host=os.environ["URGC_AUV2_HOST"], vehicle_id=os.environ["URGC_AUV2_ID"],
-                   origin=os.getenv("URGC_AUV2_ORIGIN", "live"),
-                   port=int(os.getenv("URGC_AUV2_PORT", "8810")), manual=manual,
-                   manual_port=int(os.getenv("URGC_AUV2_MANUAL_PORT",
+            raise ValueError("不能直接启动动力连接，请用 SXGC-AUV2.cmd 在网页确认")
+        return cls(host=os.environ["SXGC_AUV2_HOST"], vehicle_id=os.environ["SXGC_AUV2_ID"],
+                   origin=os.getenv("SXGC_AUV2_ORIGIN", "live"),
+                   port=int(os.getenv("SXGC_AUV2_PORT", "8810")), manual=manual,
+                   manual_port=int(os.getenv("SXGC_AUV2_MANUAL_PORT",
                                              "17883" if manual in ("dry", "execute") else "17882")),
-                   index=int(os.getenv("URGC_AUV2_PAD", "0")),
-                   power_button=os.getenv("URGC_AUV2_POWER_BUTTON") == "1")
+                   index=int(os.getenv("SXGC_AUV2_PAD", "0")),
+                   power_button=os.getenv("SXGC_AUV2_POWER_BUTTON") == "1")
 
     def launch_profile(self) -> dict:
         """供本机启动器逐项比对的连接参数。"""

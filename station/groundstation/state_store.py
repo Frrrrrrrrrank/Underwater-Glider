@@ -1,4 +1,4 @@
-"""线程安全的 URGC 最新状态仓库。"""
+"""线程安全的 SXGC 最新状态仓库。"""
 
 from __future__ import annotations
 

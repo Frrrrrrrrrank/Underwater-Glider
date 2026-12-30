@@ -75,7 +75,7 @@ class ManualControlService:
         if not self.enabled or self._thread is not None:
             return
         self._stop.clear()
-        self._thread = threading.Thread(target=self._run, name="urgc-manual-control", daemon=True)
+        self._thread = threading.Thread(target=self._run, name="sxgc-manual-control", daemon=True)
         self._thread.start()
 
     @property
@@ -220,7 +220,7 @@ class ManualControlService:
                       ((pending and pending["action"] == "start") or (running and not pending)))
         reason = None
         if not enabled:
-            reason = "只读模式，请使用 URGC-Control.cmd 启动后台"
+            reason = "只读模式，请使用 SXGC-Control.cmd 启动后台"
         elif not session:
             reason = "等待设备连接"
         elif self._owner is not None:

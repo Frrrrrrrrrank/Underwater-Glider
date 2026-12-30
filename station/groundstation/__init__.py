@@ -1,4 +1,4 @@
-"""UnderwaterRobotGroundControl 地面站核心包。"""
+"""SamXGroundControl 地面站核心包。"""
 
 from .models import SCHEMA_VERSION
 from .state_store import StateStore

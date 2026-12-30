@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""URGC 旧遥测适配器和 Ethernet 唯一接收者回归测试。"""
+"""SXGC 旧遥测适配器和 Ethernet 唯一接收者回归测试。"""
 
 import csv
 import socket

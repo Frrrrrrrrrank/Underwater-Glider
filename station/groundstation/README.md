@@ -1,6 +1,6 @@
-# UnderwaterRobotGroundControl Core
+# SamXGroundControl Core
 
-简称：URGC。
+简称：SXGC。
 
 这是常驻地面站核心，支持遥测、会话记录及显式启用的手动控制。默认监听板端 TCP 客户端使用的
 `192.168.57.100:8800`，复用 `contcp_t.py` 的解析规则接收 `$UGEKF`、
@@ -11,8 +11,8 @@
 电池、北斗、IO接收时效分别为3秒、2秒、2秒；电池还检查板端样本年龄500ms与有效性。
 主页“定位/北斗”页签提供 GPS 与 EKF 位置、模块信号和短信结果。控制模式下可在“双轴”页签请求校准。
 默认只读，PID 和参数写入都未开放。
-URGC 是设备 socket 的唯一所有者，因此运行它时不要同时启动 `contcp_t.py`，否则两个程序会
-竞争同一个 8800 端口。旧脚本仍保留，可在不启动 URGC 时单独使用。
+SXGC 是设备 socket 的唯一所有者，因此运行它时不要同时启动 `contcp_t.py`，否则两个程序会
+竞争同一个 8800 端口。旧脚本仍保留，可在不启动 SXGC 时单独使用。
 
 UGWRM 兼容 schema2 的原 30 字段和 schema3 的 41 字段。schema3 在原字段后追加
 roll 脉冲、两端位置、跨度、百分比、有效位、阶段/失败原因，以及整次校准状态/失败原因/保持位。
@@ -27,7 +27,7 @@ PB3 释放点 0% 测到 PB5 释放点 100%，再回到 50%。只有两轴都成�
 
 ## 双艇快照与当前接入范围
 
-双击 [URGC.cmd](../URGC.cmd) 启动 Glider 只读，双击 [URGC-Control.cmd](../URGC-Control.cmd) 启动 Glider 手动控制。[URGC-AUV2.cmd](../URGC-AUV2.cmd) 默认自动采集手柄并回显，另有须确认的动力连接。换艇或换手柄模式前先退出原核心。
+双击 [SXGC.cmd](../SXGC.cmd) 启动 Glider 只读，双击 [SXGC-Control.cmd](../SXGC-Control.cmd) 启动 Glider 手动控制。[SXGC-AUV2.cmd](../SXGC-AUV2.cmd) 默认自动采集手柄并回显，另有须确认的动力连接。换艇或换手柄模式前先退出原核心。
 正常启动后没有模拟艇型选择器，AUV2 数据也不写入 Glider 会话日志。笔记本不需要安装 ROS 2。
 
 ### 后台隔离与状态接口
@@ -49,11 +49,11 @@ PB3 释放点 0% 测到 PB5 释放点 100%，再回到 50%。只有两轴都成�
 ### Windows 笔记本 AUV2 后台启动
 
 1. 先接好网线。Jetson 运行 `auv2_estimate.launch`，另一终端加载同一工作区，运行 `ros2 launch rov_bringup auv2_gateway.launch`，艇况、回显、动力和相机都由它启动。已有对应进程时不要重复启动。终端出现 `AUV2 LIVE listen 192.168.58.2:17883` 就在待命。
-2. XInput 手柄接运行 URGC 的 Windows 笔记本。升级或更换配置后先在原管理窗口点「退出核心」，关闭网页仍会保留后台。活动中的动力会话不能由另一个启动器接管。
-3. 从 Git 同步后，先按下方命令构建网页，再双击 [URGC-AUV2.cmd](../URGC-AUV2.cmd)。默认选 `auv2-lab`、`live`、`192.168.58.2:8810` 和 `17882`，手柄槽位 0。只有这个入口的 `pad` 模式提供「连接动力」，启动时只连艇况和回显。
-4. 在主页检查深度、下向速度和外部水压。深度与水压各自校验来源和有效期，允许零米。若仍有横线，看「遥测诊断」里的深度遥测、水压遥测、压力检查和 IMU 计数。手柄页会区分本机采样和艇端回显。若 Windows 检测到的槽位与配置不同，退出后台，在 `URGC-AUV2.cmd` 中把 `URGC_AUV2_PAD` 改为对应的 0 至 3 后重开。
+2. XInput 手柄接运行 SXGC 的 Windows 笔记本。升级或更换配置后先在原管理窗口点「退出核心」，关闭网页仍会保留后台。活动中的动力会话不能由另一个启动器接管。
+3. 从 Git 同步后，先按下方命令构建网页，再双击 [SXGC-AUV2.cmd](../SXGC-AUV2.cmd)。默认选 `auv2-lab`、`live`、`192.168.58.2:8810` 和 `17882`，手柄槽位 0。只有这个入口的 `pad` 模式提供「连接动力」，启动时只连艇况和回显。
+4. 在主页检查深度、下向速度和外部水压。深度与水压各自校验来源和有效期，允许零米。若仍有横线，看「遥测诊断」里的深度遥测、水压遥测、压力检查和 IMU 计数。手柄页会区分本机采样和艇端回显。若 Windows 检测到的槽位与配置不同，退出后台，在 `SXGC-AUV2.cmd` 中把 `SXGC_AUV2_PAD` 改为对应的 0 至 3 后重开。
 
-无需接手柄时，在入口所在目录运行 `.\URGC-AUV2.cmd sim` 试模拟杆量，或用 `.\URGC-AUV2.cmd off` 只看艇况。两种方式仍接收 Jetson 的实艇估计流。`sim` 会循环演示回中、使能、各轴和输入丢失。推进器栏只显示艇端同序号回显，用百分比表示混控相对量。
+无需接手柄时，在入口所在目录运行 `.\SXGC-AUV2.cmd sim` 试模拟杆量，或用 `.\SXGC-AUV2.cmd off` 只看艇况。两种方式仍接收 Jetson 的实艇估计流。`sim` 会循环演示回中、使能、各轴和输入丢失。推进器栏只显示艇端同序号回显，用百分比表示混控相对量。
 
 **笔记本同步。** 在 `Underwater-Glider` 仓库根目录用 PowerShell 执行。Git 忽略 `station/frontend/dist`，只拉取源码会继续显示上次构建的网页。已有依赖且锁文件未变时可直接执行构建。
 
@@ -61,31 +61,31 @@ PB3 释放点 0% 测到 PB5 释放点 100%，再回到 50%。只有两轴都成�
 git pull --ff-only
 if (-not (Test-Path .\station\frontend\node_modules)) { npm.cmd --prefix station/frontend ci }
 npm.cmd --prefix station/frontend run build
-.\station\URGC-AUV2.cmd
+.\station\SXGC-AUV2.cmd
 ```
 
 手工调试时也可以在 `station` 下的独立 PowerShell 窗口使用下列环境变量。用浏览器打开 [后台配置](http://127.0.0.1:8000/api/v1/health) 核对 `launch_profile`，在 [当前快照](http://127.0.0.1:8000/api/v1/state) 查看 `auv_manual`、`gamepad.slots` 和 `telemetry`。状态地址须在运行后台的电脑打开。
 
-只读观察（先核对固定回显时，可将 `URGC_AUV2_MANUAL` 改为 `sim` 后重启）
+只读观察（先核对固定回显时，可将 `SXGC_AUV2_MANUAL` 改为 `sim` 后重启）
 
 ```powershell
-$env:URGC_VEHICLE = 'auv2'
-$env:URGC_AUV2_HOST = '192.168.58.2'
-$env:URGC_AUV2_ID = 'auv2-lab'
-$env:URGC_AUV2_ORIGIN = 'live'
-$env:URGC_AUV2_MANUAL = 'off'
+$env:SXGC_VEHICLE = 'auv2'
+$env:SXGC_AUV2_HOST = '192.168.58.2'
+$env:SXGC_AUV2_ID = 'auv2-lab'
+$env:SXGC_AUV2_ORIGIN = 'live'
+$env:SXGC_AUV2_MANUAL = 'off'
 .\.venv\Scripts\python.exe -B -m groundstation
 ```
 
-确认回显正常后，在独立 PowerShell 窗口切换到本机手柄回显（槽位默认 `0`，可用 `$env:URGC_AUV2_PAD` 指定 `0` 到 `3`）
+确认回显正常后，在独立 PowerShell 窗口切换到本机手柄回显（槽位默认 `0`，可用 `$env:SXGC_AUV2_PAD` 指定 `0` 到 `3`）
 
 ```powershell
-$env:URGC_VEHICLE = 'auv2'
-$env:URGC_AUV2_HOST = '192.168.58.2'
-$env:URGC_AUV2_ID = 'auv2-lab'
-$env:URGC_AUV2_ORIGIN = 'live'
-$env:URGC_AUV2_MANUAL = 'pad'
-$env:URGC_AUV2_POWER_BUTTON = '1'
+$env:SXGC_VEHICLE = 'auv2'
+$env:SXGC_AUV2_HOST = '192.168.58.2'
+$env:SXGC_AUV2_ID = 'auv2-lab'
+$env:SXGC_AUV2_ORIGIN = 'live'
+$env:SXGC_AUV2_MANUAL = 'pad'
+$env:SXGC_AUV2_POWER_BUTTON = '1'
 .\.venv\Scripts\python.exe -B -m groundstation
 ```
 
@@ -111,13 +111,13 @@ $env:URGC_AUV2_POWER_BUTTON = '1'
 
 上锁发的是强制命令，飞控在水里也会接受。没等到确认时 Jetson 在两秒内每隔半秒重发，只有飞控锁态可用于确认。解锁和切模式不重发。飞控自行上锁或状态源切换时须重新连接动力。看到「上锁未确认」请核对飞控和实际停桨情况。只运行回显或服务在待命时不会干预其他试验。
 
-`auv_power` 单列动力阶段、上锁结果、双肩计时和艇端当前限幅 `limit_percent`。`auv_echo` 中八个数是按艇体正推力定义的相对请求。电调方向补偿由控制仓的 `rov_bringup/config/auv2_output.yaml` 统一管理，T2、T4、T6、T7 在艇端输出前取反，`output_enabled` 与 `published_kind` 表示艇端权限和最近交给 ROS 的指令类型。普通回显可自动恢复，执行连接每次都要重新确认。模拟模式保留「连接模拟输入」。旧调试入口未设置 `URGC_AUV2_POWER_BUTTON` 时仅支持原四轴回显。
+`auv_power` 单列动力阶段、上锁结果、双肩计时和艇端当前限幅 `limit_percent`。`auv_echo` 中八个数是按艇体正推力定义的相对请求。电调方向补偿由控制仓的 `rov_bringup/config/auv2_output.yaml` 统一管理，T2、T4、T6、T7 在艇端输出前取反，`output_enabled` 与 `published_kind` 表示艇端权限和最近交给 ROS 的指令类型。普通回显可自动恢复，执行连接每次都要重新确认。模拟模式保留「连接模拟输入」。旧调试入口未设置 `SXGC_AUV2_POWER_BUTTON` 时仅支持原四轴回显。
 
 12 月 24 日，Windows 后台与 Edge 用模拟输入接 WSL 的 C++ 回显端，核过回显晚启动、深度过期、外压失效、四轴映射和手动重连。12 月 25 日的双肩解锁、扳机和退出流程另用 MEE 模拟飞控验证。两次都没有测实桨。
 
 ### 单独空跑
 
-空跑用独立的 `auv2_output_dry` 进程和 TCP 17893，因为 17883 已由 gateway 里的动力程序占用。Windows 设 `URGC_AUV2_MANUAL=dry` 和 `URGC_AUV2_MANUAL_PORT=17893`，读取真实手柄。握手核对艇号、艇况启动标识和空跑模式，不符直接退出。
+空跑用独立的 `auv2_output_dry` 进程和 TCP 17893，因为 17883 已由 gateway 里的动力程序占用。Windows 设 `SXGC_AUV2_MANUAL=dry` 和 `SXGC_AUV2_MANUAL_PORT=17893`，读取真实手柄。握手核对艇号、艇况启动标识和空跑模式，不符直接退出。
 
 空跑只检查意图、八路映射、使能与撤销。即使出现 `active`，`published_kind` 仍应为 `none`，`published_sequence` 为 0。空跑没有飞控输出。
 
@@ -138,14 +138,14 @@ D:/xinjian/python.exe -B station/contcp_t.py
 选择Web核心采集时，在新PowerShell窗口、仓库根执行：
 
 ```powershell
-$env:URGC_DEVICE_LINK_ENABLED = '1'
-$env:URGC_RECORDING_ENABLED = '1'
-$env:URGC_RAW_CAPTURE_ENABLED = '1'
+$env:SXGC_DEVICE_LINK_ENABLED = '1'
+$env:SXGC_RECORDING_ENABLED = '1'
+$env:SXGC_RAW_CAPTURE_ENABLED = '1'
 Set-Location station
 .\.venv\Scripts\python.exe -B -m groundstation
 ```
 
-原始行写入本次 `station/logs/sessions/` 会话目录的 `uart7_raw_时间戳.csv` 和 `raw.log`；`URGC_LOG_DIR` 可改变根目录。没有新增网页按钮或GPS专页。若关闭记录却开启RAW，核心会提示只接收、不落盘。采集每5秒续租，板端15秒无续租自动停止；基础遥测优先，原始流预算2048线字节/秒，队列溢出计数随帧保存。
+原始行写入本次 `station/logs/sessions/` 会话目录的 `uart7_raw_时间戳.csv` 和 `raw.log`；`SXGC_LOG_DIR` 可改变根目录。没有新增网页按钮或GPS专页。若关闭记录却开启RAW，核心会提示只接收、不落盘。采集每5秒续租，板端15秒无续租自动停止；基础遥测优先，原始流预算2048线字节/秒，队列溢出计数随帧保存。
 
 外层格式与字段含义见 [估计模块说明](../../software/Glider-App/estimation/README.md#uart7-原始报文采集与离线分析)。共享解析器 `raw_telemetry.ugraw_parse()` 只校验外层合同，内层坏NMEA仍然记录。`rx_us/tx_us` 是板端组行/准备转发时间，PC的 `t_ns` 是单调收包时间；不能直接跨时钟相减推测GNSS绝对延迟。
 
@@ -183,7 +183,7 @@ D:/xinjian/python.exe -B station/tools/analyze_gps_ekf.py station/logs/control/e
 仅检查手柄、不监听控制板的方式（在仓库根目录、新 PowerShell 窗口执行）：
 
 ```powershell
-$env:URGC_DEVICE_LINK_ENABLED = '0'
+$env:SXGC_DEVICE_LINK_ENABLED = '0'
 Set-Location station
 .\.venv\Scripts\python.exe -B -m groundstation
 ```
@@ -192,7 +192,7 @@ Set-Location station
 显示编号为 XInput 槽位加一，拔出其他手柄后不重新编号。若预览对象已断开，点“查看已连接的手柄”或选择要看的手柄。需先在
 `station/frontend` 执行 `npm run build`，核心才会托管最新页面。
 重新启用设备监听前关闭此核心，并删除该环境变量或在新终端按原方式启动；
-不要在同一个设备端口上同时运行 URGC 与 `contcp_t.py`。
+不要在同一个设备端口上同时运行 SXGC 与 `contcp_t.py`。
 
 - `GET /api/v1/input/gamepad` 提供只读预览；同一份结构也附在 `/api/v1/state`
   与现有 WebSocket 状态的 `gamepad` 字段，不新增设备连接或写接口。
@@ -206,7 +206,7 @@ Set-Location station
   不积分舵角、不实现 B 后等待释放的控制会话逻辑，也不将手柄输入写入实验控制日志。
   后续共享控制会话及租约完成后再开放真实控制，不能用预览替代实机验收。
 
-可设置 `$env:URGC_GAMEPAD_ENABLED = '0'` 完全禁用手柄采集；其余遥测功能保持可用。
+可设置 `$env:SXGC_GAMEPAD_ENABLED = '0'` 完全禁用手柄采集；其余遥测功能保持可用。
 
 ## 自身 GPS 与 EKF 融合诊断（UGPS schema1/2）
 
@@ -277,7 +277,7 @@ reset_after_vn_mmps,reset_after_ve_mmps,reset_age_ms,reset_valid_mask
 
 CLI 默认实验目录新增 `telemetry_ugps.csv`，原 CSV 列顺序保留，GPS 列追加到尾部；
 `row_json` 与 `events.jsonl` 保留原值，坏帧和断连残片保留原文及解析失败状态。
-URGC 共用同一个严格解析器和字段有效性，状态 API 可读 `telemetry.ugps`，
+SXGC 共用同一个严格解析器和字段有效性，状态 API 可读 `telemetry.ugps`，
 会话目录增加 `gps_日期_时间.csv`。两种CSV都使用包含schema2的列超集，混合旧帧时新增列为空。
 schema2 最大行长上限1024字符，schema1仍限512；沿用现有接收拆包与设备socket。
 本阶段不新增网页 GPS 专页。完整schema2诊断保留在快照和日志中，monitor只显示定位核心字段。
@@ -443,16 +443,16 @@ python -B -m unittest discover -s station/tools -p 'test_monitor*.py' -v
 
 ## 启动
 
-日常使用：双击 `station/URGC.cmd`。启动器自动使用项目 `.venv`，启动核心并在健康检查通过后打开网页。
+日常使用：双击 `station/SXGC.cmd`。启动器自动使用项目 `.venv`，启动核心并在健康检查通过后打开网页。
 管理窗口提供“打开地面站 / 查看运行日志 / 退出核心”，使用现有 Redbird 图标。
 关闭浏览器只关闭界面；退出核心请点击管理窗口的“退出核心”或关闭该窗口，等待连接与记录收尾。
 如果收尾仍未完成，窗口继续等待；若记录出错，窗口保留错误，确认后再关闭。
 
-再次双击会先确认本机 8000 上的服务身份；确认是 URGC 后只打开已有网页，不创建第二个设备核心。
+再次双击会先确认本机 8000 上的服务身份；确认是 SXGC 后只打开已有网页，不创建第二个设备核心。
 由终端启动的既有核心仍在原终端用 Ctrl+C 退出。其他程序占用端口时显示错误，不会替你结束该程序。
 启动日志保存在 `station/logs/launcher/`。
 
-观察使用 `URGC.cmd`；台架手动控制使用 `URGC-Control.cmd`（设置 `URGC_CONTROL_ENABLED=1`）。
+观察使用 `SXGC.cmd`；台架手动控制使用 `SXGC-Control.cmd`（设置 `SXGC_CONTROL_ENABLED=1`）。
 切换前先退出已有核心；重复启动只复用原核心，不会改变其控制开关。
 点击任一任务页右上角的“遥控”，选择网页点动或手柄，设置推进上限，点击“接管”。
 同一时间只接受一个接管者的一路输入。多手柄时选择控制手柄，单手柄时隐藏编号。
@@ -504,10 +504,10 @@ pitch/roll沿用当前100/300 RPM配置，推进上限不改变这两个轴的�
 
 ### 网页双轴校准
 
-**校准由艇端执行，两轴都会运动。断网、关闭网页或退出 URGC 不会使校准自动停止。**
+**校准由艇端执行，两轴都会运动。断网、关闭网页或退出 SXGC 不会使校准自动停止。**
 操作前确认设备身份和行程净空。当前说明依据仓内 H7 固件和离线夹具，实艇烧录版本及机械行为尚待核对。
 
-1. 默认 `URGC.cmd` 只显示状态。显式启用控制后，在主页“双轴”点击“开始校准”，核对设备，
+1. 默认 `SXGC.cmd` 只显示状态。显式启用控制后，在主页“双轴”点击“开始校准”，核对设备，
    再点击“确认开始”。默认焦点在“返回”，返回或 Esc 不会发送。只有当前连接有新鲜 UGCTL 和完整
    UGWRM schema 3、PID 关闭且解除使能、无人接管、无在途校准或保持时才允许开始。
 2. “正在发送校准指令”表示尚未收到写出结果。“指令已下发，等待状态更新”表示本机已写出，先前的结果标为“上次回报”。
@@ -518,7 +518,7 @@ pitch/roll沿用当前100/300 RPM配置，推进上限不改变这两个轴的�
    等待取消时，最新有效的艇端状态和两轴阶段保留正常亮度。取消未确认且艇端仍在校准时，界面会明确提示。
    在等待窗口之后又收到运行回报才能再次手动取消，不会自动重发。
    网页提交开始请求前会再检查窗口焦点。已点击的取消继续核对同一连接和操作版本，切窗不会撤回它。
-   只读后台不能取消。切换模式须先退出旧后台，使用 `URGC-Control.cmd` 启动，重连并确认仍在校准后再取消。
+   只读后台不能取消。切换模式须先退出旧后台，使用 `SXGC-Control.cmd` 启动，重连并确认仍在校准后再取消。
    切换后台期间无法发送取消，校准仍可能继续。旧协议只有俯仰回零状态时，网页不提供取消。
    同一连接暂时停流时会提示状态未知，仍可显式取消。写出前再检查连接身份、操作版本和设备状态。
    已知终态后隐藏取消入口。取消在传输途中仍可能晚于完成到达，使横滚参考失效。
@@ -530,7 +530,7 @@ pitch/roll沿用当前100/300 RPM配置，推进上限不改变这两个轴的�
 版本和请求 ID。后台使用原发送锁和帧序列，只允许专用 `MSG_WORM_CALIB` 帧。
 请求、拒绝、实际写出和回报变化写入对应设备会话的 `control.jsonl`，原始反馈仍在 WRM 和 CTL 记录中。
 
-需要设备网卡配置或无设备预览时，可以先在 PowerShell 设置本节环境变量，再执行 `.\URGC.cmd`；
+需要设备网卡配置或无设备预览时，可以先在 PowerShell 设置本节环境变量，再执行 `.\SXGC.cmd`；
 启动器继承该终端环境。资源管理器双击通常使用默认配置，默认设备监听与手柄预览均开启。
 
 首次安装依赖时，在 station 目录执行（已有 `.venv` 时不必重建）：
@@ -544,14 +544,14 @@ pitch/roll沿用当前100/300 RPM配置，推进上限不改变这两个轴的�
 
 设备网卡地址或端口不同时，可在 PowerShell 中先设置：
 
-    $env:URGC_DEVICE_HOST = "192.168.57.100"
-    $env:URGC_DEVICE_PORT = "8800"
-    .\URGC.cmd
+    $env:SXGC_DEVICE_HOST = "192.168.57.100"
+    $env:SXGC_DEVICE_PORT = "8800"
+    .\SXGC.cmd
 
 只查看网页骨架、不监听设备端口时：
 
-    $env:URGC_DEVICE_LINK_ENABLED = "0"
-    .\URGC.cmd
+    $env:SXGC_DEVICE_LINK_ENABLED = "0"
+    .\SXGC.cmd
 
 服务默认只监听 127.0.0.1:8000：
 
@@ -571,7 +571,7 @@ socket 必须只有一个所有者，多 worker 会产生多个互相竞争的�
 
 ### AUV2
 
-双击 `URGC-AUV2.cmd` 后，后台收到第一帧通过校验的艇况就自动写入笔记本的
+双击 `SXGC-AUV2.cmd` 后，后台收到第一帧通过校验的艇况就自动写入笔记本的
 `station/logs/sessions/AUV2_<UTC时间>_<会话号>/`。无需打开记录页或连接动力。
 艇况断线后重连会新建目录。同一艇况连接内切换回显、连接或退出动力，文件继续写在原目录。
 在「会话记录」查看当前目录和行数，在「历史会话」下载文件。实验结束后在管理窗口点「退出核心」收尾。
@@ -612,7 +612,7 @@ CSV 可以交给原绘图工具，输入目录需指定到对应会话目录；�
 不会伪装为完整记录。当前按行 flush，不保证操作系统或机器突然掉电时最后数据已物理落盘。
 原始数据/CSV保留故障 nan，网页快照将非有限值转换成 null 并附无效原因。
 
-可用环境变量 URGC_LOG_DIR 指定目录；URGC_RECORDING_ENABLED=0 可禁用记录。
+可用环境变量 SXGC_LOG_DIR 指定目录；SXGC_RECORDING_ENABLED=0 可禁用记录。
 禁用设备链路时也不会创建日志。“会话记录→历史会话”统一浏览Web的logs/sessions与CLI的
 logs/control/experiments，分页查看完整性并下载原文件；旧实验目录和格式不迁移、不重写。
 历史曲线回放尚未实现。
@@ -668,7 +668,7 @@ PID 请求目标与故障诊断原值仍保留；GPS/IMU 气压的独立有效�
 主画面检查鼠标点选、方向键切换、键盘焦点框和减少动态效果。
 另外检查关键表格完整可见、长记录路径、缺失有效位、非有限数、遥测停流、恢复和核心断开，
 以及假手柄按住和松开、预览选择保持、无板端预览、手柄独立过期、双轴行程报警边界与恢复及全程无 HTTP 写请求。
-截图默认输出到仓库 `.buildtmp/urgc-workbench-check`，检查完清理本次产物。
+截图默认输出到仓库 `.buildtmp/sxgc-workbench-check`，检查完清理本次产物。
 不会启动设备 8800 监听，也不代表真实板端或控制功能验收通过。
 
 控制夹具使用实际的后台状态机和纯内存发送端，覆盖指针松开、触摸取消、站内保留会话、失焦或隐藏退出、
@@ -679,4 +679,4 @@ PID 请求目标与故障诊断原值仍保留；GPS/IMU 气压的独立有效�
 把控件缩到一半后，短拖越过中点应只切换一次，紧接着的主动点选仍应生效。
 用触摸按住网页点动并用鼠标拖动圆片，检查拖回保留点动、实际换图结束点动。另用合成手柄检查接管保持。
 另在 960 × 600 下检查收起的指令栏、点动浮窗、退出接管和取消校准入口。
-输出目录为`.buildtmp/urgc-control-check`或指定`--output`。浏览器输出均为合成数据。
+输出目录为`.buildtmp/sxgc-control-check`或指定`--output`。浏览器输出均为合成数据。

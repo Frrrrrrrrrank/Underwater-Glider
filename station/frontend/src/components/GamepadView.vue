@@ -87,7 +87,7 @@ function format(value: number | null | undefined, digits = 1) { return typeof va
           </tbody></table>
           <div class="gamepad-buttons"><div v-for="button in buttons" :key="button.key" :data-testid="'gamepad-button-' + button.key" :data-value="sample?.[button.key] ?? ''" :data-available="!!sample" :class="{ pressed: sample?.[button.key] }"><strong>{{ button.label }}</strong><span>{{ !sample ? '—' : sample[button.key] ? '按住' : '松开' }}</span></div></div>
         </div>
-        <p v-if="!previewMissing && slot?.status === 'disconnected'" class="gamepad-panel-note">手柄需连接到运行 URGC 后台的电脑</p>
+        <p v-if="!previewMissing && slot?.status === 'disconnected'" class="gamepad-panel-note">手柄需连接到运行 SXGC 后台的电脑</p>
       </section>
       <section class="panel gamepad-intent-panel" data-testid="gamepad-intent-panel">
         <header class="panel-heading"><h2>映射目标</h2></header>

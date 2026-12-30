@@ -75,7 +75,7 @@ class HealthProbeTests(unittest.TestCase):
 
     def test_requires_service_status_and_exact_schema(self):
         good = {"service": SERVICE_NAME, "schema_version": 1, "status": "ok"}
-        self.assertEqual(self.probe(json.dumps(good).encode()), "urgc")
+        self.assertEqual(self.probe(json.dumps(good).encode()), "sxgc")
         for changes in ({"service": "other"}, {"schema_version": True},
                         {"schema_version": 2}, {"status": "starting"}):
             with self.subTest(changes=changes):
@@ -97,13 +97,13 @@ class HealthProbeTests(unittest.TestCase):
 
     def test_auv2_reuse_checks_target_mode_slot_and_terminal_state(self):
         from groundstation.launcher import _match_running_core, requested_profile
-        env = {"URGC_VEHICLE": "auv2", "URGC_AUV2_HOST": "192.168.58.2",
-               "URGC_AUV2_ID": "auv2-lab", "URGC_AUV2_MANUAL": "pad"}
+        env = {"SXGC_VEHICLE": "auv2", "SXGC_AUV2_HOST": "192.168.58.2",
+               "SXGC_AUV2_ID": "auv2-lab", "SXGC_AUV2_MANUAL": "pad"}
         with patch.dict(os.environ, env, clear=True):
             profile = requested_profile()
             good = {"launch_profile": profile, "device_link_enabled": True,
                     "gamepad_enabled": True, "manual_restart_required": False}
-            self.assertEqual(_match_running_core(good), "urgc")
+            self.assertEqual(_match_running_core(good), "sxgc")
             self.assertEqual(_match_running_core({}), "legacy")
             self.assertEqual(_match_running_core(good | {"manual_restart_required": True}), "ended")
             for key in ("gamepad_enabled", "device_link_enabled"):
@@ -121,14 +121,14 @@ class HealthProbeTests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             owner = {"launch_profile": requested_profile(), "device_link_enabled": True,
                      "gamepad_enabled": True}
-            self.assertEqual(_match_running_core(owner), "urgc")
-            os.environ["URGC_CONTROL_ENABLED"] = "1"
+            self.assertEqual(_match_running_core(owner), "sxgc")
+            os.environ["SXGC_CONTROL_ENABLED"] = "1"
             self.assertEqual(_match_running_core(owner), "mismatch")
             control = owner | {"launch_profile": requested_profile()}
-            os.environ["URGC_CONTROL_ENABLED"] = "0"
+            os.environ["SXGC_CONTROL_ENABLED"] = "0"
             self.assertEqual(_match_running_core(control), "mismatch")
-            os.environ.update(URGC_VEHICLE="auv2", URGC_AUV2_HOST="192.168.58.2",
-                              URGC_AUV2_ID="auv2-lab")
+            os.environ.update(SXGC_VEHICLE="auv2", SXGC_AUV2_HOST="192.168.58.2",
+                              SXGC_AUV2_ID="auv2-lab")
             self.assertEqual(_match_running_core(owner), "mismatch")
 
 
@@ -136,53 +136,53 @@ class HealthProbeTests(unittest.TestCase):
 class WindowsEntryTests(unittest.TestCase):
     def test_entry_profiles_do_not_inherit_actuation_or_a_disabled_pad(self):
         # 仅替换临时副本启动 pythonw 的一行。实际执行环境选择和 call，不开 GUI 或设备连接。
-        with tempfile.TemporaryDirectory(prefix="URGC entry ") as tmp:
+        with tempfile.TemporaryDirectory(prefix="SXGC entry ") as tmp:
             folder = Path(tmp)
             fake = folder / ".venv" / "Scripts" / "pythonw.exe"
             fake.parent.mkdir(parents=True)
             fake.touch()
-            for name in ("URGC.cmd", "URGC-Control.cmd", "URGC-AUV2.cmd"):
+            for name in ("SXGC.cmd", "SXGC-Control.cmd", "SXGC-AUV2.cmd"):
                 source = (STATION_DIR / name).read_text(encoding="ascii")
-                if name == "URGC.cmd":
-                    start = r'start "URGC" "%~dp0.venv\Scripts\pythonw.exe" -B -m groundstation.launcher'
+                if name == "SXGC.cmd":
+                    start = r'start "SXGC" "%~dp0.venv\Scripts\pythonw.exe" -B -m groundstation.launcher'
                     self.assertEqual(source.count(start), 1)
-                    source = source.replace(start, "set URGC_")
+                    source = source.replace(start, "set SXGC_")
                 (folder / name).write_text(source, encoding="ascii")
-            env = {key: value for key, value in os.environ.items() if not key.startswith("URGC_")}
-            env.update(URGC_VEHICLE="auv2", URGC_CONTROL_ENABLED="1", URGC_AUV2_MANUAL="execute",
-                       URGC_AUV2_MANUAL_PORT="17883", URGC_GAMEPAD_ENABLED="0", URGC_AUV2_PAD="3",
-                       URGC_AUV2_HOST="127.0.0.1", URGC_AUV2_ORIGIN="sim", URGC_DEVICE_LINK_ENABLED="0")
+            env = {key: value for key, value in os.environ.items() if not key.startswith("SXGC_")}
+            env.update(SXGC_VEHICLE="auv2", SXGC_CONTROL_ENABLED="1", SXGC_AUV2_MANUAL="execute",
+                       SXGC_AUV2_MANUAL_PORT="17883", SXGC_GAMEPAD_ENABLED="0", SXGC_AUV2_PAD="3",
+                       SXGC_AUV2_HOST="127.0.0.1", SXGC_AUV2_ORIGIN="sim", SXGC_DEVICE_LINK_ENABLED="0")
             for command, vehicle, control, manual in (
-                    ("URGC.cmd", "glider", "0", None), ("URGC-Control.cmd", "glider", "1", None),
-                    ("URGC-AUV2.cmd", "auv2", "0", "pad"),
-                    ("URGC-AUV2.cmd sim", "auv2", "0", "sim"),
-                    ("URGC-AUV2.cmd off", "auv2", "0", "off")):
+                    ("SXGC.cmd", "glider", "0", None), ("SXGC-Control.cmd", "glider", "1", None),
+                    ("SXGC-AUV2.cmd", "auv2", "0", "pad"),
+                    ("SXGC-AUV2.cmd sim", "auv2", "0", "sim"),
+                    ("SXGC-AUV2.cmd off", "auv2", "0", "off")):
                 with self.subTest(command=command):
                     run = subprocess.run([os.environ["COMSPEC"], "/d", "/v:off", "/c",
                                           *(".\\" + command).split()],
                                          cwd=folder, env=env, capture_output=True, text=True, timeout=5)
                     self.assertEqual(run.returncode, 0, run.stderr)
                     values = dict(line.split("=", 1) for line in run.stdout.splitlines()
-                                  if line.startswith("URGC_") and "=" in line)
-                    self.assertEqual(values["URGC_AUV2_POWER_BUTTON"], "1" if manual == "pad" else "0")
-                    self.assertEqual(values["URGC_VEHICLE"], vehicle)
-                    self.assertEqual(values["URGC_CONTROL_ENABLED"], control)
+                                  if line.startswith("SXGC_") and "=" in line)
+                    self.assertEqual(values["SXGC_AUV2_POWER_BUTTON"], "1" if manual == "pad" else "0")
+                    self.assertEqual(values["SXGC_VEHICLE"], vehicle)
+                    self.assertEqual(values["SXGC_CONTROL_ENABLED"], control)
                     if manual:
                         for key, value in {"MANUAL": manual, "MANUAL_PORT": "17882", "PORT": "8810",
                                            "HOST": "192.168.58.2", "ORIGIN": "live",
                                            "ID": "auv2-lab", "PAD": "0"}.items():
-                            self.assertEqual(values["URGC_AUV2_" + key], value)
-                        self.assertEqual(values["URGC_DEVICE_LINK_ENABLED"], "1")
-                        self.assertEqual(values["URGC_GAMEPAD_ENABLED"], "1")
-            run = subprocess.run([os.environ["COMSPEC"], "/d", "/c", r".\URGC-AUV2.cmd", "execute"],
+                            self.assertEqual(values["SXGC_AUV2_" + key], value)
+                        self.assertEqual(values["SXGC_DEVICE_LINK_ENABLED"], "1")
+                        self.assertEqual(values["SXGC_GAMEPAD_ENABLED"], "1")
+            run = subprocess.run([os.environ["COMSPEC"], "/d", "/c", r".\SXGC-AUV2.cmd", "execute"],
                                  cwd=folder, env=env, capture_output=True, text=True, timeout=5)
             self.assertEqual(run.returncode, 2)
-            self.assertNotIn("URGC_VEHICLE=", run.stdout)
+            self.assertNotIn("SXGC_VEHICLE=", run.stdout)
 
 
 class InstallationTests(unittest.TestCase):
     def test_missing_dist_reports_build_instruction(self):
-        with tempfile.TemporaryDirectory(prefix="urgc-launcher-") as directory:
+        with tempfile.TemporaryDirectory(prefix="sxgc-launcher-") as directory:
             with self.assertRaisesRegex(RuntimeError, "npm run build"):
                 validate_installation(Path(directory))
 
@@ -209,8 +209,8 @@ class InstallationTests(unittest.TestCase):
     def test_auv2_windows_websocket_shutdown_backend_is_scoped_to_auv2(self):
         for vehicle, protocol in (("glider", "auto"), ("auv2", "websockets")):
             with self.subTest(vehicle=vehicle), patch.dict(os.environ, {
-                    "URGC_VEHICLE": vehicle, "URGC_AUV2_HOST": "127.0.0.1",
-                    "URGC_AUV2_ID": "auv2-lab", "URGC_CONTROL_ENABLED": "0"}):
+                    "SXGC_VEHICLE": vehicle, "SXGC_AUV2_HOST": "127.0.0.1",
+                    "SXGC_AUV2_ID": "auv2-lab", "SXGC_CONTROL_ENABLED": "0"}):
                 server = make_server(12345)
                 self.assertEqual(server.config.ws, protocol)
                 self.assertEqual(server.config.host, "127.0.0.1")
@@ -235,7 +235,7 @@ class CoreControllerTests(unittest.TestCase):
         self.servers.append(server)
         defaults = dict(port=0, startup_timeout_s=1, reuse_timeout_s=0.1,
                         preflight=lambda _: None, server_factory=lambda _: server,
-                        health_probe=lambda _: "urgc")
+                        health_probe=lambda _: "sxgc")
         defaults.update(kwargs)
         controller = CoreController(**defaults)
         self.controllers.append(controller)
@@ -366,7 +366,7 @@ class CoreControllerTests(unittest.TestCase):
         with socket.socket() as existing:
             existing.bind((HOST, 0))
             existing.listen()
-            probe = Mock(side_effect=["unreachable", "urgc"])
+            probe = Mock(side_effect=["unreachable", "sxgc"])
             factory = Mock()
             controller, _ = self.controller(port=existing.getsockname()[1],
                                             server_factory=factory, health_probe=probe,
@@ -408,19 +408,19 @@ class RealCoreIntegrationTests(unittest.TestCase):
             self.assertFalse(health["device_link_enabled"])
             blocked_factory = Mock(side_effect=AssertionError("重复实例不得创建核心"))
             # 禁用设备的离线核心不能被在线启动器复用，拒绝时不影响原核心。
-            with patch.dict(os.environ, {"URGC_DEVICE_LINK_ENABLED": "1"}):
+            with patch.dict(os.environ, {"SXGC_DEVICE_LINK_ENABLED": "1"}):
                 mismatch = CoreController(port=owner.port, server_factory=blocked_factory)
                 mismatch.start()
                 self.assertTrue(mismatch.wait(2))
                 self.assertEqual(mismatch.snapshot().phase, "error")
                 self.assertIn("退出核心", mismatch.snapshot().message)
-            with patch.dict(os.environ, {"URGC_DEVICE_LINK_ENABLED": "0", "URGC_GAMEPAD_ENABLED": "0"}):
+            with patch.dict(os.environ, {"SXGC_DEVICE_LINK_ENABLED": "0", "SXGC_GAMEPAD_ENABLED": "0"}):
                 second = CoreController(port=owner.port, server_factory=blocked_factory)
                 second.start()
                 self.assertTrue(second.wait(2))
                 self.assertEqual(second.snapshot().phase, "existing")
             second.request_stop()
-            self.assertEqual(probe_health(owner.port), "urgc")
+            self.assertEqual(probe_health(owner.port), "sxgc")
             blocked_factory.assert_not_called()
         finally:
             if second is not None:
@@ -445,7 +445,7 @@ class WindowSmokeTests(unittest.TestCase):
             self.skipTest("当前环境无法建立 Tk 窗口：{}".format(exc))
         server = FakeServer()
         controller = CoreController(port=0, preflight=lambda _: None,
-                                    server_factory=lambda _: server, health_probe=lambda _: "urgc")
+                                    server_factory=lambda _: server, health_probe=lambda _: "sxgc")
         # 窗口始终隐藏；模拟关闭按钮，浏览器调用替换为桩。
         def close_window():
             root.tk.call(root.protocol("WM_DELETE_WINDOW"))
@@ -494,7 +494,7 @@ class WindowSmokeTests(unittest.TestCase):
         server = FakeServer()
         server.config.app.state.shutdown_errors = ["测试记录收尾失败"]
         controller = CoreController(port=0, preflight=lambda _: None,
-                                    server_factory=lambda _: server, health_probe=lambda _: "urgc")
+                                    server_factory=lambda _: server, health_probe=lambda _: "sxgc")
         observed = {}
 
         def close_window():

@@ -1,6 +1,6 @@
 {
-  "name": "UnderwaterRobotGroundControl",
-  "short_name": "URGC",
+  "name": "SamXGroundControl",
+  "short_name": "SXGC",
   "description": "水下机器人地面控制站",
   "start_url": "/",
   "display": "standalone",

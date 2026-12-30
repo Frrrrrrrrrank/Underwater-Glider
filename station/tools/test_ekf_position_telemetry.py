@@ -104,7 +104,7 @@ class EkfPositionTelemetryTests(unittest.TestCase):
         self.assertIn("GPS_XY(N/A)", text)
         self.assertIn("EKF_XY(N/A,", text)
 
-    def test_urgc_reuses_protocol_and_marks_gps_quality_separately(self):
+    def test_sxgc_reuses_protocol_and_marks_gps_quality_separately(self):
         decoded = decode_telemetry_line(make_line(gps_flags=0, gps_state=0))
         self.assertEqual(decoded.topic, "ugekf")
         _, invalid, _ = evaluate_telemetry_quality(decoded.topic, decoded.data)

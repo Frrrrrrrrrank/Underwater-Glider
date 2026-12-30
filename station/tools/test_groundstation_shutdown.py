@@ -72,7 +72,7 @@ class InputServiceStub:
 class PendingStateTests(unittest.TestCase):
     def test_link_stop_keeps_live_receiver_and_prevents_second_start(self):
         release = threading.Event()
-        receiver = threading.Thread(target=lambda: release.wait(3), name="urgc-test-receiver")
+        receiver = threading.Thread(target=lambda: release.wait(3), name="sxgc-test-receiver")
         link = EthernetRealtimeLink(StateStore())
         link._thread = receiver
         receiver.start()
@@ -107,7 +107,7 @@ class PendingStateTests(unittest.TestCase):
             release.wait(5)
             return "peer_closed"
 
-        with tempfile.TemporaryDirectory(prefix="urgc-shutdown-") as directory:
+        with tempfile.TemporaryDirectory(prefix="sxgc-shutdown-") as directory:
             recorder = SessionRecorder(Path(directory))
             link = EthernetRealtimeLink(StateStore(), host="127.0.0.1", port=0,
                                         recorder=recorder)

@@ -371,7 +371,7 @@ class RawWebTests(unittest.TestCase):
         except ImportError:
             self.skipTest('FastAPI需在station/.venv中验证')
         for value, expected in [('0', False), ('1', True)]:
-            with patch.dict('os.environ', {'URGC_RAW_CAPTURE_ENABLED': value, 'URGC_RECORDING_ENABLED': '0'}):
+            with patch.dict('os.environ', {'SXGC_RAW_CAPTURE_ENABLED': value, 'SXGC_RECORDING_ENABLED': '0'}):
                 app = create_app(device_link_enabled=True)
                 self.assertEqual(bool(app.state.device_link._stream_mask & ugcp.STREAM_RAW), expected)
 

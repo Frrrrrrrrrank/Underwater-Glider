@@ -21,7 +21,7 @@ class FrontendVehicleTests(unittest.TestCase):
             "snapshot": {
                 "schema_version": 1,
                 "generated_at": "2026-12-23T00:00:00Z",
-                "backend": {"name": "urgc", "version": "1", "mode": "observe", "started_at": "2026-12-23T00:00:00Z"},
+                "backend": {"name": "sxgc", "version": "1", "mode": "observe", "started_at": "2026-12-23T00:00:00Z"},
                 "device_link": {
                     "transport": "ethernet_tcp",
                     "status": "connected",
@@ -963,7 +963,7 @@ assert.equal(off.phase, 'off');
 assert.equal(off.canActuate, false);
 assert.match(off.statusLabel, /已关闭/);
 assert.match(off.statusDetail, /手柄 0/);
-assert.match(off.statusDetail, /URGC-AUV2.cmd/);
+assert.match(off.statusDetail, /SXGC-AUV2.cmd/);
 
 // 3. mode=pad 且本机手柄采样未运行 / 未识别 / 槽位不匹配 / 采样超时。
 const padDisabled = api.describeAuvManual(id, waitingEcho, manualBase, makePad('disabled'), '手柄采样已关闭');

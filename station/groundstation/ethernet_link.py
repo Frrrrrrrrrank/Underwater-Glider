@@ -1,4 +1,4 @@
-"""URGC 的板端 Ethernet/TCP 唯一接收者。"""
+"""SXGC 的板端 Ethernet/TCP 唯一接收者。"""
 
 from __future__ import annotations
 
@@ -136,7 +136,7 @@ class EthernetRealtimeLink:
         self._listening_event.clear()
         self._thread = threading.Thread(
             target=self._run,
-            name="urgc-ethernet-link",
+            name="sxgc-ethernet-link",
             daemon=True,
         )
         self._thread.start()
@@ -204,7 +204,7 @@ class EthernetRealtimeLink:
                     self._set_listener(listener)
                     self._listening_event.set()
                     self._store.set_link(LinkStatus.WAITING)
-                    LOGGER.info("URGC device link listening on %s:%d", *listener.getsockname()[:2])
+                    LOGGER.info("SXGC device link listening on %s:%d", *listener.getsockname()[:2])
 
                     while not self._stop_event.is_set():
                         try:
@@ -218,7 +218,7 @@ class EthernetRealtimeLink:
                         self._handle_connection(connection, address)
                 except OSError as exc:
                     if not self._stop_event.is_set():
-                        LOGGER.warning("URGC device link error: %s", exc)
+                        LOGGER.warning("SXGC device link error: %s", exc)
                         self._store.set_link(LinkStatus.ERROR, last_error=str(exc))
                         self._stop_event.wait(self._retry_delay_s)
                 finally:
@@ -424,7 +424,7 @@ class EthernetRealtimeLink:
             if len(line_buffer) > MAX_LINE_BUFFER:
                 finish("line_too_long")
                 line_buffer = ""
-                LOGGER.warning("URGC cleared an oversized device line buffer")
+                LOGGER.warning("SXGC cleared an oversized device line buffer")
                 continue
 
             while True:

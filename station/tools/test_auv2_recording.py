@@ -1,4 +1,4 @@
-"""URGC 自动记录。只用本机回环、模拟手柄与临时目录，不向飞控或实艇发送数据。"""
+"""SXGC 自动记录。只用本机回环、模拟手柄与临时目录，不向飞控或实艇发送数据。"""
 from __future__ import annotations
 
 import csv
@@ -37,9 +37,9 @@ class Auv2Recording(unittest.TestCase):
         self.root = Path(tmp.name) / "sessions"
         self.boat = self.listener()
         self.env = {
-            "URGC_VEHICLE": "auv2", "URGC_AUV2_ID": "auv2-lab", "URGC_AUV2_ORIGIN": "sim",
-            "URGC_AUV2_HOST": "127.0.0.1", "URGC_AUV2_PORT": str(self.boat.getsockname()[1]),
-            "URGC_LOG_DIR": str(self.root),
+            "SXGC_VEHICLE": "auv2", "SXGC_AUV2_ID": "auv2-lab", "SXGC_AUV2_ORIGIN": "sim",
+            "SXGC_AUV2_HOST": "127.0.0.1", "SXGC_AUV2_PORT": str(self.boat.getsockname()[1]),
+            "SXGC_LOG_DIR": str(self.root),
         }
 
     def listener(self):
@@ -120,7 +120,7 @@ class Auv2Recording(unittest.TestCase):
     def test_send_survives_missing_echo_and_delayed_disk(self):
         # 让写盘线程停在第一帧，仍能完成两次手柄轮询。第二帧主动不回，检查收发独立。
         pad = self.listener()
-        self.env.update(URGC_AUV2_MANUAL="pad", URGC_AUV2_MANUAL_PORT=str(pad.getsockname()[1]))
+        self.env.update(SXGC_AUV2_MANUAL="pad", SXGC_AUV2_MANUAL_PORT=str(pad.getsockname()[1]))
         link = self.make_app(_MutablePreview(GamepadSnapshot(0, connected=True, left_bumper=True,
                                                             forward=.4, right_x=-.2))).state.device_link
         writer = link._recorder
@@ -186,7 +186,7 @@ class Auv2Recording(unittest.TestCase):
         self.assertTrue(link.recording_snapshot()["last_error"])
 
     def test_existing_recording_override_is_respected(self):
-        self.env.update(URGC_RECORDING_ENABLED="0")
+        self.env.update(SXGC_RECORDING_ENABLED="0")
         self.assertFalse(self.make_app().state.device_link.recording_snapshot()["enabled"])
         self.assertFalse(self.root.exists())
 
